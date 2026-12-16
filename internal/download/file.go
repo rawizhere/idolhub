@@ -13,10 +13,12 @@ import (
 	"time"
 )
 
-// File downloads url to dstPath unless the file already exists.
+// File downloads url to dstPath unless the file already exists (unless o.Force is set).
 func File(ctx context.Context, client *http.Client, rawURL, dstPath string, o FileOpts) (bool, error) {
-	if _, err := os.Stat(dstPath); err == nil {
-		return false, nil
+	if !o.Force {
+		if _, err := os.Stat(dstPath); err == nil {
+			return false, nil
+		}
 	}
 	if o.Jitter > 0 {
 		select {
@@ -100,6 +102,7 @@ func File(ctx context.Context, client *http.Client, rawURL, dstPath string, o Fi
 type FileOpts struct {
 	Header http.Header
 	Jitter time.Duration
+	Force  bool
 }
 
 // isRetryable allows retries only for network errors and 5xx responses.
