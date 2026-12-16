@@ -173,10 +173,7 @@ func ScrapeTwitterUser(ctx context.Context, t Target, opts Options) error {
 		}
 
 		for _, u := range tw.Photos {
-			if !strings.Contains(u, "?") {
-				u += "?format=jpg&name=large"
-			}
-			queueItem(u, "photo")
+			queueItem(twitterPhotoURL(u), "photo")
 		}
 		for _, u := range tw.Videos {
 			queueItem(u, "video")
@@ -227,6 +224,18 @@ func ScrapeTwitterUser(ctx context.Context, t Target, opts Options) error {
 
 	slog.Info("Twitter sync completed successfully", "user", username, "platform", "twitter", "downloaded", counts.Downloaded, "skipped_existing", counts.Skipped, "posts_saved", postsSaved)
 	return nil
+}
+
+// twitterPhotoURL returns raw with name=orig so Twitter's CDN serves the unscaled original in its uploaded format.
+func twitterPhotoURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	q := u.Query()
+	q.Set("name", "orig")
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func downloadTwitterMedia(ctx context.Context, item twitterItem, outputDir string, client *http.Client, username string) download.Result {
