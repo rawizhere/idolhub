@@ -248,6 +248,7 @@ func main() {
 	}
 	orch.SyncTargets(cfg.Accounts)
 
+	migCtx, migCancel := context.WithCancel(context.Background())
 	go func() {
 		// Integrity first: the thumbnail and codec migrations must not work from truncated files.
 		thumbsDir := config.GetConfig().ThumbnailsDir
@@ -260,9 +261,11 @@ func main() {
 		}
 		scraper.MigrateThumbnails(thumbsDir)
 		scraper.MigrateVideoCodecs()
+		scraper.MigrateTwitterOrigPhotos(migCtx, st.Settings, thumbsDir, mediaIndex.Invalidate)
 	}()
 
 	sig := <-quit
+	migCancel()
 	slog.Info("Received signal, shutting down", "signal", sig)
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
