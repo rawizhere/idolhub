@@ -12,11 +12,12 @@ never hardcoded.
 """
 
 import asyncio
+import json
 import os
 import re
 import time
 from pathlib import Path
-from urllib.parse import parse_qsl, quote_plus, urlparse
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse
 
 from camoufox.async_api import AsyncCamoufox
 from fastapi import FastAPI, HTTPException, Request
@@ -37,7 +38,10 @@ state = {
     "doc_id": None,
     "www_claim": None,
     "fb_dtsg": None,
+    "relay_vars": {},
 }
+
+_REQUEST_SPECIFIC_VARS = frozenset({"username", "after", "before", "first", "last", "data"})
 
 
 class FetchReq(BaseModel):
@@ -95,10 +99,37 @@ async def capture_request(req) -> None:
             state["doc_id"] = parsed["doc_id"]
         if parsed.get("fb_dtsg"):
             state["fb_dtsg"] = parsed["fb_dtsg"]
+        if parsed.get("variables"):
+            try:
+                rv = json.loads(parsed["variables"])
+                if isinstance(rv, dict):
+                    state["relay_vars"] = {k: v for k, v in rv.items() if k not in _REQUEST_SPECIFIC_VARS}
+            except ValueError:
+                pass
         if hdrs.get("x-asbd-id") or hdrs.get("X-ASBD-ID"):
             state["asbd_id"] = hdrs.get("x-asbd-id") or hdrs.get("X-ASBD-ID")
     except Exception as e:  # noqa: BLE001 - capture must never break the request flow
         state["capture_error"] = str(e)
+
+
+def merge_relay_vars(body: str, relay_vars: dict) -> str:
+    """Merge captured relay provider variables into a form-encoded GraphQL body."""
+    if not relay_vars or "variables=" not in body:
+        return body
+    pairs = parse_qsl(body, keep_blank_values=True)
+    out = []
+    changed = False
+    for k, v in pairs:
+        if k == "variables":
+            try:
+                data = json.loads(v)
+                if isinstance(data, dict):
+                    v = json.dumps({**data, **relay_vars}, separators=(",", ":"))
+                    changed = True
+            except ValueError:
+                pass
+        out.append((k, v))
+    return urlencode(out) if changed else body
 
 
 async def capture_response(resp) -> None:
@@ -143,10 +174,14 @@ async def launch_browser() -> None:
         i_know_what_im_doing=True,
         block_images=True,
         firefox_user_prefs={
+            "permissions.default.image": 2,
             "media.autoplay.default": 5,
+            "media.autoplay.blocking_policy": 2,
             "image.animation_mode": "none",
             "layout.frame_rate": 1,
             "dom.min_background_timeout_value": 10000,
+            "browser.sessionhistory.max_entries": 2,
+            "browser.sessionhistory.max_total_viewers": 0,
         },
     )
     if IG_USER_AGENT:
@@ -200,6 +235,7 @@ async def status() -> dict:
     out = {"ready": state["ready"], "last_error": state["last_error"],
            "doc_id": state["doc_id"], "asbd_id": state["asbd_id"],
            "www_claim": state["www_claim"], "fb_dtsg": state["fb_dtsg"],
+           "relay_vars": len(state["relay_vars"]),
            "capture_error": state.get("capture_error")}
     if ctx is None:
         out["session"] = "no-context"
@@ -254,6 +290,8 @@ async def fetch(req: FetchReq) -> dict:
                     body = re.sub(r"fb_dtsg=[^&]*", "fb_dtsg=" + quote_plus(state["fb_dtsg"]), body)
                 if state["doc_id"] and "doc_id=" in body:
                     body = re.sub(r"doc_id=[^&]*", "doc_id=" + state["doc_id"], body)
+                if state["relay_vars"]:
+                    body = merge_relay_vars(body, state["relay_vars"])
             # bound the whole in-page fetch so a stuck page returns 502 and releases the lock
             result = await asyncio.wait_for(page.evaluate(
                 """async ({url, method, body, asbd, claim}) => {

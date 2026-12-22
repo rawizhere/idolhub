@@ -84,11 +84,12 @@ type Orchestrator struct {
 	// fullResync holds task keys whose next scrape must be a full one (media was quarantined after their watermark).
 	fullResync map[string]bool
 	// blockUntil is the per-platform circuit breaker: no scrapes of that platform before the time.
-	blockUntil map[string]time.Time
-	twitterMu  sync.Mutex
-	jobCh      chan scrapeJob
-	logEvents  chan logEvent
-	runs       *store.RunStore
+	blockUntil  map[string]time.Time
+	twitterMu   sync.Mutex
+	instagramMu sync.Mutex
+	jobCh       chan scrapeJob
+	logEvents   chan logEvent
+	runs        *store.RunStore
 
 	slotMu   sync.Mutex
 	slotCond *sync.Cond
@@ -554,9 +555,13 @@ func (o *Orchestrator) runScrape(job scrapeJob) {
 	if !ok {
 		err = fmt.Errorf("unknown platform: %s", platform)
 	} else {
-		if platform == "twitter" {
+		switch platform {
+		case "twitter":
 			o.twitterMu.Lock()
 			defer o.twitterMu.Unlock()
+		case "instagram":
+			o.instagramMu.Lock()
+			defer o.instagramMu.Unlock()
 		}
 		err = s(timeoutCtx, target, opts)
 	}
