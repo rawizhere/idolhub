@@ -1,6 +1,6 @@
 services:
   idolhub:
-    image: rawizhere/idolhub:latest
+    image: ghcr.io/rawizhere/idolhub:latest
     container_name: idolhub
     restart: unless-stopped
     ports:
@@ -11,13 +11,11 @@ services:
     environment:
       - TZ=${TZ:-Europe/Moscow}
       - PORT=8080
-      # PO-token provider for YouTube downloads; runs in the gemfactory stack
-      - BGUTIL_POT_URL=${BGUTIL_POT_URL:-}
-    networks:
-      - default
-      - gemfactory
+      - BGUTIL_POT_URL=${BGUTIL_POT_URL:-http://bgutil-pot:4416}
+    depends_on:
+      - bgutil-pot
 
-networks:
-  gemfactory:
-    external: true
-    name: gemfactory_gemfactory
+  # PO-token provider for YouTube downloads. The version must match BGUTIL_POT_VERSION in the Dockerfile.
+  bgutil-pot:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2-node
+    restart: unless-stopped
