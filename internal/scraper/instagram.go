@@ -60,6 +60,36 @@ type igRendition struct {
 	Height int    `json:"height"`
 }
 
+type igFeedPage struct {
+	Edges []struct {
+		Node igFeedItem `json:"node"`
+	} `json:"edges"`
+	PageInfo struct {
+		EndCursor   string `json:"end_cursor"`
+		HasNextPage bool   `json:"has_next_page"`
+	} `json:"page_info"`
+}
+
+func parseInstagramFeedPage(feedBytes []byte) (igFeedPage, error) {
+	var feed struct {
+		Data struct {
+			Feed igFeedPage `json:"xdt_api__v1__feed__user_timeline_graphql_connection"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+			Code    int    `json:"code"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(feedBytes, &feed); err != nil {
+		return igFeedPage{}, fmt.Errorf("parse: %w", err)
+	}
+	if len(feed.Errors) > 0 && len(feed.Data.Feed.Edges) == 0 {
+		e := feed.Errors[0]
+		return igFeedPage{}, fmt.Errorf("graphql error %d: %s", e.Code, e.Message)
+	}
+	return feed.Data.Feed, nil
+}
+
 // bestURL picks the highest-resolution rendition.
 func bestURL(rs []igRendition) string {
 	if len(rs) == 0 {
@@ -136,29 +166,16 @@ func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
 			return abort(fmt.Errorf("instagram feed page %d: empty response", page))
 		}
 
-		var feed struct {
-			Data struct {
-				Feed struct {
-					Edges []struct {
-						Node igFeedItem `json:"node"`
-					} `json:"edges"`
-					PageInfo struct {
-						EndCursor   string `json:"end_cursor"`
-						HasNextPage bool   `json:"has_next_page"`
-					} `json:"page_info"`
-				} `json:"xdt_api__v1__feed__user_timeline_graphql_connection"`
-			} `json:"data"`
+		feedPage, err := parseInstagramFeedPage(feedBytes)
+		if err != nil {
+			slog.Error("Failed to parse Instagram feed JSON", "user", username, "page", page, "error", err)
+			return abort(fmt.Errorf("instagram feed page %d: %w", page, err))
 		}
 
-		if err := json.Unmarshal(feedBytes, &feed); err != nil {
-			slog.Error("Failed to parse Instagram feed JSON", "user", username, "error", err)
-			return abort(fmt.Errorf("instagram feed page %d: parse: %w", page, err))
-		}
-
-		slog.Info("Instagram feed page parsed", "user", username, "page", page, "items", len(feed.Data.Feed.Edges), "has_next_page", feed.Data.Feed.PageInfo.HasNextPage)
+		slog.Info("Instagram feed page parsed", "user", username, "page", page, "items", len(feedPage.Edges), "has_next_page", feedPage.PageInfo.HasNextPage)
 		opts.OnProgress(50)
 
-		for _, edge := range feed.Data.Feed.Edges {
+		for _, edge := range feedPage.Edges {
 			item := edge.Node
 			itemTime := time.Unix(item.TakenAt, 0).UTC()
 			caption := ""
@@ -240,7 +257,7 @@ func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
 			break
 		}
 
-		pageInfo := feed.Data.Feed.PageInfo
+		pageInfo := feedPage.PageInfo
 		if !pageInfo.HasNextPage || pageInfo.EndCursor == "" {
 			slog.Info("Reached end of Instagram media feed", "user", username)
 			break
