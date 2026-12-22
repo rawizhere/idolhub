@@ -33,6 +33,12 @@ RUN apk upgrade --no-cache \
     && chmod a+rx /usr/local/bin/yt-dlp \
     && rm -rf /var/cache/apk/*
 
+# bgutil PO-token plugin for YouTube. The version must match the bgutil-pot image in the compose files.
+ARG BGUTIL_POT_VERSION=2.0.2
+RUN mkdir -p /etc/yt-dlp/plugins \
+    && curl -fsSL -o /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip \
+      "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/download/${BGUTIL_POT_VERSION}/bgutil-ytdlp-pot-provider.zip"
+
 RUN adduser -D -h /home/idolhub idolhub \
     && chown -R idolhub:idolhub /usr/local/bin
 

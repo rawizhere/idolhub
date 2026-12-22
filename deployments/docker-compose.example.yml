@@ -1,6 +1,6 @@
 services:
   idolhub:
-    image: rawizhere/idolhub:latest
+    image: ghcr.io/rawizhere/idolhub:latest
     build:
       context: ..
       dockerfile: deployments/Dockerfile
@@ -8,6 +8,7 @@ services:
     environment:
       - TZ=${TZ:-Europe/Moscow}
       - PORT=8080
+      - BGUTIL_POT_URL=${BGUTIL_POT_URL:-http://bgutil-pot:4416}
     ports:
       - "${PORT:-8080}:8080"
     volumes:
@@ -17,9 +18,11 @@ services:
     restart: unless-stopped
     depends_on:
       - camoufox
+      - bgutil-pot
 
 # Real-browser engine for authenticated instagram requests. Point the instagram_sidecar_url setting at http://camoufox:9100 to use it.
   camoufox:
+    image: ghcr.io/rawizhere/idolhub-camoufox:latest
     build:
       context: ./camoufox
     container_name: camoufox
@@ -31,6 +34,11 @@ services:
     restart: unless-stopped
     # firefox + instagram pages spike well past 1.5g; an oom kill leaves the sidecar serving 502s until restart
     mem_limit: 3g
+
+  # PO-token provider for YouTube downloads. The version must match BGUTIL_POT_VERSION in the Dockerfile.
+  bgutil-pot:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2-node
+    restart: unless-stopped
 
 volumes:
   app_data:
