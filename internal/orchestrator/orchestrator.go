@@ -84,12 +84,12 @@ type Orchestrator struct {
 	// fullResync holds task keys whose next scrape must be a full one (media was quarantined after their watermark).
 	fullResync map[string]bool
 	// blockUntil is the per-platform circuit breaker: no scrapes of that platform before the time.
-	blockUntil map[string]time.Time
+	blockUntil  map[string]time.Time
 	twitterMu   sync.Mutex
 	instagramMu sync.Mutex
-	jobCh      chan scrapeJob
-	logEvents  chan logEvent
-	runs       *store.RunStore
+	jobCh       chan scrapeJob
+	logEvents   chan logEvent
+	runs        *store.RunStore
 
 	slotMu   sync.Mutex
 	slotCond *sync.Cond
