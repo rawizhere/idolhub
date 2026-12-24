@@ -11,8 +11,7 @@ import (
 
 var (
 	thumbFlight singleflight.Group
-	// thumbSlots bounds how many previews are generated at once on request.
-	thumbSlots = make(chan struct{}, 2)
+	thumbSlots  = make(chan struct{}, 2)
 )
 
 func (t Target) fastDir() string {
@@ -22,7 +21,6 @@ func (t Target) fastDir() string {
 	return filepath.Join(t.thumbsDir, t.Platform, t.Username)
 }
 
-// thumbPaths lists the preview locations of a media file, preferred one first.
 func (t Target) thumbPaths(name string) []string {
 	thumb := filepath.Join(thumbsName, stem(name)+".jpg")
 	legacy := filepath.Join(t.Dir(), thumb)
@@ -32,7 +30,6 @@ func (t Target) thumbPaths(name string) []string {
 	return []string{legacy}
 }
 
-// misplacedThumb is where earlier builds wrote a preview under thumbsDir; the server never looks there.
 func (t Target) misplacedThumb(name string) string {
 	return filepath.Join(t.thumbsDir, t.Dir(), thumbsName, stem(name)+".jpg")
 }
@@ -42,12 +39,10 @@ func (t Target) removeThumbs(name string) {
 		_ = os.Remove(p)
 	}
 	if t.thumbsDir != "" {
-		// or MigrateThumbnails would move a stale one back into place
 		_ = os.Remove(t.misplacedThumb(name))
 	}
 }
 
-// findThumb returns the existing preview of a media file.
 func (t Target) findThumb(name string) (string, bool) {
 	for _, p := range t.thumbPaths(name) {
 		if _, err := os.Stat(p); err == nil {
@@ -57,7 +52,6 @@ func (t Target) findThumb(name string) (string, bool) {
 	return "", false
 }
 
-// RefreshThumbnail generates the preview of a media file, replacing an older one.
 func (t Target) RefreshThumbnail(name string) {
 	_ = download.GenerateThumbnail(t.Path(name), t.thumbPaths(name)[0])
 }
@@ -89,7 +83,6 @@ func (t Target) Thumbnail(thumbName string) (string, bool) {
 	return t.findThumb(thumbName)
 }
 
-// EnsureVideoThumbnails generates the missing previews of the target's videos.
 func (t Target) EnsureVideoThumbnails() {
 	for _, name := range t.Names() {
 		if !download.IsVideo(name) {

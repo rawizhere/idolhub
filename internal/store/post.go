@@ -142,7 +142,6 @@ func (s *PostStore) attachMedia(ctx context.Context, posts []Post) error {
 	return nil
 }
 
-// RenameMedia repoints one media row of a post at a new url and local file.
 func (s *PostStore) RenameMedia(ctx context.Context, postID int64, oldURL, newURL, file string) error {
 	if _, err := s.db.ExecContext(ctx,
 		`UPDATE post_media SET url = ?, file = ? WHERE post_id = ? AND url = ?`, newURL, file, postID, oldURL); err != nil {
@@ -159,7 +158,6 @@ FROM posts p WHERE platform = ? AND username = ?
 AND EXISTS (SELECT 1 FROM post_media m WHERE m.post_id = p.id AND m.file = '' AND m.kind <> 'youtube')`, platform, username)
 }
 
-// UnlinkFile clears a local file name from the account's media rows, so they can be linked again.
 func (s *PostStore) UnlinkFile(ctx context.Context, platform, username, file string) error {
 	if _, err := s.db.ExecContext(ctx, `
 UPDATE post_media SET file = '' WHERE file = ?
@@ -169,7 +167,6 @@ AND post_id IN (SELECT id FROM posts WHERE platform = ? AND username = ?)`, file
 	return nil
 }
 
-// LinkMedia records the local file of a media row that has none yet.
 func (s *PostStore) LinkMedia(ctx context.Context, postID int64, url, file string) error {
 	if _, err := s.db.ExecContext(ctx,
 		`UPDATE post_media SET file = ? WHERE post_id = ? AND url = ? AND file = ''`, file, postID, url); err != nil {

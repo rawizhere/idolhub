@@ -1,6 +1,5 @@
 import { fetchPlatforms } from "./api.js";
 
-// The server's platform list, in display order. main.js fills it before the first render.
 export const platforms = [];
 
 export async function loadPlatforms() {

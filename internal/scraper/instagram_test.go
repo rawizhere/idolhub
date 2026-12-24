@@ -204,7 +204,6 @@ func TestMigrateInstagramVideoNames(t *testing.T) {
 	}
 }
 
-// testTarget is the media folder of account u in a fresh working directory.
 func testTarget(t *testing.T, platform string) library.Target {
 	t.Helper()
 	t.Chdir(t.TempDir())

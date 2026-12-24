@@ -28,7 +28,6 @@ func addAccount(username string) func([]Account) ([]Account, error) {
 	}
 }
 
-// A settings save used to write back the account list it had read earlier and so deleted accounts added meanwhile.
 func TestUpdateSettingsLeavesAccountsAlone(t *testing.T) {
 	st := openConfig(t)
 	if _, err := UpdateAccounts(st, addAccount("a")); err != nil {

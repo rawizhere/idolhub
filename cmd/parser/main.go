@@ -133,7 +133,6 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	return json.NewDecoder(r.Body).Decode(v)
 }
 
-// routes is the whole HTTP interface of the app.
 func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /", a.serveStatic())
@@ -270,7 +269,6 @@ func main() {
 	orch.ShutdownSSE()
 	stopCtx, stopCancel := context.WithTimeout(shutdownCtx, 5*time.Second)
 	orch.Shutdown(stopCtx)
-	// the migrations record their progress in the store, which closes below
 	migrated := make(chan struct{})
 	go func() {
 		background.Wait()
@@ -470,7 +468,6 @@ func (a *App) handleScrapeClear(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("Clearing downloaded files for target", "user", username, "platform", platform)
 	err = a.orch.WhileIdle(platform, username, func() error {
-		// even a partly failed deletion leaves gaps that only a sync from the start fills
 		defer a.mediaIndex.Invalidate(platform, username)
 		defer a.orch.ResetTarget(platform, username)
 		return files.Clear()

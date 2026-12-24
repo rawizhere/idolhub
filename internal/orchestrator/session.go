@@ -22,7 +22,6 @@ func SessionFor(s config.Settings, acc config.Account) scraper.Session {
 	return SharedSession(s, acc.Platform)
 }
 
-// SharedSession returns the login a platform's accounts share.
 func SharedSession(s config.Settings, platform string) scraper.Session {
 	sess := scraper.Session{Cookies: s.Cookies(platform)}
 	if p, _ := scraper.PlatformByName(platform); p.Sidecar {
@@ -31,7 +30,6 @@ func SharedSession(s config.Settings, platform string) scraper.Session {
 	return sess
 }
 
-// sessionKey names the session a target uses: its own, or the one its platform shares.
 func sessionKey(platform, username string) string {
 	if acc, ok := account(platform, username); ok && acc.Cookies != "" {
 		return taskKey(platform, username)
@@ -44,7 +42,6 @@ func (o *Orchestrator) blockedLocked(platform, username string) (until time.Time
 	return until, time.Now().Before(until)
 }
 
-// blockLocked pauses the session a sync was rejected with, unless that session has been replaced since.
 func (o *Orchestrator) blockLocked(platform, username string, rejected scraper.Session) {
 	acc, _ := account(platform, username)
 	if SessionFor(config.GetConfig().Settings, acc) != rejected {
@@ -66,7 +63,6 @@ func (o *Orchestrator) ResetSessionBlock(platform, username string) {
 	delete(o.blockUntil, key)
 }
 
-// hintSessionRefresh tells the operator how to restore a stale session.
 func hintSessionRefresh(log *slog.Logger, err error) {
 	switch {
 	case errors.Is(err, scraper.ErrRateLimited):

@@ -18,8 +18,7 @@ import (
 const Root = "downloads"
 
 const (
-	thumbsName = "thumbnails"
-	// quarantineDir and duplicatesDir sit under Root; every walk of the library skips dot dirs.
+	thumbsName    = "thumbnails"
 	quarantineDir = ".quarantine"
 	duplicatesDir = ".duplicates"
 )
@@ -38,7 +37,6 @@ func ValidName(s string) bool {
 	return s != "." && !strings.Contains(s, "..") && nameRe.MatchString(s)
 }
 
-// Target is the files of one account.
 type Target struct {
 	Platform, Username string
 	thumbsDir          string
@@ -55,7 +53,6 @@ func Open(platform, username, thumbsDir string) (Target, error) {
 	return Target{Platform: platform, Username: username, thumbsDir: thumbsDir}, nil
 }
 
-// Accounts lists the accounts of a platform that have a folder.
 func Accounts(platform, thumbsDir string) []Target {
 	entries, err := os.ReadDir(filepath.Join(Root, platform))
 	if err != nil {
@@ -73,7 +70,6 @@ func Accounts(platform, thumbsDir string) []Target {
 	return out
 }
 
-// allAccounts lists every account folder, configured or not.
 func allAccounts(thumbsDir string) []Target {
 	entries, _ := os.ReadDir(Root)
 	var out []Target
@@ -88,13 +84,10 @@ type Guard func(platform, username string, fn func() error) error
 
 func (t Target) Dir() string { return filepath.Join(Root, t.Platform, t.Username) }
 
-// Path is where a media file of the target lives.
 func (t Target) Path(name string) string { return filepath.Join(t.Dir(), name) }
 
-// Prepare creates the target's folder.
 func (t Target) Prepare() error { return os.MkdirAll(t.Dir(), 0755) }
 
-// File is one finished media file.
 type File struct {
 	Name string
 	Size int64
@@ -111,7 +104,6 @@ func (t Target) Files() []File {
 	return out
 }
 
-// Names is Files without the sizes, which cost a stat per file.
 func (t Target) Names() []string {
 	var out []string
 	for _, e := range t.entries() {
@@ -128,7 +120,6 @@ func (t Target) entries() []fs.DirEntry {
 	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool { return e.IsDir() || inProgressName(e.Name()) })
 }
 
-// Clear deletes everything downloaded for the target, so the next sync starts from nothing.
 func (t Target) Clear() error {
 	if err := os.RemoveAll(t.Dir()); err != nil {
 		return err
@@ -161,7 +152,6 @@ func (t Target) Rename(username string) (Target, error) {
 				return t, fmt.Errorf("%w: %s", ErrExists, m[1])
 			}
 		}
-		// an archive without a folder is left over from an account that is gone
 		if err := removeIfExists(to.ArchivePath()); err != nil {
 			return t, err
 		}
@@ -178,12 +168,10 @@ func (t Target) Rename(username string) (Target, error) {
 	return to, nil
 }
 
-// RenameFile renames a media file and carries its previews along.
 func (t Target) RenameFile(from, to string) error {
 	if err := os.Rename(t.Path(from), t.Path(to)); err != nil {
 		return err
 	}
-	// a missing preview is generated on demand
 	newThumbs := t.thumbPaths(to)
 	for i, p := range t.thumbPaths(from) {
 		_ = os.Rename(p, newThumbs[i])
@@ -210,7 +198,6 @@ func (t Target) Delete(names []string) (int, error) {
 	return len(gone), t.forget(gone)
 }
 
-// SetDuplicateAside moves a redundant copy out of the library without deleting it.
 func (t Target) SetDuplicateAside(name string) error { return t.setAside(duplicatesDir, name) }
 
 func (t Target) setAside(dir, name string) error {
@@ -225,7 +212,6 @@ func (t Target) setAside(dir, name string) error {
 	return nil
 }
 
-// Usage counts files and their size.
 type Usage struct {
 	Files int   `json:"files"`
 	Bytes int64 `json:"bytes"`
@@ -262,13 +248,11 @@ func dirUsage(dir string) (media, thumbs Usage) {
 	return media, thumbs
 }
 
-// QuarantineUsage reports the truncated files kept for inspection.
 func QuarantineUsage() Usage {
 	media, thumbs := dirUsage(filepath.Join(Root, quarantineDir))
 	return Usage{Files: media.Files + thumbs.Files, Bytes: media.Bytes + thumbs.Bytes}
 }
 
-// ClearQuarantine deletes the truncated files kept for inspection.
 func ClearQuarantine() error { return os.RemoveAll(filepath.Join(Root, quarantineDir)) }
 
 // FreeBytes is the space left on the media volume, 0 when unknown.

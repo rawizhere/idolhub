@@ -12,7 +12,6 @@ import (
 	"idolhub/internal/igbrowser"
 )
 
-// igFetcher is the request surface scrapeInstagram needs; both the tls-client and the browser-sidecar paths implement it.
 type igFetcher interface {
 	doGet(ctx context.Context, apiURL, username string) ([]byte, error)
 	doGraphQL(ctx context.Context, username, userID, after string, count int) ([]byte, error)

@@ -84,10 +84,8 @@ func (a *App) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, configDTO{Settings: settings, CookieStatus: status})
 }
 
-// errInvalidSettings marks a rejected request, as opposed to a failure to store it.
 var errInvalidSettings = errors.New("invalid settings")
 
-// applyTo writes the request onto the stored settings and converts cookie-editor JSON exports to Netscape.
 func (d configDTO) applyTo(cur *config.Settings) error {
 	next := d.Settings
 	if err := validateSyncSettings(syncSettings{AutoSyncInterval: next.AutoSyncInterval, QuietHours: next.QuietHours, MaxConcurrent: next.MaxConcurrent}); err != nil {
@@ -133,7 +131,6 @@ func (a *App) handleConfigPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// a new session means the operator fixed the old one, so its syncs may go on
 	for _, p := range scraper.Platforms() {
 		if orchestrator.SharedSession(before, p.Name) != orchestrator.SharedSession(after, p.Name) {
 			a.orch.ResetSessionBlock(p.Name, "")
@@ -146,7 +143,6 @@ func (a *App) handleConfigPost(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-// importSidecarCookies hands the Instagram session to the camoufox sidecar.
 func importSidecarCookies(sidecarURL, netscape string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()

@@ -178,7 +178,6 @@ func TestInvalidateShowsNewFiles(t *testing.T) {
 	}
 }
 
-// A load that began before an invalidation must not leave its stale result behind.
 func TestCacheDropDuringLoad(t *testing.T) {
 	var c cache[int]
 	c.get("a", func() (int, error) {

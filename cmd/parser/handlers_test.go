@@ -23,7 +23,6 @@ const (
 	aliceFile = "2024-01-02_03-04-05_1.jpg"
 )
 
-// newServer runs the app with one target, twitter/alice, that has one photo. A sync succeeds on a send to finish.
 func newServer(t *testing.T) (h http.Handler, started chan scraper.Options, finish chan struct{}) {
 	t.Helper()
 	t.Chdir(t.TempDir())

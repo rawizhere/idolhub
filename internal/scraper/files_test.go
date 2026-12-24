@@ -102,8 +102,7 @@ func TestLinkPostFiles(t *testing.T) {
 
 	want := map[string]string{
 		"https://pbs.twimg.com/media/AbC.jpg?name=orig": "2026-01-02_03-04-05_AbC.jpg",
-		// which of the two videos was saved is unknown, so the file must not keep the name of the first
-		"https://video.twimg.com/a/one.mp4?tag=12": "2026-01-02_03-04-05_42_video_old.mp4",
+		"https://video.twimg.com/a/one.mp4?tag=12":      "2026-01-02_03-04-05_42_video_old.mp4",
 		"77.mp4":                      "2026-01-02_03-04-05_77.mp4",
 		"https://cdn/v/5_6_n.jpg?x=1": "2025-12-31_00-00-00_5_6_n.jpg",
 		"7677938415496662293":         "2026-08-25_12-02-23_7677938415496662293.mp4",
@@ -111,7 +110,6 @@ func TestLinkPostFiles(t *testing.T) {
 	}
 	var resyncs []string
 	resync := func(platform, username string) { resyncs = append(resyncs, platform+"/"+username) }
-	// the second round checks that a restart changes nothing
 	for range 2 {
 		LinkPostFiles(ctx, posts, "", resync)
 		for platform := range files {
@@ -133,7 +131,6 @@ func TestLinkPostFiles(t *testing.T) {
 	}
 }
 
-// A full sync brings both videos of the tweet; the old copy then leaves the library.
 func TestOldTweetVideoIsRetired(t *testing.T) {
 	files := testTarget(t, "twitter")
 	touch(t, files, "2026-01-02_03-04-05_1_video_old.mp4", "2026-01-02_03-04-05_1_video.mp4")
@@ -177,7 +174,6 @@ func TestBrowserStatusErrors(t *testing.T) {
 	}
 }
 
-// fakeSidecar answers like the Instagram browser sidecar; answer gets the requested page.
 func fakeSidecar(t *testing.T, answer func(url string) (int, string)) Session {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -228,7 +224,6 @@ func TestInstagramRespectsMediaToggles(t *testing.T) {
 	if m := list[1].Media; len(m) != 1 || m[0].File != "2026-06-23_09-00-01_101_n.jpg" {
 		t.Errorf("photo post media = %+v", m)
 	}
-	// a video from an earlier sync must keep its caption when videos are turned off
 	if m := list[0].Media; len(m) != 1 || m[0].File != "2026-06-23_09-00-02_102.mp4" {
 		t.Errorf("video post media = %+v", m)
 	}

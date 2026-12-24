@@ -192,7 +192,6 @@ func jsonError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-// handlePlatforms describes the supported platforms, so the UI does not keep its own list.
 func (a *App) handlePlatforms(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"platforms": scraper.Platforms()})
 }
@@ -269,7 +268,6 @@ func (a *App) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if patch.Username != nil && *patch.Username != username {
-		// a rejected patch must not leave the account renamed
 		if _, err := patch.apply(&config.Account{}); err != nil {
 			jsonError(w, http.StatusBadRequest, err.Error())
 			return
@@ -366,7 +364,6 @@ func (a *App) renameAccount(platform, from, toRaw string) (string, int, error) {
 	return to, http.StatusOK, nil
 }
 
-// renameRows renames the account in the store and the config under one lock, so no edit can write the old name back.
 func (a *App) renameRows(platform, from, to string) error {
 	renamed := false
 	_, err := config.UpdateAccounts(a.st, func(accs []config.Account) ([]config.Account, error) {
@@ -426,7 +423,6 @@ func (a *App) handleAccountRuns(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
 }
 
-// handleFilterPreview counts stored posts the given keyword filters would keep.
 func (a *App) handleFilterPreview(w http.ResponseWriter, r *http.Request) {
 	platform, username := r.PathValue("platform"), r.PathValue("username")
 	filters, err := cleanFilters(r.URL.Query()["f"])

@@ -13,13 +13,11 @@ import (
 // cacheTTL bounds how long a view can miss changes made outside the app, such as files copied into downloads/.
 const cacheTTL = 10 * time.Minute
 
-// cache keeps one value per key until it expires or is dropped. Concurrent misses share one load.
 type cache[V any] struct {
 	mu      sync.Mutex
 	entries map[string]cacheEntry[V]
-	// gen counts drops per lowercase key, so a load that started before a drop cannot store its stale result
-	gen    map[string]int
-	flight singleflight.Group
+	gen     map[string]int
+	flight  singleflight.Group
 }
 
 type cacheEntry[V any] struct {
@@ -27,7 +25,6 @@ type cacheEntry[V any] struct {
 	at time.Time
 }
 
-// get returns the cached value or loads it. A value that comes with an error is returned but not kept.
 func (c *cache[V]) get(key string, load func() (V, error)) V {
 	c.mu.Lock()
 	e, ok := c.entries[key]
@@ -51,7 +48,6 @@ func (c *cache[V]) get(key string, load func() (V, error)) V {
 	return v.(V)
 }
 
-// drop forgets a key in every letter case: handles ignore case, but folders may not.
 func (c *cache[V]) drop(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

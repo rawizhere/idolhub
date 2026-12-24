@@ -29,7 +29,6 @@ func ParseNetscape(raw, domainSuffix string) ([]*fhttp.Cookie, error) {
 		}
 		parts := strings.SplitN(line, "\t", 8)
 		if len(parts) < 7 {
-			// the line itself may be a secret, and errors reach the logs and the UI
 			return nil, fmt.Errorf("line %d is not a netscape cookie line", i+1)
 		}
 		domain := parts[0]

@@ -95,7 +95,6 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 	}
 	opts.OnProgress(30)
 
-	// queued maps a media url to its file: a url repeated by a later tweet is not fetched twice but still linked
 	queued := make(map[string]string)
 	postsSaved := 0
 	taken := 0
@@ -146,7 +145,6 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 				file = item.File
 				queued[item.URL] = file
 			}
-			// media that is switched off is still recorded, so files from earlier syncs keep their post
 			if !seen && t.wants(item.Kind != "photo") {
 				select {
 				case jobs <- item:
@@ -206,7 +204,6 @@ func twitterPhotoURL(raw string) string {
 	return u.String()
 }
 
-// tweetItems lists the media of a tweet with their file names. Videos are numbered: _video.mp4, _video2.mp4 and so on.
 func tweetItems(tw *xscraper.Tweet, dateStr string) []twitterItem {
 	var items []twitterItem
 	for _, raw := range tw.Photos {
@@ -229,7 +226,6 @@ func tweetItems(tw *xscraper.Tweet, dateStr string) []twitterItem {
 	return items
 }
 
-// tweetVideoSuffix ends the file name of the nth video of a tweet, counted from 1.
 func tweetVideoSuffix(n int) string {
 	if n == 1 {
 		return videoSuffix
@@ -237,7 +233,6 @@ func tweetVideoSuffix(n int) string {
 	return fmt.Sprintf("_video%d.mp4", n)
 }
 
-// uniqueMedia drops repeated urls: a post stores each url once.
 func uniqueMedia(media []store.PostMedia) []store.PostMedia {
 	seen := map[string]bool{}
 	return slices.DeleteFunc(media, func(m store.PostMedia) bool {

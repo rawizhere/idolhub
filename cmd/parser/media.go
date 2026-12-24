@@ -17,7 +17,6 @@ import (
 
 const maxBulkFiles = 2000
 
-// openTarget names an account's files.
 func openTarget(platform, username string) (library.Target, error) {
 	return library.Open(platform, username, config.GetConfig().ThumbnailsDir)
 }
@@ -55,7 +54,6 @@ func (a *App) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, path)
 }
 
-// openSelection validates a bulk request and opens its target.
 func openSelection(platform, username string, names []string) (library.Target, error) {
 	if len(names) == 0 || len(names) > maxBulkFiles {
 		return library.Target{}, errors.New("select between 1 and " + strconv.Itoa(maxBulkFiles) + " files")

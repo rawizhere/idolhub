@@ -17,7 +17,6 @@ import (
 	"idolhub/internal/store"
 )
 
-// File is one media file with what its post says about it.
 type File struct {
 	Platform     string `json:"platform"`
 	Username     string `json:"username"`
@@ -34,7 +33,6 @@ type File struct {
 	text searchText
 }
 
-// Post is a stored post with the files it brought.
 type Post struct {
 	ID        string
 	Date      string // YYYY-MM-DD
@@ -49,7 +47,6 @@ type Post struct {
 	text     searchText
 }
 
-// YouTubeLink is a video a post links to.
 type YouTubeLink struct {
 	URL, VideoID string
 }
@@ -65,7 +62,6 @@ func NewIndex(posts *store.PostStore) *Index {
 	return &Index{posts: posts}
 }
 
-// snapshot is everything known about one account, files and posts newest first.
 type snapshot struct {
 	files []File
 	posts []Post
@@ -75,7 +71,6 @@ func keyOf(platform, username string) string {
 	return platform + "/" + username
 }
 
-// Count returns the number of media files of an account.
 func (x *Index) Count(platform, username string) int {
 	t, err := library.Open(platform, username, "")
 	if err != nil {
@@ -84,7 +79,6 @@ func (x *Index) Count(platform, username string) int {
 	return len(x.listFiles(t))
 }
 
-// Invalidate makes the next view of an account read the disk and the store again.
 func (x *Index) Invalidate(platform, username string) {
 	key := keyOf(platform, username)
 	x.files.drop(key)
@@ -94,7 +88,6 @@ func (x *Index) Invalidate(platform, username string) {
 func (x *Index) listFiles(t library.Target) []library.File {
 	return x.files.get(keyOf(t.Platform, t.Username), func() ([]library.File, error) {
 		files := t.Files()
-		// names start with the date and time; the ones without a date go last
 		slices.SortFunc(files, func(a, b library.File) int {
 			return cmp.Or(cmp.Compare(nameDate(b.Name), nameDate(a.Name)), cmp.Compare(b.Name, a.Name))
 		})
@@ -102,7 +95,6 @@ func (x *Index) listFiles(t library.Target) []library.File {
 	})
 }
 
-// open returns the account's snapshot, or library.ErrInvalidName for a name that is not an account.
 func (x *Index) open(platform, username string) (*snapshot, error) {
 	t, err := library.Open(platform, username, "")
 	if err != nil {
@@ -148,7 +140,6 @@ func newSnapshot(t library.Target, files []library.File, rows []store.Post) *sna
 		byName[f.Name] = &s.files[i]
 	}
 
-	// captions first, so the copies of a file inside its posts carry the complete one
 	captions := make([]string, len(rows))
 	for i, row := range rows {
 		captions[i] = strings.TrimSpace(tcoRe.ReplaceAllString(row.Text, ""))
@@ -196,7 +187,6 @@ func newSnapshot(t library.Target, files []library.File, rows []store.Post) *sna
 	return s
 }
 
-// postFiles lists the local file names of a post, each once.
 func postFiles(p store.Post) []string {
 	var names []string
 	for _, m := range p.Media {
@@ -207,7 +197,6 @@ func postFiles(p store.Post) []string {
 	return names
 }
 
-// nameDate reads the date from a YYYY-MM-DD_HH-MM-SS_ file name prefix.
 func nameDate(name string) string {
 	if len(name) < len(time.DateOnly) {
 		return ""

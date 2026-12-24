@@ -18,7 +18,6 @@ import (
 	"idolhub/internal/store"
 )
 
-// call is one sync the fake scraper received; it runs until the test finishes it.
 type call struct {
 	ctx    context.Context
 	target scraper.Target
@@ -88,7 +87,6 @@ func (f fixture) setAccounts(accounts ...config.Account) {
 	f.SyncTargets()
 }
 
-// next waits for the scraper to be called.
 func (f fixture) next() call {
 	f.t.Helper()
 	select {
@@ -100,7 +98,6 @@ func (f fixture) next() call {
 	}
 }
 
-// noneStarted checks that no further sync has started.
 func (f fixture) noneStarted() {
 	f.t.Helper()
 	select {
@@ -136,7 +133,6 @@ func (f fixture) waitStatus(platform, username, status string) TaskProgress {
 	}
 }
 
-// sync runs one sync to its end and returns what the scraper was given.
 func (f fixture) sync(platform, username string, result error) call {
 	f.t.Helper()
 	f.StartScrape(platform, username, false)
@@ -164,7 +160,6 @@ func TestSyncMovesTheWatermark(t *testing.T) {
 	}
 }
 
-// Erase files must make the next sync download everything again, without a restart.
 func TestResetTargetForgetsTheWatermark(t *testing.T) {
 	f := newFixture(t, acc("tiktok", "idol"))
 	f.sync("tiktok", "idol", nil)
@@ -191,7 +186,6 @@ func TestSaveTextBackfillsOnce(t *testing.T) {
 	}
 }
 
-// Text also needs a full sync when no sync has succeeded yet but files are already on disk.
 func TestSaveTextBackfillsWithoutWatermark(t *testing.T) {
 	withText := acc("instagram", "idol")
 	withText.SaveText = true
@@ -211,7 +205,6 @@ func TestFullResyncRequest(t *testing.T) {
 	if c := f.sync("tiktok", "Idol", errors.New("network")); !c.opts.ForceFull {
 		t.Error("requested full sync ran as an incremental one")
 	}
-	// it failed, so the request stands; one more arrives while the retry runs
 	f.StartScrape("tiktok", "Idol", false)
 	c := f.next()
 	if !c.opts.ForceFull || !c.opts.LastSync.IsZero() {
@@ -228,7 +221,6 @@ func TestFullResyncRequest(t *testing.T) {
 	}
 }
 
-// A platform that syncs one target at a time must not use up the slots of the others.
 func TestSerialPlatformLeavesSlots(t *testing.T) {
 	f := newFixture(t, acc("instagram", "a"), acc("instagram", "b"), acc("instagram", "c"), acc("tiktok", "d"), acc("youtube", "e"))
 	for _, a := range config.GetConfig().Accounts {
@@ -290,7 +282,6 @@ func TestLongQueueDoesNotBlock(t *testing.T) {
 	}
 }
 
-// A rejected session stops the targets that already wait in the queue, not only new requests.
 func TestRejectedSessionStopsTheQueue(t *testing.T) {
 	f := newFixture(t, acc("twitter", "a"), acc("twitter", "b"), acc("tiktok", "c"))
 	f.StartScrape("twitter", "a", false)
@@ -308,14 +299,12 @@ func TestRejectedSessionStopsTheQueue(t *testing.T) {
 	f.sync("twitter", "b", nil)
 }
 
-// A rate limit leaves the session alone.
 func TestRateLimitDoesNotPause(t *testing.T) {
 	f := newFixture(t, acc("instagram", "a"))
 	f.sync("instagram", "a", scraper.ErrRateLimited)
 	f.sync("instagram", "a", nil)
 }
 
-// Cookies saved for one account are a session of their own: neither pause affects the other.
 func TestOwnSessionPausesAlone(t *testing.T) {
 	own := acc("instagram", "own")
 	own.Cookies = "own cookies"
@@ -337,7 +326,6 @@ func TestOwnSessionPausesAlone(t *testing.T) {
 	f.sync("instagram", "own", nil)
 }
 
-// Cookies replaced while a sync runs must not be paused for the failure of the old ones.
 func TestReplacedSessionIsNotPaused(t *testing.T) {
 	f := newFixture(t, acc("twitter", "a"))
 	f.StartScrape("twitter", "a", false)
@@ -390,7 +378,6 @@ func TestWhileIdle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// the sync asked for meanwhile starts now
 	c := f.next()
 	if err := f.WhileIdle("tiktok", "idol", func() error { t.Error("ran during a sync"); return nil }); !errors.Is(err, ErrBusy) {
 		t.Errorf("error = %v, want ErrBusy", err)
@@ -398,7 +385,6 @@ func TestWhileIdle(t *testing.T) {
 	c.result <- nil
 }
 
-// Requests during the startup migrations must not start syncs or change files.
 func TestNothingRunsBeforeOpen(t *testing.T) {
 	f := newFixture(t, acc("tiktok", "idol"))
 	closed := New(f.mediaIndex, f.st, f.scrape)
@@ -410,7 +396,6 @@ func TestNothingRunsBeforeOpen(t *testing.T) {
 	}
 }
 
-// Removing an account and adding it again must not free files that are still being changed.
 func TestHoldSurvivesRemoval(t *testing.T) {
 	f := newFixture(t, acc("tiktok", "idol"))
 	_ = f.WhileIdle("tiktok", "idol", func() error {
@@ -468,7 +453,6 @@ func TestRenameKeepsState(t *testing.T) {
 		if err := f.st.Accounts.Rename(context.Background(), "tiktok", "old", "new"); err != nil {
 			return err
 		}
-		// another request that syncs the targets halfway through must not lose the state
 		f.setAccounts(acc("tiktok", "new"), acc("tiktok", "other"))
 		return nil
 	})
@@ -484,7 +468,6 @@ func TestRenameKeepsState(t *testing.T) {
 	}
 }
 
-// The sync of a removed account may still write to the folder that the rename would take over.
 func TestRenameWaitsForTheNewName(t *testing.T) {
 	f := newFixture(t, acc("tiktok", "old"), acc("tiktok", "new"))
 	f.StartScrape("tiktok", "new", false)
@@ -497,7 +480,6 @@ func TestRenameWaitsForTheNewName(t *testing.T) {
 	c.result <- nil
 }
 
-// slog.With must not detach a logger from the task logs.
 func TestTaskLogKeepsLoggerAttrs(t *testing.T) {
 	events := make(chan logEvent, 1)
 	log := slog.New(&taskLogHandler{Handler: slog.NewJSONHandler(io.Discard, nil), events: events})

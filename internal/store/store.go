@@ -64,7 +64,6 @@ func (s *Store) Close() error {
 	return s.DB.Close()
 }
 
-// inTx runs fn in one transaction and rolls back when it fails.
 func inTx(ctx context.Context, db *sql.DB, what string, fn func(*sql.Tx) error) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {

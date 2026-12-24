@@ -13,10 +13,8 @@ import (
 	"idolhub/internal/store"
 )
 
-// maxRunTime bounds one sync; the time spent in the queue does not count.
 const maxRunTime = 2 * time.Hour
 
-// account finds a configured target. One that was just removed gets default settings and the shared session.
 func account(platform, username string) (config.Account, bool) {
 	for _, acc := range config.GetConfig().Accounts {
 		if acc.Platform == platform && strings.EqualFold(acc.Username, username) {
@@ -55,7 +53,6 @@ func (o *Orchestrator) StartScrape(platform, username string, forceFull bool) {
 	o.dispatchLocked()
 }
 
-// dispatchLocked starts every queued target that may run now, oldest first.
 func (o *Orchestrator) dispatchLocked() {
 	limit := config.GetConfig().Concurrency()
 	for _, t := range slices.Clone(o.pending) {
@@ -65,7 +62,6 @@ func (o *Orchestrator) dispatchLocked() {
 		if o.laneBusyLocked(t) {
 			continue
 		}
-		// the session may have been rejected while the target waited
 		if until, blocked := o.blockedLocked(t.Platform, t.Username); blocked {
 			o.dequeueLocked(t)
 			slog.Warn("Skipping queued sync, the session was rejected; save a new session to resume",
@@ -76,10 +72,8 @@ func (o *Orchestrator) dispatchLocked() {
 	}
 }
 
-// laneBusyLocked reports whether t has to wait: for a change of its files, or for another sync.
 func (o *Orchestrator) laneBusyLocked(t *target) bool {
 	key := taskKey(t.Platform, t.Username)
-	// a target that was removed and added again may still have its old sync running
 	if o.held[key] || o.running[key] != nil {
 		return true
 	}
@@ -98,7 +92,6 @@ func (o *Orchestrator) removePendingLocked(t *target) {
 	o.pending = slices.DeleteFunc(o.pending, func(p *target) bool { return p == t })
 }
 
-// dequeueLocked takes a waiting target out of the queue; any other target is left alone.
 func (o *Orchestrator) dequeueLocked(t *target) {
 	if t.Status == statusQueued {
 		o.removePendingLocked(t)
@@ -115,7 +108,6 @@ func (o *Orchestrator) startLocked(t *target) {
 	t.cancel = cancel
 	o.running[key] = t
 	o.setStatusLocked(t, statusRunning, 5)
-	// neither changes while the target runs; run reads them without the lock
 	platform, username, watermark := t.Platform, t.Username, t.watermark
 	o.wg.Go(func() {
 		defer cancel()
@@ -123,7 +115,6 @@ func (o *Orchestrator) startLocked(t *target) {
 	})
 }
 
-// run does one sync of a target and records the outcome.
 func (o *Orchestrator) run(ctx context.Context, t *target, platform, username string, watermark time.Time, full bool) {
 	log := slog.With("user", username, "platform", platform)
 	cfg := config.GetConfig()
@@ -132,7 +123,6 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	backfilled := t.backfilled
 	o.mu.RUnlock()
 	if !full && acc.SaveText && !backfilled {
-		// no text stored yet: only a full pass looks past files that are already on disk
 		count, err := o.posts.CountByAccount(ctx, platform, username)
 		if err != nil {
 			log.Warn("Failed to count stored posts", "error", err)
@@ -158,12 +148,10 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	if since, err := time.ParseInLocation(time.DateOnly, acc.SinceDate, time.Local); err == nil {
 		opts.Since = since
 	}
-	// the cap bounds how far back a first or full sync reaches; the others stop at the watermark anyway
 	if watermark.IsZero() {
 		opts.MaxPosts = acc.MaxPosts
 	}
 
-	// the next watermark is the start time: posts published during a long sync must not be skipped
 	started := time.Now()
 	runCtx, stop := context.WithTimeout(ctx, maxRunTime)
 	err := o.scrape(runCtx, scraper.Target{
@@ -176,7 +164,6 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		DownloadVideos: acc.ShouldDownloadVideos(),
 	}, opts)
 	if err == nil {
-		// a sync cut short is not complete, whatever it returned
 		err = runCtx.Err()
 	}
 	stop()
@@ -244,7 +231,6 @@ func (o *Orchestrator) recordRun(platform, username string, started time.Time, f
 	}
 }
 
-// ConcurrencyChanged starts waiting syncs after the limit was raised.
 func (o *Orchestrator) ConcurrencyChanged() {
 	o.mu.Lock()
 	defer o.mu.Unlock()

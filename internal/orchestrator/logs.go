@@ -20,7 +20,6 @@ type logEvent struct {
 	msg      string
 }
 
-// captureLogs makes the process log also feed the task logs.
 func (o *Orchestrator) captureLogs() {
 	go func() {
 		for evt := range o.logEvents {
@@ -30,7 +29,6 @@ func (o *Orchestrator) captureLogs() {
 	slog.SetDefault(slog.New(&taskLogHandler{Handler: slog.NewJSONHandler(os.Stderr, nil), events: o.logEvents}))
 }
 
-// taskLogHandler copies each record to events. It never blocks or takes o.mu, so code that holds the lock may log.
 type taskLogHandler struct {
 	slog.Handler
 	events chan<- logEvent
@@ -75,7 +73,6 @@ func (h *taskLogHandler) Handle(ctx context.Context, r slog.Record) error {
 	return h.Handler.Handle(ctx, r)
 }
 
-// appendLog adds a line to the global log and to the targets it names.
 func (o *Orchestrator) appendLog(evt logEvent) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -105,7 +102,6 @@ func pushLog(logs []TaskLog, evt logEvent, msg string) []TaskLog {
 	return logs
 }
 
-// logTargetsLocked finds the targets of a line. Without a platform it prefers the active targets of that username.
 func (o *Orchestrator) logTargetsLocked(platform, username string) []*target {
 	if platform != "" {
 		if t, ok := o.targets[taskKey(platform, username)]; ok {

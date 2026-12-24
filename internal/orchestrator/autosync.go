@@ -9,14 +9,12 @@ import (
 	"idolhub/internal/config"
 )
 
-// LastSyncTime is when the last automatic round finished.
 func (o *Orchestrator) LastSyncTime() time.Time {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	return o.lastSync
 }
 
-// pause waits for d and reports false when the orchestrator shuts down first.
 func (o *Orchestrator) pause(d time.Duration) bool {
 	select {
 	case <-o.ctx.Done():
@@ -56,7 +54,6 @@ func (o *Orchestrator) autoSyncLoop() {
 	}
 }
 
-// autoSyncRound queues every account once and reports false on shutdown.
 func (o *Orchestrator) autoSyncRound() bool {
 	// random order and uneven gaps: a fixed sequence at fixed gaps reads as a batch job
 	accs := slices.Clone(config.GetConfig().Accounts)
@@ -66,7 +63,6 @@ func (o *Orchestrator) autoSyncRound() bool {
 			slog.Info("Quiet hours started, leaving the remaining targets for the next run")
 			return true
 		}
-		// a round takes hours, so the account may have been paused or removed since it began
 		acc, ok := account(listed.Platform, listed.Username)
 		if !ok || acc.Paused || o.IsActive(acc.Platform, acc.Username) {
 			continue

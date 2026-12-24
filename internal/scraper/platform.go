@@ -10,7 +10,6 @@ import (
 type Platform struct {
 	Name  string `json:"name"`
 	Label string `json:"label"`
-	// Short is the label for tight spots.
 	Short string `json:"short"`
 	// Profile is the profile link without its scheme; {user} stands for the username.
 	Profile string `json:"profile"`
@@ -61,10 +60,8 @@ var platforms = []Platform{
 	},
 }
 
-// Platforms lists the supported platforms in display order.
 func Platforms() []Platform { return slices.Clone(platforms) }
 
-// PlatformByName finds a supported platform.
 func PlatformByName(name string) (Platform, bool) {
 	i := slices.IndexFunc(platforms, func(p Platform) bool { return p.Name == name })
 	if i < 0 {
@@ -73,7 +70,6 @@ func PlatformByName(name string) (Platform, bool) {
 	return platforms[i], true
 }
 
-// Scrape downloads what is new for a target.
 func Scrape(ctx context.Context, t Target, opts Options) error {
 	p, ok := PlatformByName(t.Platform)
 	if !ok {

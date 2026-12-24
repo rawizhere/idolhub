@@ -9,11 +9,8 @@ import (
 	"github.com/agnivade/levenshtein"
 )
 
-// searchText is what a query is matched against, already lowercased.
 type searchText struct {
-	// exact fields must contain the query word as typed.
 	exact []string
-	// words come from the caption, where a small typo is forgiven.
 	words []string
 }
 
@@ -27,15 +24,13 @@ func newSearchText(caption string, exact ...string) searchText {
 	return st
 }
 
-// matcher is one parsed query. Every word of it must match.
 type matcher []queryWord
 
 type queryWord struct {
 	text  string
 	runes int
 	typos int
-	// seen remembers the verdict per caption word: captions repeat the same words a lot
-	seen map[string]bool
+	seen  map[string]bool
 }
 
 func newMatcher(query string) matcher {
@@ -47,7 +42,6 @@ func newMatcher(query string) matcher {
 	return m
 }
 
-// typosAllowed keeps short words exact: two edits turn most of them into a different word.
 func typosAllowed(runes int) int {
 	switch {
 	case runes < 4:

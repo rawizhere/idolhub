@@ -26,7 +26,6 @@ type twOrigJob struct {
 	url  string
 }
 
-// twOrigBatch is how many photos are replaced before a waiting sync gets its turn.
 const twOrigBatch = 100
 
 // MigrateTwitterOrigPhotos upgrades previously downloaded Twitter photos to name=orig once per account.
@@ -78,7 +77,6 @@ func MigrateTwitterOrigPhotos(ctx context.Context, settings *store.SettingsStore
 		log := slog.With("user", username, "platform", t.Platform)
 		log.Info("Upgrading existing Twitter photos to orig", "files", len(jobs))
 		upgrade := func(ctx context.Context, j twOrigJob) download.Result {
-			// deleted or renamed since the scan
 			if _, err := os.Stat(t.Path(j.name)); err != nil {
 				return download.Skipped
 			}
@@ -115,7 +113,6 @@ func MigrateTwitterOrigPhotos(ctx context.Context, settings *store.SettingsStore
 				counts.Failed += c.Failed
 				return nil
 			})
-			// the guard fails only when the app shuts down
 			if err != nil {
 				break
 			}

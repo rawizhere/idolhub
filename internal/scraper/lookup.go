@@ -29,7 +29,6 @@ type Profile struct {
 	Private   bool   `json:"private,omitempty"`
 }
 
-// twitterErr translates the X client's errors to the ones callers of this package check for.
 func twitterErr(err error) error {
 	switch {
 	case errors.Is(err, xscraper.ErrNotFound):

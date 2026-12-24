@@ -29,7 +29,6 @@ func probeVideoCodec(ctx context.Context, srcPath string) (string, error) {
 	return strings.ToLower(strings.TrimSpace(string(out))), nil
 }
 
-// transcodeToH264 replaces a video of the target with an H.264 MP4 and refreshes its preview.
 func transcodeToH264(ctx context.Context, t library.Target, name string) error {
 	srcPath := t.Path(name)
 	info, err := os.Stat(srcPath)
@@ -73,13 +72,11 @@ func incompatibleCodec(codec string) bool {
 	return codec == "hevc" || codec == "h265" || codec == "bytevc1"
 }
 
-// needsTranscoding probes a video of the target; only finished files are ever listed by the library.
 func needsTranscoding(ctx context.Context, t library.Target, name string) (bool, error) {
 	codec, err := probeVideoCodec(ctx, t.Path(name))
 	return incompatibleCodec(codec), err
 }
 
-// ensureVideoCodecs transcodes the target's HEVC/ByteVC1 videos to H.264.
 func ensureVideoCodecs(ctx context.Context, t library.Target) {
 	for _, name := range t.Names() {
 		if !download.IsVideo(name) {

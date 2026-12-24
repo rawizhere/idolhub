@@ -33,7 +33,6 @@ func QuarantineIncomplete(thumbsDir string, guard Guard) ([]Target, error) {
 			}
 		}
 	}
-	// truncated downloads are rare, so a large share means the checker misreads some format; a fixed build retries
 	if limit := max(50, checked/20); flagged > limit {
 		return nil, fmt.Errorf("integrity check flagged %d of %d files (limit %d); nothing moved, see the first ones in the log", flagged, checked, limit)
 	}
@@ -57,7 +56,6 @@ func QuarantineIncomplete(thumbsDir string, guard Guard) ([]Target, error) {
 	return affected, nil
 }
 
-// quarantine moves the files that are still incomplete and reports whether it moved any.
 func (t Target) quarantine(names []string) bool {
 	log := slog.With("user", t.Username, "platform", t.Platform)
 	var moved []string

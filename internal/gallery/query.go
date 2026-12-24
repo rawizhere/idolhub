@@ -11,9 +11,8 @@ import (
 )
 
 const (
-	pageSize    = 48
-	searchLimit = 200
-	// minSearchRunes keeps a single typed letter from listing the whole library.
+	pageSize       = 48
+	searchLimit    = 200
 	minSearchRunes = 2
 )
 
@@ -26,11 +25,9 @@ type Filter struct {
 	OldestFirst         bool
 }
 
-// Page is one page of a listing.
 type Page[T any] struct {
 	Items []T
-	// More reports whether another page follows.
-	More bool
+	More  bool
 }
 
 // Files returns one page of an account's files; pages count from 1.
@@ -67,7 +64,6 @@ func paginate[T any](items []T, reverse bool, page int, keep func(T) bool) Page[
 	if reverse {
 		slices.Reverse(kept)
 	}
-	// compare before multiplying: a huge page number from the URL would overflow
 	if page < 1 || page-1 > len(kept)/pageSize {
 		return Page[T]{Items: kept[:0]}
 	}
@@ -93,7 +89,6 @@ func (f Filter) matchTags(tags []string) bool {
 	})
 }
 
-// Account names one account to look through.
 type Account struct {
 	Platform, Username string
 }
@@ -121,19 +116,16 @@ func (x *Index) Search(accounts []Account, query string) (files []File, total in
 	return newest(files, searchLimit), total
 }
 
-// Recent returns the newest files across accounts.
 func (x *Index) Recent(accounts []Account, limit int) []File {
 	files := []File{}
 	for _, acc := range accounts {
 		if s, err := x.open(acc.Platform, acc.Username); err == nil {
-			// each account's files are sorted, so the overall newest are among its first
 			files = append(files, s.files[:min(limit, len(s.files))]...)
 		}
 	}
 	return newest(files, limit)
 }
 
-// newest sorts files in place; names start with the date and time, so they order files within a day.
 func newest(files []File, limit int) []File {
 	slices.SortStableFunc(files, func(a, b File) int {
 		return cmp.Or(cmp.Compare(b.Date, a.Date), cmp.Compare(b.Filename, a.Filename))
@@ -141,13 +133,11 @@ func newest(files []File, limit int) []File {
 	return files[:min(limit, len(files))]
 }
 
-// TagCount is how many posts carry a hashtag.
 type TagCount struct {
 	Tag   string `json:"tag"`
 	Count int    `json:"count"`
 }
 
-// Meta is what the gallery filters offer for an account.
 type Meta struct {
 	FileCount int        `json:"file_count"`
 	PostCount int        `json:"post_count"`
@@ -155,7 +145,6 @@ type Meta struct {
 	Hashtags  []TagCount `json:"hashtags"`
 }
 
-// Meta counts an account's files and posts and lists the years and hashtags to filter by.
 func (x *Index) Meta(platform, username string) (Meta, error) {
 	s, err := x.open(platform, username)
 	if err != nil {
@@ -188,7 +177,6 @@ func (x *Index) Meta(platform, username string) (Meta, error) {
 	return m, nil
 }
 
-// PreviewFilters counts the stored posts that keyword filters would keep, by the scraper's own rule.
 func (x *Index) PreviewFilters(platform, username string, filters []string) (total, matched int, err error) {
 	s, err := x.open(platform, username)
 	if err != nil {

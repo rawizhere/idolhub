@@ -21,7 +21,6 @@ type Target struct {
 	DownloadVideos bool
 }
 
-// wants reports whether media of this kind is downloaded.
 func (t Target) wants(video bool) bool {
 	if video {
 		return t.DownloadVideos
@@ -35,7 +34,6 @@ func MatchesFilters(text string, filters []string) bool {
 	return len(filters) == 0 || slices.ContainsFunc(filters, func(f string) bool { return strings.Contains(text, strings.ToLower(f)) })
 }
 
-// Session is the login a request is made with.
 type Session struct {
 	Cookies string
 	// SidecarURL routes Instagram requests through the browser sidecar, which holds its own session.
@@ -43,11 +41,10 @@ type Session struct {
 }
 
 type Options struct {
-	Session    Session
-	LastSync   time.Time
-	ForceFull  bool
-	OnProgress func(pct int)
-	// ThumbnailsDir is the fast-preview root.
+	Session       Session
+	LastSync      time.Time
+	ForceFull     bool
+	OnProgress    func(pct int)
 	ThumbnailsDir string
 	Posts         *store.PostStore
 	// Since is the oldest post date a sync fetches; zero means unbounded.
@@ -64,7 +61,6 @@ func (o Options) cutoff() time.Time {
 	return o.LastSync
 }
 
-// openFiles returns the target's media folder, creating it when missing.
 func openFiles(t Target, opts Options) (library.Target, error) {
 	files, err := library.Open(t.Platform, t.Username, opts.ThumbnailsDir)
 	if err != nil {
@@ -76,7 +72,6 @@ func openFiles(t Target, opts Options) (library.Target, error) {
 	return files, nil
 }
 
-// savePost stores a post of the target.
 func (o Options) savePost(ctx context.Context, t Target, p store.Post) error {
 	p.Platform, p.Username = t.Platform, t.Username
 	return o.Posts.UpsertPost(ctx, p)

@@ -43,7 +43,6 @@ func (t Target) SyncArchive(rebuild bool) error {
 	return t.writeArchive(ids)
 }
 
-// forget drops files from the download archive.
 func (t Target) forget(names []string) error {
 	drop := map[string]bool{}
 	for _, n := range names {

@@ -74,7 +74,6 @@ func updateYTDLP(parent context.Context) {
 // from this prefix layout.
 const ytdlpOutput = "%(timestamp>%Y-%m-%d_%H-%M-%S,upload_date>%Y-%m-%d_00-00-00)s_%(id)s.%(ext)s"
 
-// scrapeYTDLP downloads TikTok videos and YouTube shorts via yt-dlp. Optional Netscape cookies from config are written to a temp file and cleaned up after.
 func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 	platform := t.Platform
 	username := t.Username
@@ -89,7 +88,6 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 	if err != nil {
 		return err
 	}
-	// a full sync rebuilds the archive from the disk, so deleted videos and downloads that failed are fetched again
 	if err := files.SyncArchive(opts.ForceFull); err != nil {
 		return fmt.Errorf("update download archive: %w", err)
 	}
@@ -167,7 +165,6 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		}
 	}
 
-	// before previews and post links are made, so they use the final names
 	if platform == "tiktok" {
 		if n := NormalizeTikTokNames(files); n > 0 {
 			slog.Info("Normalized TikTok file names after sync", "platform", platform, "user", username, "renamed", n)
@@ -219,7 +216,6 @@ func youtubeShortsURL(username string) string {
 	return "https://www.youtube.com/@" + u + "/shorts"
 }
 
-// videoFiles maps the video ids of a yt-dlp target to their files.
 func videoFiles(t library.Target) map[string]string {
 	out := map[string]string{}
 	for _, name := range t.Names() {
@@ -227,7 +223,6 @@ func videoFiles(t library.Target) map[string]string {
 		if !ok {
 			continue
 		}
-		// a TikTok duplicate under a drifted date gives way to the canonical name
 		if _, taken := out[id]; !taken || t.Platform == "tiktok" && name == ttCanonicalName(id, ext) {
 			out[id] = name
 		}
@@ -235,7 +230,6 @@ func videoFiles(t library.Target) map[string]string {
 	return out
 }
 
-// collectYTDLPPosts flattens yt-dlp playlist entries into store posts; files maps video ids to local files.
 func collectYTDLPPosts(infos []*ytdlp.ExtractedInfo, files map[string]string) []store.Post {
 	var posts []store.Post
 	for _, info := range infos {

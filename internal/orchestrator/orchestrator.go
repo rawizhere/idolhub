@@ -36,7 +36,6 @@ type TaskLog struct {
 	Message   string    `json:"message"`
 }
 
-// TaskProgress is a target as the dashboard shows it.
 type TaskProgress struct {
 	Username   string    `json:"username"`
 	Platform   string    `json:"platform"`
@@ -64,19 +63,13 @@ type SSEEvent struct {
 // ScrapeFunc downloads what is new for a target; scraper.Scrape is the real one.
 type ScrapeFunc func(ctx context.Context, t scraper.Target, opts scraper.Options) error
 
-// target is the state of one account.
 type target struct {
 	TaskProgress
-	// watermark is the start of the last successful sync; the next one looks for posts after it.
-	watermark time.Time
-	// forceFull is what the caller asked for when the target was queued.
-	forceFull bool
-	// resyncAgain is set when a full sync is requested during a run, so that run does not clear the request.
+	watermark   time.Time
+	forceFull   bool
 	resyncAgain bool
-	// backfilled is set once a full sync has saved post text; an account whose posts all fail its filters stays at zero posts.
-	backfilled bool
-	// cancel stops the running sync.
-	cancel context.CancelFunc
+	backfilled  bool
+	cancel      context.CancelFunc
 }
 
 func (t *target) active() bool { return t.Status == statusRunning || t.Status == statusQueued }
@@ -91,35 +84,23 @@ type Orchestrator struct {
 
 	events    *sseHub
 	logEvents chan logEvent
-	// ctx ends with Shutdown and stops the schedulers.
-	ctx  context.Context
-	stop context.CancelFunc
-	// wg counts the sync goroutines for Shutdown.
-	wg sync.WaitGroup
+	ctx       context.Context
+	stop      context.CancelFunc
+	wg        sync.WaitGroup
 
-	// mu guards everything below. Status changes are stored and broadcast while it is held, so they keep their order.
-	mu sync.RWMutex
-	// open is set once the startup migrations are done; there are no targets before that.
-	open bool
-	// renames counts the renames in progress; the target list is left alone meanwhile.
-	renames int
-	// held has the task keys whose files are being changed. Their syncs wait in the queue.
-	held map[string]bool
-	// targets is keyed by taskKey: the same handle on two platforms is two independent targets.
-	targets map[string]*target
-	// pending is the sync queue, oldest first.
-	pending []*target
-	// running holds the syncs in progress by taskKey. A removed target stays here until its sync has stopped.
-	running map[string]*target
-	// blockUntil pauses rejected sessions, by sessionKey.
+	mu         sync.RWMutex
+	open       bool
+	renames    int
+	held       map[string]bool
+	targets    map[string]*target
+	pending    []*target
+	running    map[string]*target
 	blockUntil map[string]time.Time
-	// fullResync holds the task keys whose next sync must be a full one.
 	fullResync map[string]bool
 	globalLogs []TaskLog
 	lastSync   time.Time
 }
 
-// taskKey identifies one target.
 func taskKey(platform, username string) string {
 	return platform + "/" + strings.ToLower(username)
 }
@@ -147,7 +128,6 @@ func New(mediaIndex *gallery.Index, st *store.Store, scrape ScrapeFunc) *Orchest
 	}
 }
 
-// Start routes the process logs into the task logs and starts the auto-sync loop.
 func (o *Orchestrator) Start() {
 	o.captureLogs()
 	scraper.EnsureYTDLP(o.ctx)
@@ -196,7 +176,6 @@ func (o *Orchestrator) SyncTargets() {
 	o.syncTargetsLocked()
 }
 
-// syncTargetsLocked reads the config under mu, so the last of several concurrent calls sees the newest account list.
 func (o *Orchestrator) syncTargetsLocked() {
 	if !o.open || o.renames > 0 {
 		return
@@ -216,7 +195,6 @@ func (o *Orchestrator) syncTargetsLocked() {
 			Username: acc.Username, Platform: acc.Platform, Status: info.Status, Logs: []TaskLog{}, UpdatedAt: info.Time,
 		}}
 		o.targets[key] = t
-		// "running" or "queued" is left over from a process that was killed
 		if t.Status == "" || t.active() {
 			t.Status = statusIdle
 			o.persistLocked(t)
@@ -239,7 +217,6 @@ func (o *Orchestrator) syncTargetsLocked() {
 	}
 }
 
-// setStatusLocked records a status change, stores it and tells the dashboard.
 func (o *Orchestrator) setStatusLocked(t *target, status string, pct int) {
 	t.Status, t.Progress = status, pct
 	o.persistLocked(t)
@@ -282,7 +259,6 @@ func (o *Orchestrator) WhileIdle(platform, username string, fn func() error) err
 	return fn()
 }
 
-// idlePoll is how often WhenIdle looks whether a busy target is free.
 const idlePoll = 2 * time.Second
 
 // WhenIdle is WhileIdle for background work: it waits for a busy target until ctx ends.
@@ -301,14 +277,12 @@ func (o *Orchestrator) WhenIdle(ctx context.Context, platform, username string, 
 	}
 }
 
-// ResetTarget forgets what the target has already synced, so the next sync starts from its first post.
 func (o *Orchestrator) ResetTarget(platform, username string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if t, ok := o.targets[taskKey(platform, username)]; ok {
 		t.watermark, t.UpdatedAt = time.Time{}, time.Time{}
 		t.NewCount, t.backfilled = 0, false
-		// a sync that waits for the reset keeps its place in the queue
 		if t.active() {
 			o.persistLocked(t)
 			return
@@ -332,7 +306,6 @@ func (o *Orchestrator) Rename(platform, from, to string, move func() error) erro
 			o.renameLocked(platform, from, to)
 		}
 		o.renames--
-		// picks up the account changes made during the move
 		o.syncTargetsLocked()
 		return err
 	}
@@ -340,7 +313,6 @@ func (o *Orchestrator) Rename(platform, from, to string, move func() error) erro
 		if taskKey(platform, from) == taskKey(platform, to) {
 			return renameFiles()
 		}
-		// a removed account of that name may still be finishing its sync
 		return o.WhileIdle(platform, to, renameFiles)
 	})
 }
@@ -368,7 +340,6 @@ func (o *Orchestrator) GetAllProgress(accounts []config.Account) []TaskProgress 
 	result := make([]TaskProgress, len(accounts))
 	o.mu.RLock()
 	for i, acc := range accounts {
-		// accounts are unknown until the startup migrations are done
 		result[i] = TaskProgress{Username: acc.Username, Platform: acc.Platform, Status: statusIdle, Logs: []TaskLog{}, UpdatedAt: acc.LastSyncTime}
 		if t, ok := o.targets[taskKey(acc.Platform, acc.Username)]; ok {
 			result[i] = t.TaskProgress
@@ -376,7 +347,6 @@ func (o *Orchestrator) GetAllProgress(accounts []config.Account) []TaskProgress 
 		result[i].Paused = acc.Paused
 	}
 	o.mu.RUnlock()
-	// counting may read the disk, so it stays outside the lock
 	for i := range result {
 		result[i].MediaCount = o.mediaIndex.Count(result[i].Platform, result[i].Username)
 	}
@@ -393,7 +363,6 @@ func (o *Orchestrator) ShutdownSSE() {
 	o.events.close()
 }
 
-// broadcast never blocks, so it may be called with mu held.
 func (o *Orchestrator) broadcast(evt SSEEvent) {
 	data, err := json.Marshal(evt)
 	if err != nil {

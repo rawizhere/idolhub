@@ -14,7 +14,6 @@ import (
 	"idolhub/internal/store"
 )
 
-// dateLen is the length of the <date>_ prefix of media file names.
 var dateLen = len(datePrefix(time.Time{}))
 
 // MigrateInstagramVideoNames moves the Instagram library to media-id video names. For every stored post with a single
@@ -126,7 +125,6 @@ func migrateIgAccount(ctx context.Context, posts *store.PostStore, t library.Tar
 	return fixed, moved, nil
 }
 
-// igMediaFile finds the local file of a post_media row: the stored name, or else a file that carries the url's base name.
 func igMediaFile(files map[string]bool, prefix string, m store.PostMedia) string {
 	if files[m.File] {
 		return m.File
@@ -146,7 +144,6 @@ func igMediaFile(files map[string]bool, prefix string, m store.PostMedia) string
 	return ""
 }
 
-// urlBase is the last path segment of a media url, without the query.
 func urlBase(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {

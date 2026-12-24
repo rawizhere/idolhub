@@ -14,7 +14,6 @@ import (
 
 const thumbVersionMarker = ".thumb_v480p_fit"
 
-// thumbOutcome is how a preview got into the fast folder.
 type thumbOutcome string
 
 const (
@@ -50,7 +49,6 @@ func MigrateThumbnails(thumbsDir string, guard Guard) {
 				continue
 			}
 			err := guard(t.Platform, t.Username, func() error {
-				// the file may have been deleted or renamed while the guard waited
 				if _, err := os.Stat(t.Path(name)); err == nil {
 					counts[t.migrateThumb(name)]++
 				}
@@ -71,7 +69,6 @@ func MigrateThumbnails(thumbsDir string, guard Guard) {
 		"generated", counts[thumbGenerated], "relocated", counts[thumbRelocated], "failed", counts[thumbFailed])
 }
 
-// migrateThumb puts the preview of a media file into the fast folder, reusing an existing one when it can.
 func (t Target) migrateThumb(name string) thumbOutcome {
 	log := slog.With("user", t.Username, "platform", t.Platform, "file", name)
 	paths := t.thumbPaths(name)
@@ -103,7 +100,6 @@ func copyFile(from, to string) error {
 		return err
 	}
 	defer func() { _ = src.Close() }()
-	// previews are served meanwhile, so a half-written one must not get the final name
 	tmp := to + ".tmp"
 	dst, err := os.Create(tmp)
 	if err != nil {
@@ -119,7 +115,6 @@ func copyFile(from, to string) error {
 	return err
 }
 
-// filled reports whether path is a file with content.
 func filled(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.Size() > 0
@@ -148,7 +143,6 @@ func pruneMisplacedThumbs(thumbsDir string) {
 	}
 }
 
-// hasPreview reports whether a finished file is a photo or a video.
 func hasPreview(name string) bool {
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".jpg", ".jpeg", ".png", ".webp":

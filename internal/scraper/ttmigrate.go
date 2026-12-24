@@ -37,7 +37,6 @@ func NormalizeTikTokNames(t library.Target) int {
 		if want == name {
 			continue
 		}
-		// a duplicate stays where it is
 		if _, err := os.Stat(t.Path(want)); err == nil {
 			continue
 		}

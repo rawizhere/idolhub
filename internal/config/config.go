@@ -50,7 +50,6 @@ type Settings struct {
 	MaxConcurrent int `json:"max_concurrent"`
 }
 
-// Cookies returns the shared session of a platform.
 func (c Settings) Cookies(platform string) string {
 	if v, ok := c.fields()[platform+"_cookies"].(*string); ok {
 		return *v
@@ -101,7 +100,6 @@ var (
 	globalConfig Config
 )
 
-// LoadConfig loads the config from the store. It fails on a partial read, because the next save would overwrite the rest.
 func LoadConfig(st *store.Store) error {
 	configMu.Lock()
 	defer configMu.Unlock()
@@ -135,7 +133,6 @@ func LoadConfig(st *store.Store) error {
 	return nil
 }
 
-// fields maps every stored settings key to its field.
 func (c *Settings) fields() map[string]any {
 	return map[string]any{
 		"twitter_cookies":       &c.TwitterCookies,

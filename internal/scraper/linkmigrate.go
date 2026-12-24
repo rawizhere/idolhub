@@ -10,8 +10,7 @@ import (
 )
 
 const (
-	videoSuffix = "_video.mp4"
-	// oldVideoSuffix marks the one file earlier builds kept of a tweet with several videos; it may be any of them.
+	videoSuffix    = "_video.mp4"
 	oldVideoSuffix = "_video_old.mp4"
 )
 
@@ -55,7 +54,6 @@ func linkAccountFiles(ctx context.Context, posts *store.PostStore, t library.Tar
 				continue
 			}
 			file := find.file(p, m, videos)
-			// two rows of one post never share a file
 			if file == "" || used[file] {
 				continue
 			}
@@ -69,7 +67,6 @@ func linkAccountFiles(ctx context.Context, posts *store.PostStore, t library.Tar
 	return linked, nil
 }
 
-// markOldVideos renames the only saved video of tweets that had several, so a full sync can fetch them all.
 func markOldVideos(t library.Target, unlinked []store.Post, find fileFinder, resync func()) {
 	requested := false
 	for _, p := range unlinked {
@@ -81,12 +78,10 @@ func markOldVideos(t library.Target, unlinked []store.Post, find fileFinder, res
 		}
 		name, ok := find.bySuffix[p.ExternalID+videoSuffix]
 		_, fetched := find.bySuffix[p.ExternalID+tweetVideoSuffix(2)]
-		// already marked: the file is the first video of an unfinished full sync
 		_, marked := find.bySuffix[p.ExternalID+oldVideoSuffix]
 		if videos < 2 || !ok || fetched || marked {
 			continue
 		}
-		// before the rename: a crash in between must not lose the request
 		if !requested {
 			resync()
 			requested = true
@@ -101,7 +96,6 @@ func markOldVideos(t library.Target, unlinked []store.Post, find fileFinder, res
 	}
 }
 
-// retireOldVideos sets a marked video aside once a sync has fetched the videos of its tweet.
 func retireOldVideos(ctx context.Context, posts *store.PostStore, t library.Target) error {
 	names := map[string]bool{}
 	for _, name := range t.Names() {
@@ -112,7 +106,6 @@ func retireOldVideos(ctx context.Context, posts *store.PostStore, t library.Targ
 		if !ok || !names[base+videoSuffix] || !names[base+tweetVideoSuffix(2)] {
 			continue
 		}
-		// a sync without post text leaves the row on the old file
 		if err := posts.UnlinkFile(ctx, t.Platform, t.Username, name); err != nil {
 			return err
 		}
@@ -123,12 +116,9 @@ func retireOldVideos(ctx context.Context, posts *store.PostStore, t library.Targ
 	return nil
 }
 
-// fileFinder matches old post rows to files by the names earlier builds used.
 type fileFinder struct {
-	names map[string]bool
-	// videos maps the ids of yt-dlp videos to their files.
-	videos map[string]string
-	// bySuffix indexes files by the part of the name after the date.
+	names    map[string]bool
+	videos   map[string]string
 	bySuffix map[string]string
 }
 
@@ -141,7 +131,6 @@ func newFileFinder(t library.Target) fileFinder {
 	return f
 }
 
-// file returns the file of a media row, or "". nthVideo is the row's place among the videos of its post.
 func (f fileFinder) file(p store.Post, m store.PostMedia, nthVideo int) string {
 	if name, ok := f.videos[p.ExternalID]; ok {
 		return name
@@ -160,7 +149,6 @@ func (f fileFinder) file(p store.Post, m store.PostMedia, nthVideo int) string {
 	if name := datePrefix(p.PostedAt) + base; f.names[name] {
 		return name
 	}
-	// a CDN name without an extension got one when it was saved
 	for _, ext := range []string{"", ".mp4", ".jpg"} {
 		if name, ok := f.bySuffix[base+ext]; ok {
 			return name
@@ -169,7 +157,6 @@ func (f fileFinder) file(p store.Post, m store.PostMedia, nthVideo int) string {
 	return ""
 }
 
-// nameAfterDate cuts the date prefix, or the placeholder used when the date was unknown.
 func nameAfterDate(name string) string {
 	if rest, ok := strings.CutPrefix(name, "unknown_date_"); ok {
 		return rest

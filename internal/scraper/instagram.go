@@ -99,7 +99,6 @@ func bestURL(rs []igRendition) string {
 	return slices.MaxFunc(rs, func(a, b igRendition) int { return cmp.Compare(a.Width*a.Height, b.Width*b.Height) }).URL
 }
 
-// scrapeInstagram pulls timeline media via the private Instagram web API.
 func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 	username, lastSync, maxPosts := t.Username, opts.cutoff(), opts.MaxPosts
 	numWorkers := 5
@@ -185,7 +184,6 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 			}
 			allEntries := igPostEntries(item)
 			postEntries := slices.DeleteFunc(slices.Clone(allEntries), func(e igDirectItem) bool { return !t.wants(e.IsVideo) })
-			// a post whose media is all switched off says nothing about how far the last sync got
 			nothingWanted := len(allEntries) > 0 && len(postEntries) == 0
 
 			// Check if this post is older than lastSync or already exists on disk
@@ -234,7 +232,6 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 				if !ok {
 					file, _, _ = igFilename(entry)
 				}
-				// media that is switched off is still recorded, so files from earlier syncs keep their post
 				media = append(media, store.PostMedia{URL: igMediaKey(entry), Kind: kind, File: file})
 				if !t.wants(entry.IsVideo) {
 					continue
@@ -381,7 +378,6 @@ func igMediaKey(item igDirectItem) string {
 	return item.URL
 }
 
-// find returns the file an item is already saved as.
 func (idx *igFileIndex) find(item igDirectItem) (string, bool) {
 	filename, baseName, ok := igFilename(item)
 	if !ok {
@@ -396,7 +392,6 @@ func (idx *igFileIndex) find(item igDirectItem) (string, bool) {
 	return filename, item.SoleVideo && idx.adoptLegacyVideo(item, filename)
 }
 
-// lookup needs idx.mu held.
 func (idx *igFileIndex) lookup(filename, baseName, mediaID string) (string, bool) {
 	if idx.files[filename] {
 		return filename, true

@@ -20,7 +20,6 @@ const (
 	recentMaxLimit     = 100
 )
 
-// galleryError answers a failed gallery query; a name that is not an account is the caller's mistake.
 func galleryError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	if errors.Is(err, library.ErrInvalidName) {
@@ -29,7 +28,6 @@ func galleryError(w http.ResponseWriter, err error) {
 	http.Error(w, err.Error(), status)
 }
 
-// listParam parses a comma list; empty and "all" mean no filter.
 func listParam(v string) []string {
 	if v == "" || v == "all" {
 		return nil
@@ -69,7 +67,6 @@ func nextPageURL(r *http.Request, section string, page int, more bool) string {
 		"/page/" + strconv.Itoa(page+1) + "?" + r.URL.Query().Encode()
 }
 
-// handleGalleryFiles renders one page of the file grid.
 func (a *App) handleGalleryFiles(w http.ResponseWriter, r *http.Request) {
 	page := pageParam(r)
 	res, err := a.mediaIndex.Files(r.PathValue("platform"), r.PathValue("username"), galleryFilter(r.URL.Query()), page)
@@ -88,7 +85,6 @@ func (a *App) handleGalleryFiles(w http.ResponseWriter, r *http.Request) {
 	templ.Handler(templates.GalleryGridPage(files, nextPageURL(r, "", page, res.More))).ServeHTTP(w, r)
 }
 
-// handleGalleryPosts renders one page of post cards.
 func (a *App) handleGalleryPosts(w http.ResponseWriter, r *http.Request) {
 	page := pageParam(r)
 	res, err := a.mediaIndex.Posts(r.PathValue("platform"), r.PathValue("username"), galleryFilter(r.URL.Query()), page)

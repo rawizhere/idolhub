@@ -24,7 +24,6 @@ func exists(path string) bool {
 	return err == nil
 }
 
-// tiktokTarget has one video with previews in both locations and a download archive that also lists a failed video.
 func tiktokTarget(t *testing.T) (target Target, video string, previews []string) {
 	t.Helper()
 	t.Chdir(t.TempDir())
