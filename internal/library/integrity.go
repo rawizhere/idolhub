@@ -22,13 +22,13 @@ func QuarantineIncomplete(thumbsDir string, guard Guard) ([]Target, error) {
 	suspects := map[Target][]string{}
 	checked, flagged := 0, 0
 	for _, t := range allAccounts(thumbsDir) {
-		for _, f := range t.Files() {
+		for _, name := range t.Names() {
 			checked++
-			if err := download.CheckComplete(t.Path(f.Name)); errors.Is(err, download.ErrIncomplete) {
+			if err := download.CheckComplete(t.Path(name)); errors.Is(err, download.ErrIncomplete) {
 				flagged++
-				suspects[t] = append(suspects[t], f.Name)
+				suspects[t] = append(suspects[t], name)
 				if flagged <= 10 {
-					slog.Warn("Incomplete media file", "user", t.Username, "platform", t.Platform, "file", f.Name, "reason", err)
+					slog.Warn("Incomplete media file", "user", t.Username, "platform", t.Platform, "file", name, "reason", err)
 				}
 			}
 		}

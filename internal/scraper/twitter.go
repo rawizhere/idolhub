@@ -221,16 +221,20 @@ func tweetItems(tw *xscraper.Tweet, dateStr string) []twitterItem {
 				continue
 			}
 			videos++
-			suffix := "_video.mp4"
-			if videos > 1 {
-				suffix = fmt.Sprintf("_video%d.mp4", videos)
-			}
-			items = append(items, twitterItem{URL: u, File: dateStr + "_" + tw.ID + suffix, TweetID: tw.ID, Kind: kind})
+			items = append(items, twitterItem{URL: u, File: dateStr + "_" + tw.ID + tweetVideoSuffix(videos), TweetID: tw.ID, Kind: kind})
 		}
 	}
 	addVideos(tw.Videos, "video")
 	addVideos(tw.GIFs, "gif")
 	return items
+}
+
+// tweetVideoSuffix ends the file name of the nth video of a tweet, counted from 1.
+func tweetVideoSuffix(n int) string {
+	if n == 1 {
+		return videoSuffix
+	}
+	return fmt.Sprintf("_video%d.mp4", n)
 }
 
 // uniqueMedia drops repeated urls: a post stores each url once.

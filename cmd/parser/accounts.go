@@ -269,6 +269,11 @@ func (a *App) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if patch.Username != nil && *patch.Username != username {
+		// a rejected patch must not leave the account renamed
+		if _, err := patch.apply(&config.Account{}); err != nil {
+			jsonError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		renamed, status, err := a.renameAccount(platform, username, *patch.Username)
 		if err != nil {
 			jsonError(w, status, err.Error())

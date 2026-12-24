@@ -241,7 +241,8 @@ func main() {
 	guard := func(platform, username string, fn func() error) error {
 		return orch.WhenIdle(migCtx, platform, username, fn)
 	}
-	go func() {
+	var background sync.WaitGroup
+	background.Go(func() {
 		// Integrity first: the thumbnail and codec migrations must not work from truncated files.
 		affected, err := library.QuarantineIncomplete(thumbsDir, guard)
 		if err != nil {
@@ -251,10 +252,13 @@ func main() {
 			mediaIndex.Invalidate(t.Platform, t.Username)
 			orch.RequestFullResync(t.Platform, t.Username)
 		}
-		go library.MigrateThumbnails(thumbsDir, guard)
-		go scraper.MigrateVideoCodecs(migCtx, thumbsDir, guard)
+		if migCtx.Err() != nil {
+			return
+		}
+		background.Go(func() { library.MigrateThumbnails(thumbsDir, guard) })
+		background.Go(func() { scraper.MigrateVideoCodecs(migCtx, thumbsDir, guard) })
 		scraper.MigrateTwitterOrigPhotos(migCtx, st.Settings, thumbsDir, guard, mediaIndex.Invalidate)
-	}()
+	})
 
 	sig := <-quit
 	migCancel()
@@ -266,6 +270,17 @@ func main() {
 	orch.ShutdownSSE()
 	stopCtx, stopCancel := context.WithTimeout(shutdownCtx, 5*time.Second)
 	orch.Shutdown(stopCtx)
+	// the migrations record their progress in the store, which closes below
+	migrated := make(chan struct{})
+	go func() {
+		background.Wait()
+		close(migrated)
+	}()
+	select {
+	case <-migrated:
+	case <-stopCtx.Done():
+		slog.Warn("Background migrations did not stop in time")
+	}
 	stopCancel()
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {

@@ -151,9 +151,9 @@ func saveTwitterOrigProgress(ctx context.Context, settings *store.SettingsStore,
 
 func collectTwitterOrigJobs(t library.Target) []twOrigJob {
 	var jobs []twOrigJob
-	for _, f := range t.Files() {
-		if base, ok := twitterMediaBase(f.Name); ok {
-			jobs = append(jobs, twOrigJob{name: f.Name, url: "https://pbs.twimg.com/media/" + base + "?name=orig"})
+	for _, name := range t.Names() {
+		if base, ok := twitterMediaBase(name); ok {
+			jobs = append(jobs, twOrigJob{name: name, url: "https://pbs.twimg.com/media/" + base + "?name=orig"})
 		}
 	}
 	return jobs
@@ -166,17 +166,6 @@ func twitterMediaBase(filename string) (string, bool) {
 	default:
 		return "", false
 	}
-	var rest string
-	switch {
-	case strings.HasPrefix(filename, "unknown_date_"):
-		rest = strings.TrimPrefix(filename, "unknown_date_")
-	case len(filename) > 20 && filename[4] == '-' && filename[7] == '-' && filename[10] == '_' && filename[13] == '-' && filename[16] == '-' && filename[19] == '_':
-		rest = filename[20:]
-	default:
-		return "", false
-	}
-	if rest == "" || strings.Contains(rest, "/") {
-		return "", false
-	}
-	return rest, true
+	rest := nameAfterDate(filename)
+	return rest, rest != filename
 }

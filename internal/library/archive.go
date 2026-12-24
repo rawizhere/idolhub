@@ -31,8 +31,8 @@ func (t Target) SyncArchive(rebuild bool) error {
 		seen[id] = true
 	}
 	before := len(ids)
-	for _, f := range t.Files() {
-		if id, _, ok := VideoID(t.Platform, f.Name); ok && !seen[id] {
+	for _, name := range t.Names() {
+		if id, _, ok := VideoID(t.Platform, name); ok && !seen[id] {
 			seen[id] = true
 			ids = append(ids, id)
 		}

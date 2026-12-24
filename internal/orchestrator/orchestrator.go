@@ -73,6 +73,8 @@ type target struct {
 	forceFull bool
 	// resyncAgain is set when a full sync is requested during a run, so that run does not clear the request.
 	resyncAgain bool
+	// backfilled is set once a full sync has saved post text; an account whose posts all fail its filters stays at zero posts.
+	backfilled bool
 	// cancel stops the running sync.
 	cancel context.CancelFunc
 }
@@ -305,7 +307,7 @@ func (o *Orchestrator) ResetTarget(platform, username string) {
 	defer o.mu.Unlock()
 	if t, ok := o.targets[taskKey(platform, username)]; ok {
 		t.watermark, t.UpdatedAt = time.Time{}, time.Time{}
-		t.NewCount = 0
+		t.NewCount, t.backfilled = 0, false
 		// a sync that waits for the reset keeps its place in the queue
 		if t.active() {
 			o.persistLocked(t)
@@ -317,7 +319,7 @@ func (o *Orchestrator) ResetTarget(platform, username string) {
 
 // Rename gives an idle target a new handle: move renames its files and rows, then its state here follows.
 func (o *Orchestrator) Rename(platform, from, to string, move func() error) error {
-	return o.WhileIdle(platform, from, func() error {
+	renameFiles := func() error {
 		o.mu.Lock()
 		o.renames++
 		o.mu.Unlock()
@@ -333,6 +335,13 @@ func (o *Orchestrator) Rename(platform, from, to string, move func() error) erro
 		// picks up the account changes made during the move
 		o.syncTargetsLocked()
 		return err
+	}
+	return o.WhileIdle(platform, from, func() error {
+		if taskKey(platform, from) == taskKey(platform, to) {
+			return renameFiles()
+		}
+		// a removed account of that name may still be finishing its sync
+		return o.WhileIdle(platform, to, renameFiles)
 	})
 }
 

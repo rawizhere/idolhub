@@ -159,6 +159,16 @@ FROM posts p WHERE platform = ? AND username = ?
 AND EXISTS (SELECT 1 FROM post_media m WHERE m.post_id = p.id AND m.file = '' AND m.kind <> 'youtube')`, platform, username)
 }
 
+// UnlinkFile clears a local file name from the account's media rows, so they can be linked again.
+func (s *PostStore) UnlinkFile(ctx context.Context, platform, username, file string) error {
+	if _, err := s.db.ExecContext(ctx, `
+UPDATE post_media SET file = '' WHERE file = ?
+AND post_id IN (SELECT id FROM posts WHERE platform = ? AND username = ?)`, file, platform, username); err != nil {
+		return fmt.Errorf("store: media unlink: %w", err)
+	}
+	return nil
+}
+
 // LinkMedia records the local file of a media row that has none yet.
 func (s *PostStore) LinkMedia(ctx context.Context, postID int64, url, file string) error {
 	if _, err := s.db.ExecContext(ctx,

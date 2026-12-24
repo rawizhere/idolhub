@@ -16,14 +16,14 @@ import (
 // maxRunTime bounds one sync; the time spent in the queue does not count.
 const maxRunTime = 2 * time.Hour
 
-// account finds a configured target.
+// account finds a configured target. One that was just removed gets default settings and the shared session.
 func account(platform, username string) (config.Account, bool) {
 	for _, acc := range config.GetConfig().Accounts {
 		if acc.Platform == platform && strings.EqualFold(acc.Username, username) {
 			return acc, true
 		}
 	}
-	return config.Account{}, false
+	return config.Account{Account: store.Account{Platform: platform, Username: username}}, false
 }
 
 // StartScrape queues a sync and returns at once. It leaves active targets and paused sessions alone.
@@ -128,8 +128,10 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	log := slog.With("user", username, "platform", platform)
 	cfg := config.GetConfig()
 	acc, _ := account(platform, username)
-	acc.Platform = platform // empty when the account was removed a moment ago
-	if !full && acc.SaveText {
+	o.mu.RLock()
+	backfilled := t.backfilled
+	o.mu.RUnlock()
+	if !full && acc.SaveText && !backfilled {
 		// no text stored yet: only a full pass looks past files that are already on disk
 		count, err := o.posts.CountByAccount(ctx, platform, username)
 		if err != nil {
@@ -214,6 +216,9 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 			o.setStatusLocked(t, statusFailed, 100)
 		default:
 			t.watermark, t.UpdatedAt = started, started
+			if full {
+				t.backfilled = acc.SaveText
+			}
 			if full && o.fullResync[key] && !t.resyncAgain {
 				delete(o.fullResync, key)
 				o.saveFullResyncLocked()

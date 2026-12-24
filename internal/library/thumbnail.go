@@ -91,12 +91,12 @@ func (t Target) Thumbnail(thumbName string) (string, bool) {
 
 // EnsureVideoThumbnails generates the missing previews of the target's videos.
 func (t Target) EnsureVideoThumbnails() {
-	for _, f := range t.Files() {
-		if !download.IsVideo(f.Name) {
+	for _, name := range t.Names() {
+		if !download.IsVideo(name) {
 			continue
 		}
-		if _, ok := t.findThumb(f.Name); !ok {
-			t.RefreshThumbnail(f.Name)
+		if _, ok := t.findThumb(name); !ok {
+			t.RefreshThumbnail(name)
 		}
 	}
 }

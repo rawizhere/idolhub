@@ -28,21 +28,21 @@ func MigrateTikTokNames(thumbsDir string) []string {
 // NormalizeTikTokNames gives the videos of an account their canonical names and returns how many it renamed.
 func NormalizeTikTokNames(t library.Target) int {
 	renamed := 0
-	for _, f := range t.Files() {
-		id, ext, ok := library.VideoID("tiktok", f.Name)
+	for _, name := range t.Names() {
+		id, ext, ok := library.VideoID("tiktok", name)
 		if !ok {
 			continue
 		}
 		want := ttCanonicalName(id, ext)
-		if want == f.Name {
+		if want == name {
 			continue
 		}
 		// a duplicate stays where it is
 		if _, err := os.Stat(t.Path(want)); err == nil {
 			continue
 		}
-		if err := t.RenameFile(f.Name, want); err != nil {
-			slog.Warn("Failed to rename TikTok video", "user", t.Username, "platform", t.Platform, "file", f.Name, "error", err)
+		if err := t.RenameFile(name, want); err != nil {
+			slog.Warn("Failed to rename TikTok video", "user", t.Username, "platform", t.Platform, "file", name, "error", err)
 			continue
 		}
 		renamed++

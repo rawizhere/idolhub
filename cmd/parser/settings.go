@@ -107,13 +107,9 @@ func (d configDTO) applyTo(cur *config.Settings) error {
 		if f.v == nil {
 			continue
 		}
-		val := strings.TrimSpace(*f.v)
-		if strings.HasPrefix(val, "[") {
-			converted, err := cookies.JSONToNetscape(val)
-			if err != nil {
-				return fmt.Errorf("%w: %w", errInvalidSettings, err)
-			}
-			val = converted
+		val, err := normaliseCookies(*f.v)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errInvalidSettings, err)
 		}
 		*f.dst = val
 	}

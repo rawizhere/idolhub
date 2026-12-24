@@ -199,6 +199,9 @@ func TestSaveTextBackfillsWithoutWatermark(t *testing.T) {
 	if c := f.sync("instagram", "idol", nil); !c.opts.ForceFull {
 		t.Error("the first sync with post text on must be a full one")
 	}
+	if c := f.sync("instagram", "idol", nil); c.opts.ForceFull {
+		t.Error("an account without matching posts gets a full sync every time")
+	}
 }
 
 func TestFullResyncRequest(t *testing.T) {
@@ -479,6 +482,19 @@ func TestRenameKeepsState(t *testing.T) {
 	if c := f.sync("tiktok", "new", nil); !c.opts.ForceFull {
 		t.Error("rename lost the full sync request")
 	}
+}
+
+// The sync of a removed account may still write to the folder that the rename would take over.
+func TestRenameWaitsForTheNewName(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "old"), acc("tiktok", "new"))
+	f.StartScrape("tiktok", "new", false)
+	c := f.next()
+	f.setAccounts(acc("tiktok", "old"))
+	err := f.Rename("tiktok", "old", "new", func() error { t.Error("moved files during a sync"); return nil })
+	if !errors.Is(err, ErrBusy) {
+		t.Errorf("error = %v, want ErrBusy", err)
+	}
+	c.result <- nil
 }
 
 // slog.With must not detach a logger from the task logs.

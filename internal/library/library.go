@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -101,20 +102,30 @@ type File struct {
 
 // Files lists the finished media files; temporary files are left out.
 func (t Target) Files() []File {
-	entries, err := os.ReadDir(t.Dir())
-	if err != nil {
-		return nil
-	}
 	var out []File
-	for _, e := range entries {
-		if e.IsDir() || inProgressName(e.Name()) {
-			continue
-		}
+	for _, e := range t.entries() {
 		if info, err := e.Info(); err == nil {
 			out = append(out, File{Name: e.Name(), Size: info.Size()})
 		}
 	}
 	return out
+}
+
+// Names is Files without the sizes, which cost a stat per file.
+func (t Target) Names() []string {
+	var out []string
+	for _, e := range t.entries() {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+func (t Target) entries() []fs.DirEntry {
+	entries, err := os.ReadDir(t.Dir())
+	if err != nil {
+		return nil
+	}
+	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool { return e.IsDir() || inProgressName(e.Name()) })
 }
 
 // Clear deletes everything downloaded for the target, so the next sync starts from nothing.

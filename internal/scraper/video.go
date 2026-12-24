@@ -81,16 +81,16 @@ func needsTranscoding(ctx context.Context, t library.Target, name string) (bool,
 
 // ensureVideoCodecs transcodes the target's HEVC/ByteVC1 videos to H.264.
 func ensureVideoCodecs(ctx context.Context, t library.Target) {
-	for _, f := range t.Files() {
-		if !download.IsVideo(f.Name) {
+	for _, name := range t.Names() {
+		if !download.IsVideo(name) {
 			continue
 		}
-		if bad, err := needsTranscoding(ctx, t, f.Name); err != nil || !bad {
+		if bad, err := needsTranscoding(ctx, t, name); err != nil || !bad {
 			continue
 		}
-		slog.Info("Transcoding video to H.264 for cross-browser playback", "user", t.Username, "platform", t.Platform, "file", f.Name)
-		if err := transcodeToH264(ctx, t, f.Name); err != nil {
-			slog.Warn("Failed to transcode video", "user", t.Username, "platform", t.Platform, "file", f.Name, "error", err)
+		slog.Info("Transcoding video to H.264 for cross-browser playback", "user", t.Username, "platform", t.Platform, "file", name)
+		if err := transcodeToH264(ctx, t, name); err != nil {
+			slog.Warn("Failed to transcode video", "user", t.Username, "platform", t.Platform, "file", name, "error", err)
 		}
 	}
 }
@@ -111,20 +111,20 @@ func MigrateVideoCodecs(ctx context.Context, thumbsDir string, guard library.Gua
 	checked := 0
 	for _, p := range platforms {
 		for _, t := range library.Accounts(p.Name, thumbsDir) {
-			for _, f := range t.Files() {
-				if !download.IsVideo(f.Name) {
+			for _, name := range t.Names() {
+				if !download.IsVideo(name) {
 					continue
 				}
 				checked++
-				bad, err := needsTranscoding(ctx, t, f.Name)
+				bad, err := needsTranscoding(ctx, t, name)
 				if ctx.Err() != nil {
 					return
 				}
 				if err != nil {
-					slog.Warn("Failed to probe video codec", "user", t.Username, "platform", t.Platform, "file", f.Name, "error", err)
+					slog.Warn("Failed to probe video codec", "user", t.Username, "platform", t.Platform, "file", name, "error", err)
 				}
 				if bad {
-					jobs = append(jobs, job{t, f.Name})
+					jobs = append(jobs, job{t, name})
 				}
 			}
 		}

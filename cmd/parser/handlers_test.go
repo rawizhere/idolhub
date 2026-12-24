@@ -170,15 +170,16 @@ func TestConfigKeepsSecretsPrivate(t *testing.T) {
 			t.Fatalf("POST %s = %d %s, want %d", body, w.Code, w.Body, want)
 		}
 	}
-	post(`{"twitter_cookies":"SECRET","max_concurrent":2}`, http.StatusOK)
+	post(`{"twitter_cookies":".x.com\tTRUE\t/\tTRUE\t0\tauth_token\tSECRET","max_concurrent":2}`, http.StatusOK)
 	post(`{"max_concurrent":3}`, http.StatusOK)
-	if c := config.GetConfig(); c.TwitterCookies != "SECRET" || c.MaxConcurrent != 3 || len(c.Accounts) != 1 {
+	if c := config.GetConfig(); !strings.HasSuffix(c.TwitterCookies, "SECRET") || c.MaxConcurrent != 3 || len(c.Accounts) != 1 {
 		t.Errorf("config = %+v; an absent secret and the accounts must be kept", c)
 	}
 	if w := do(h, "GET", "/api/config", ""); strings.Contains(w.Body.String(), "SECRET") {
 		t.Error("GET /api/config returned a cookie")
 	}
 	post(`{"quiet_hours":"garbage"}`, http.StatusBadRequest)
+	post(`{"twitter_cookies":"not a cookie export"}`, http.StatusBadRequest)
 	post(`{"twitter_cookies":""}`, http.StatusOK)
 	if c := config.GetConfig(); c.TwitterCookies != "" {
 		t.Error("an empty secret must clear the stored one")
@@ -190,6 +191,9 @@ func TestRenameMovesFilesAndAccount(t *testing.T) {
 	writeFile(t, "downloads/twitter/taken/x.jpg")
 	if w := do(h, "PATCH", "/api/accounts/twitter/alice", `{"username":"taken"}`); w.Code != http.StatusConflict {
 		t.Errorf("rename onto an existing folder = %d, want 409", w.Code)
+	}
+	if w := do(h, "PATCH", "/api/accounts/twitter/alice", `{"username":"bob","max_posts":-1}`); w.Code != http.StatusBadRequest || !exists(aliceDir) {
+		t.Errorf("rename with an invalid field = %d, want 400 and no rename", w.Code)
 	}
 	if w := do(h, "PATCH", "/api/accounts/twitter/alice", `{"username":"bob"}`); w.Code != http.StatusOK {
 		t.Fatalf("rename = %d %s", w.Code, w.Body)

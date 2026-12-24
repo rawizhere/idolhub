@@ -222,14 +222,14 @@ func youtubeShortsURL(username string) string {
 // videoFiles maps the video ids of a yt-dlp target to their files.
 func videoFiles(t library.Target) map[string]string {
 	out := map[string]string{}
-	for _, f := range t.Files() {
-		id, ext, ok := library.VideoID(t.Platform, f.Name)
+	for _, name := range t.Names() {
+		id, ext, ok := library.VideoID(t.Platform, name)
 		if !ok {
 			continue
 		}
 		// a TikTok duplicate under a drifted date gives way to the canonical name
-		if _, taken := out[id]; !taken || t.Platform == "tiktok" && f.Name == ttCanonicalName(id, ext) {
-			out[id] = f.Name
+		if _, taken := out[id]; !taken || t.Platform == "tiktok" && name == ttCanonicalName(id, ext) {
+			out[id] = name
 		}
 	}
 	return out

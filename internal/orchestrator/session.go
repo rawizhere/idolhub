@@ -47,7 +47,6 @@ func (o *Orchestrator) blockedLocked(platform, username string) (until time.Time
 // blockLocked pauses the session a sync was rejected with, unless that session has been replaced since.
 func (o *Orchestrator) blockLocked(platform, username string, rejected scraper.Session) {
 	acc, _ := account(platform, username)
-	acc.Platform = platform // still names the shared session when the account is gone
 	if SessionFor(config.GetConfig().Settings, acc) != rejected {
 		return
 	}

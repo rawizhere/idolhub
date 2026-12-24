@@ -87,7 +87,7 @@ func (b *igBrowserClient) doGet(ctx context.Context, apiURL, username string) ([
 		return out, nil
 	}
 	// A stale page context answers as logged-out HTML (topsearch 404) even when the cookie session is valid; retry once with a fresh instagram.com load.
-	if res.Status != 429 {
+	if !errors.Is(herr, ErrRateLimited) {
 		if res2, err2 := b.sc.Fetch(ctx, apiURL, "GET", "", "https://www.instagram.com/"); err2 == nil {
 			if out2, herr2 := handleBrowserStatus(res2, apiURL); herr2 == nil {
 				return out2, nil

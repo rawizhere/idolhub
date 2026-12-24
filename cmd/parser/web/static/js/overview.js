@@ -62,7 +62,7 @@ async function syncAll() {
 
 onClick({ "sync-all": syncAll });
 
-const PLATFORM_DOTS = { instagram: "bg-pink-400", twitter: "bg-sky-400", tiktok: "bg-zinc-200" };
+const PLATFORM_DOTS = { instagram: "bg-pink-400", twitter: "bg-sky-400", tiktok: "bg-zinc-200", youtube: "bg-red-400" };
 
 // mediaCard is a tile from any target: the @handle, the one thing a tile can't show otherwise, gets the full width.
 function mediaCard(f, { showCaption = true } = {}) {

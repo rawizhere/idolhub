@@ -41,18 +41,18 @@ func MigrateThumbnails(thumbsDir string, guard Guard) {
 	checked := 0
 	counts := map[thumbOutcome]int{}
 	for _, t := range allAccounts(thumbsDir) {
-		for _, f := range t.Files() {
-			if !hasPreview(f.Name) {
+		for _, name := range t.Names() {
+			if !hasPreview(name) {
 				continue
 			}
 			checked++
-			if !upgradeAll && filled(t.thumbPaths(f.Name)[0]) {
+			if !upgradeAll && filled(t.thumbPaths(name)[0]) {
 				continue
 			}
 			err := guard(t.Platform, t.Username, func() error {
 				// the file may have been deleted or renamed while the guard waited
-				if _, err := os.Stat(t.Path(f.Name)); err == nil {
-					counts[t.migrateThumb(f.Name)]++
+				if _, err := os.Stat(t.Path(name)); err == nil {
+					counts[t.migrateThumb(name)]++
 				}
 				return nil
 			})
@@ -103,12 +103,20 @@ func copyFile(from, to string) error {
 		return err
 	}
 	defer func() { _ = src.Close() }()
-	dst, err := os.Create(to)
+	// previews are served meanwhile, so a half-written one must not get the final name
+	tmp := to + ".tmp"
+	dst, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
 	_, err = io.Copy(dst, src)
-	return errors.Join(err, dst.Close())
+	if err = errors.Join(err, dst.Close()); err == nil {
+		err = os.Rename(tmp, to)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
 }
 
 // filled reports whether path is a file with content.

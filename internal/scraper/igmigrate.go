@@ -42,8 +42,8 @@ func MigrateInstagramVideoNames(ctx context.Context, posts *store.PostStore, thu
 
 func migrateIgAccount(ctx context.Context, posts *store.PostStore, t library.Target) (fixed, moved int, err error) {
 	files := map[string]bool{}
-	for _, f := range t.Files() {
-		files[f.Name] = true
+	for _, name := range t.Names() {
+		files[name] = true
 	}
 	rows, err := posts.ListByAccount(ctx, "instagram", t.Username, 100000)
 	if err != nil {

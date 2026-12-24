@@ -338,8 +338,8 @@ type igFileIndex struct {
 
 func newIgFileIndex(t library.Target) *igFileIndex {
 	idx := &igFileIndex{target: t, files: make(map[string]bool)}
-	for _, f := range t.Files() {
-		idx.files[f.Name] = true
+	for _, name := range t.Names() {
+		idx.files[name] = true
 	}
 	return idx
 }

@@ -136,15 +136,27 @@ func TestLinkPostFiles(t *testing.T) {
 // A full sync brings both videos of the tweet; the old copy then leaves the library.
 func TestOldTweetVideoIsRetired(t *testing.T) {
 	files := testTarget(t, "twitter")
-	touch(t, files, "d_1_video_old.mp4", "d_1_video.mp4")
-	LinkPostFiles(context.Background(), testPosts(t), "", nil)
+	touch(t, files, "2026-01-02_03-04-05_1_video_old.mp4", "2026-01-02_03-04-05_1_video.mp4")
+	ctx, posts := context.Background(), testPosts(t)
+	if err := posts.UpsertPost(ctx, store.Post{Platform: "twitter", Username: files.Username, ExternalID: "1", Media: []store.PostMedia{
+		{URL: "https://v/one.mp4", Kind: "video", File: "2026-01-02_03-04-05_1_video_old.mp4"}, {URL: "https://v/two.mp4", Kind: "video"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	noResync := func(string, string) { t.Error("requested another full sync") }
+	LinkPostFiles(ctx, posts, "", noResync)
 	if names := dirNames(t, files.Dir()); len(names) != 2 {
 		t.Fatalf("files = %v, want the old copy kept until both videos exist", names)
 	}
-	touch(t, files, "d_1_video2.mp4")
-	LinkPostFiles(context.Background(), testPosts(t), "", nil)
-	if names := dirNames(t, files.Dir()); strings.Join(names, " ") != "d_1_video.mp4 d_1_video2.mp4" {
+	touch(t, files, "2026-01-02_03-04-05_1_video2.mp4")
+	LinkPostFiles(ctx, posts, "", noResync)
+	LinkPostFiles(ctx, posts, "", noResync)
+	if names := dirNames(t, files.Dir()); strings.Join(names, " ") != "2026-01-02_03-04-05_1_video.mp4 2026-01-02_03-04-05_1_video2.mp4" {
 		t.Errorf("files = %v", names)
+	}
+	list, err := posts.ListByAccount(ctx, "twitter", files.Username, 10)
+	if err != nil || len(list) != 1 || list[0].Media[0].File != "2026-01-02_03-04-05_1_video.mp4" {
+		t.Errorf("posts = %+v, %v; want the first video linked to its new file", list, err)
 	}
 }
 
@@ -244,6 +256,18 @@ func TestInstagramUserLookupErrors(t *testing.T) {
 		if c.want != ErrAuthExpired && errors.Is(err, ErrAuthExpired) {
 			t.Errorf("%s: err = %v must not blame the session", c.name, err)
 		}
+	}
+}
+
+func TestInstagramRateLimitIsNotRetried(t *testing.T) {
+	calls := 0
+	session := fakeSidecar(t, func(string) (int, string) {
+		calls++
+		return 401, `{"message":"Please wait a few minutes"}`
+	})
+	_, err := newIGBrowserClient(session.SidecarURL).doGet(context.Background(), "https://www.instagram.com/api", "u")
+	if !errors.Is(err, ErrRateLimited) || calls != 1 {
+		t.Errorf("err = %v after %d requests, want ErrRateLimited after one", err, calls)
 	}
 }
 
