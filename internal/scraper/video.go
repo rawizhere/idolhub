@@ -6,11 +6,11 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"idolhub/internal/download"
+	"idolhub/internal/library"
 )
 
 // probeVideoCodec returns the video codec name using ffprobe.
@@ -29,8 +29,9 @@ func probeVideoCodec(ctx context.Context, srcPath string) (string, error) {
 	return strings.ToLower(strings.TrimSpace(string(out))), nil
 }
 
-// TranscodeToH264 transcodes a video file to H.264 / AAC MP4 with faststart.
-func TranscodeToH264(ctx context.Context, srcPath string) error {
+// transcodeToH264 replaces a video of the target with an H.264 MP4 and refreshes its preview.
+func transcodeToH264(ctx context.Context, t library.Target, name string) error {
+	srcPath := t.Path(name)
 	info, err := os.Stat(srcPath)
 	if err != nil {
 		return fmt.Errorf("stat src file: %w", err)
@@ -63,17 +64,8 @@ func TranscodeToH264(ctx context.Context, srcPath string) error {
 
 	_ = os.Chtimes(srcPath, modTime, modTime)
 
-	// Regenerate thumbnail to match new container
-	thumbFilename := strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath)) + ".jpg"
-	thumbPath := filepath.Join(filepath.Dir(srcPath), "thumbnails", thumbFilename)
-	_ = download.GenerateThumbnail(srcPath, thumbPath)
-
+	t.RefreshThumbnail(name)
 	return nil
-}
-
-// transcodeCandidate reports whether a file is a finished video whose codec may need converting.
-func transcodeCandidate(name string) bool {
-	return !strings.HasPrefix(name, ".") && !strings.Contains(name, ".transcoding.") && !strings.HasSuffix(name, ".tmp.mp4") && download.IsVideo(name)
 }
 
 // incompatibleCodec lists the codecs that do not play on Windows/Firefox without extra codec packs.
@@ -81,98 +73,78 @@ func incompatibleCodec(codec string) bool {
 	return codec == "hevc" || codec == "h265" || codec == "bytevc1"
 }
 
-// EnsureDirectoryVideoCodecs checks all videos in a target directory and transcodes any HEVC/ByteVC1 videos to H.264.
-func EnsureDirectoryVideoCodecs(ctx context.Context, dir string) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !transcodeCandidate(entry.Name()) {
+// needsTranscoding probes a video of the target; only finished files are ever listed by the library.
+func needsTranscoding(ctx context.Context, t library.Target, name string) (bool, error) {
+	codec, err := probeVideoCodec(ctx, t.Path(name))
+	return incompatibleCodec(codec), err
+}
+
+// ensureVideoCodecs transcodes the target's HEVC/ByteVC1 videos to H.264.
+func ensureVideoCodecs(ctx context.Context, t library.Target) {
+	for _, f := range t.Files() {
+		if !download.IsVideo(f.Name) {
 			continue
 		}
-		filePath := filepath.Join(dir, entry.Name())
-		if codec, err := probeVideoCodec(ctx, filePath); err == nil && incompatibleCodec(codec) {
-			slog.Info("Transcoding video to H.264 for cross-browser playback", "file", filePath)
-			_ = TranscodeToH264(ctx, filePath)
+		if bad, err := needsTranscoding(ctx, t, f.Name); err != nil || !bad {
+			continue
+		}
+		slog.Info("Transcoding video to H.264 for cross-browser playback", "user", t.Username, "platform", t.Platform, "file", f.Name)
+		if err := transcodeToH264(ctx, t, f.Name); err != nil {
+			slog.Warn("Failed to transcode video", "user", t.Username, "platform", t.Platform, "file", f.Name, "error", err)
 		}
 	}
 }
 
-// MigrateVideoCodecs scans downloads directory in background and transcodes incompatible codecs (HEVC/H.265/ByteVC1) to universal H.264.
-func MigrateVideoCodecs() {
-	go func() {
-		if _, err := exec.LookPath("ffmpeg"); err != nil {
-			slog.Warn("ffmpeg not found in PATH, skipping video codec migration")
+// MigrateVideoCodecs scans the library and transcodes videos that some browsers cannot play to H.264, one file per guard call.
+func MigrateVideoCodecs(ctx context.Context, thumbsDir string, guard library.Guard) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			slog.Warn("Skipping video codec migration, tool not found in PATH", "tool", tool)
 			return
 		}
-		if _, err := exec.LookPath("ffprobe"); err != nil {
-			slog.Warn("ffprobe not found in PATH, skipping video codec migration")
-			return
-		}
-
-		downloadsDir := "downloads"
-		if _, err := os.Stat(downloadsDir); os.IsNotExist(err) {
-			return
-		}
-
-		slog.Info("Starting video codec scan for browser compatibility...")
-
-		var filesToTranscode []string
-		totalChecked := 0
-
-		_ = filepath.WalkDir(downloadsDir, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() {
-				// dot dirs hold quarantined or temporary files, never library media
-				if d.Name() == "thumbnails" || strings.HasPrefix(d.Name(), ".") {
-					return filepath.SkipDir
+	}
+	type job struct {
+		target library.Target
+		name   string
+	}
+	var jobs []job
+	checked := 0
+	for _, p := range platforms {
+		for _, t := range library.Accounts(p.Name, thumbsDir) {
+			for _, f := range t.Files() {
+				if !download.IsVideo(f.Name) {
+					continue
 				}
-				return nil
+				checked++
+				bad, err := needsTranscoding(ctx, t, f.Name)
+				if ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					slog.Warn("Failed to probe video codec", "user", t.Username, "platform", t.Platform, "file", f.Name, "error", err)
+				}
+				if bad {
+					jobs = append(jobs, job{t, f.Name})
+				}
 			}
-			if !transcodeCandidate(d.Name()) {
-				return nil
-			}
+		}
+	}
+	slog.Info("Video codec scan completed", "checked", checked, "to_transcode", len(jobs))
 
-			totalChecked++
-			codec, err := probeVideoCodec(context.Background(), path)
-			if err != nil {
-				slog.Warn("Failed to probe video codec", "file", path, "error", err)
-				return nil
-			}
-
-			if incompatibleCodec(codec) {
-				filesToTranscode = append(filesToTranscode, path)
-			}
-			return nil
+	for i, j := range jobs {
+		progress := fmt.Sprintf("%d/%d", i+1, len(jobs))
+		err := guard(j.target.Platform, j.target.Username, func() error {
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+			defer cancel()
+			return transcodeToH264(ctx, j.target, j.name)
 		})
-
-		if len(filesToTranscode) == 0 {
-			slog.Info("Video codec scan completed: all videos are compatible with browsers", "checked", totalChecked)
+		if ctx.Err() != nil {
 			return
 		}
-
-		slog.Info("Found legacy videos requiring H.264 transcoding", "count", len(filesToTranscode), "total_videos", totalChecked)
-
-		for i, filePath := range filesToTranscode {
-			slog.Info("Transcoding video to H.264 for cross-browser playback",
-				"file", filePath,
-				"progress", fmt.Sprintf("%d/%d", i+1, len(filesToTranscode)),
-			)
-
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-			err := TranscodeToH264(ctx, filePath)
-			cancel()
-
-			if err != nil {
-				slog.Warn("Failed to transcode legacy video", "file", filePath, "error", err)
-			} else {
-				slog.Info("Successfully transcoded video to H.264", "file", filePath)
-			}
+		if err != nil {
+			slog.Warn("Failed to transcode video", "user", j.target.Username, "platform", j.target.Platform, "file", j.name, "progress", progress, "error", err)
+		} else {
+			slog.Info("Transcoded video to H.264", "user", j.target.Username, "platform", j.target.Platform, "file", j.name, "progress", progress)
 		}
-
-		slog.Info("Completed video codec migration to H.264", "total", len(filesToTranscode))
-	}()
+	}
 }

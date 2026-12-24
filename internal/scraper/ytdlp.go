@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"idolhub/internal/download"
+	"idolhub/internal/library"
 	"idolhub/internal/store"
 
 	ytdlp "github.com/lrstanley/go-ytdlp"
@@ -74,8 +74,8 @@ func updateYTDLP(parent context.Context) {
 // from this prefix layout.
 const ytdlpOutput = "%(timestamp>%Y-%m-%d_%H-%M-%S,upload_date>%Y-%m-%d_00-00-00)s_%(id)s.%(ext)s"
 
-// ScrapeYTDLP downloads videos from TikTok via yt-dlp. Optional Netscape cookies from config are written to a temp file and cleaned up after.
-func ScrapeYTDLP(ctx context.Context, t Target, opts Options) error {
+// scrapeYTDLP downloads TikTok videos and YouTube shorts via yt-dlp. Optional Netscape cookies from config are written to a temp file and cleaned up after.
+func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 	platform := t.Platform
 	username := t.Username
 	lastSync := opts.LastSync
@@ -85,9 +85,13 @@ func ScrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 
 	slog.Info("yt-dlp scrape starting", "platform", platform, "user", username, "last_sync", lastSync)
 
-	outputDir := filepath.Join("downloads", platform, username)
-	if err := os.MkdirAll(outputDir, 0755); err != nil {
-		return fmt.Errorf("create output dir: %w", err)
+	files, err := openFiles(t, opts)
+	if err != nil {
+		return err
+	}
+	// a full sync rebuilds the archive from the disk, so deleted videos and downloads that failed are fetched again
+	if err := files.SyncArchive(opts.ForceFull); err != nil {
+		return fmt.Errorf("update download archive: %w", err)
 	}
 
 	// YouTube: only the /shorts tab of the channel, H.264/AAC first for browser playback (gemfactory's shorts selector).
@@ -106,11 +110,11 @@ func ScrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		PrintJSON().
 		SocketTimeout(15).
 		ExtractorRetries("1").
-		Paths(outputDir).
+		Paths(files.Dir()).
 		Output(ytdlpOutput).
 		// skip by id: reported timestamps drift between requests, so name-based skipping re-downloads the whole
 		// archive on a force sync
-		DownloadArchive(MediaArchivePath(platform, username)).
+		DownloadArchive(files.ArchivePath()).
 		ProgressFunc(3*time.Second, func(u ytdlp.ProgressUpdate) {
 			slog.Info("Downloading video stream", "platform", platform, "user", username, "filename", filepath.Base(u.Filename), "percent", u.PercentString(), "status", u.Status)
 		})
@@ -135,14 +139,10 @@ func ScrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		cmd = cmd.DateAfter(cutoff.Format("20060102"))
 	}
 
-	cookies := opts.TikTokCookies
-	if platform == "youtube" {
-		cookies = opts.YouTubeCookies
-	}
-	if cookies != "" {
+	if cookies := opts.Session.Cookies; cookies != "" {
 		cookiePath, err := writeCookieFile(cookies)
 		if err != nil {
-			slog.Warn("failed to write yt-dlp cookie file, continuing without cookies", "platform", platform, "error", err)
+			slog.Warn("failed to write yt-dlp cookie file, continuing without cookies", "platform", platform, "user", username, "error", err)
 		} else {
 			defer func() { _ = os.Remove(cookiePath) }()
 			cmd = cmd.Cookies(cookiePath)
@@ -167,14 +167,23 @@ func ScrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		}
 	}
 
+	// before previews and post links are made, so they use the final names
+	if platform == "tiktok" {
+		if n := NormalizeTikTokNames(files); n > 0 {
+			slog.Info("Normalized TikTok file names after sync", "platform", platform, "user", username, "renamed", n)
+		}
+	}
+	if err := files.SyncArchive(false); err != nil {
+		slog.Warn("Failed to update the download archive", "platform", platform, "user", username, "error", err)
+	}
+
 	if t.SaveText {
 		infos, perr := result.GetExtractedInfo()
 		if perr != nil {
 			slog.Warn("failed to parse yt-dlp JSON output", "platform", platform, "user", username, "error", perr)
-		} else if posts := collectYTDLPPosts(infos, platform); len(posts) > 0 {
+		} else if posts := collectYTDLPPosts(infos, videoFiles(files)); len(posts) > 0 {
 			for _, p := range posts {
-				p.Username = username
-				if err := opts.Posts.UpsertPost(ctx, p); err != nil {
+				if err := opts.savePost(ctx, t, p); err != nil {
 					slog.Warn("Failed to save post to store", "platform", platform, "user", username, "external_id", p.ExternalID, "error", err)
 				}
 			}
@@ -182,19 +191,10 @@ func ScrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		}
 	}
 
-	// canonical names before thumbnails, so previews are generated under the final name (TikTok only: the id carries
-	// the date; YouTube ids are opaque and their names are stable)
-	if platform == "tiktok" {
-		if n := NormalizeTikTokNames(outputDir, opts.ThumbnailsDir, username); n > 0 {
-			slog.Info("Normalized TikTok file names after sync", "user", username, "renamed", n)
-		}
-	}
-	seedArchiveFromResult(platform, username, result)
-
-	download.GenerateVideoThumbnails(outputDir)
+	files.EnsureVideoThumbnails()
 
 	// Ensure video codecs are browser-compatible (H.264)
-	EnsureDirectoryVideoCodecs(ctx, outputDir)
+	ensureVideoCodecs(ctx, files)
 
 	slog.Info("yt-dlp video scraping completed successfully", "platform", platform, "user", username)
 	opts.OnProgress(90)
@@ -219,34 +219,24 @@ func youtubeShortsURL(username string) string {
 	return "https://www.youtube.com/@" + u + "/shorts"
 }
 
-// seedArchiveFromResult records the ids yt-dlp listed, so the archive covers files whose names carry no recoverable id
-// (YouTube) without a fresh probe of the library.
-func seedArchiveFromResult(platform, username string, result *ytdlp.Result) {
-	if result == nil {
-		return
-	}
-	infos, err := result.GetExtractedInfo()
-	if err != nil {
-		slog.Warn("failed to parse yt-dlp JSON output", "platform", platform, "user", username, "error", err)
-		return
-	}
-	var ids []string
-	for _, info := range infos {
-		entries := info.Entries
-		if entries == nil {
-			entries = []*ytdlp.ExtractedInfo{info}
+// videoFiles maps the video ids of a yt-dlp target to their files.
+func videoFiles(t library.Target) map[string]string {
+	out := map[string]string{}
+	for _, f := range t.Files() {
+		id, ext, ok := library.VideoID(t.Platform, f.Name)
+		if !ok {
+			continue
 		}
-		for _, v := range entries {
-			if v != nil && v.ID != "" {
-				ids = append(ids, v.ID)
-			}
+		// a TikTok duplicate under a drifted date gives way to the canonical name
+		if _, taken := out[id]; !taken || t.Platform == "tiktok" && f.Name == ttCanonicalName(id, ext) {
+			out[id] = f.Name
 		}
 	}
-	seedArchiveIDs(platform, username, ids)
+	return out
 }
 
-// collectYTDLPPosts flattens yt-dlp playlist entries into store posts.
-func collectYTDLPPosts(infos []*ytdlp.ExtractedInfo, platform string) []store.Post {
+// collectYTDLPPosts flattens yt-dlp playlist entries into store posts; files maps video ids to local files.
+func collectYTDLPPosts(infos []*ytdlp.ExtractedInfo, files map[string]string) []store.Post {
 	var posts []store.Post
 	for _, info := range infos {
 		videos := info.Entries
@@ -278,11 +268,10 @@ func collectYTDLPPosts(infos []*ytdlp.ExtractedInfo, platform string) []store.Po
 				text = title
 			}
 			posts = append(posts, store.Post{
-				Platform:   platform,
 				ExternalID: v.ID,
 				PostedAt:   postedAt,
 				Text:       text,
-				Media:      []store.PostMedia{{URL: v.ID, Kind: "video"}},
+				Media:      []store.PostMedia{{URL: v.ID, Kind: "video", File: files[v.ID]}},
 			})
 		}
 	}

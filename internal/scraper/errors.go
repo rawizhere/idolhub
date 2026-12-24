@@ -1,8 +1,13 @@
 package scraper
 
-import "errors"
+import (
+	"errors"
 
+	"idolhub/internal/download"
+)
+
+// ErrAuthExpired means the platform rejected the session. It pauses the session, so never use it for other failures.
 var ErrAuthExpired = errors.New("authentication token expired or invalid")
 
-// ErrRateLimited: instagram answered 429 — the session is valid, requests are throttled; retry later, do not rotate cookies.
-var ErrRateLimited = errors.New("instagram rate limit reached (429)")
+// ErrRateLimited means the platform throttles requests: the session is valid, so retry later and keep the cookies.
+var ErrRateLimited = download.ErrRateLimited

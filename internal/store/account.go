@@ -39,10 +39,48 @@ type AccountStore struct {
 	db *sql.DB
 }
 
-func (s *AccountStore) Upsert(ctx context.Context, a Account) error {
+// ReplaceAll makes accs the whole account list in one transaction. Sync bookkeeping of the accounts that stay is kept.
+func (s *AccountStore) ReplaceAll(ctx context.Context, accs []Account) error {
+	return inTx(ctx, s.db, "account replace", func(tx *sql.Tx) error {
+		// exact match: the primary key is case-sensitive, so a renamed "Foo" -> "foo" must drop the old row
+		keep := make(map[[2]string]bool, len(accs))
+		for _, a := range accs {
+			keep[[2]string{a.Platform, a.Username}] = true
+			if err := upsertAccount(ctx, tx, a); err != nil {
+				return err
+			}
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT platform, username FROM accounts`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		var drop [][2]string
+		for rows.Next() {
+			var k [2]string
+			if err := rows.Scan(&k[0], &k[1]); err != nil {
+				return err
+			}
+			if !keep[k] {
+				drop = append(drop, k)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, k := range drop {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM accounts WHERE platform = ? AND username = ?`, k[0], k[1]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func upsertAccount(ctx context.Context, tx *sql.Tx, a Account) error {
 	filters, err := encodeFilters(a.Filters)
 	if err != nil {
-		return fmt.Errorf("store: account upsert: %w", err)
+		return err
 	}
 	query := `
 INSERT INTO accounts (platform, username, save_text, skip_retweets, download_photos, download_videos, filters, paused, cookies, since_date, max_posts)
@@ -70,10 +108,8 @@ ON CONFLICT (platform, username) DO UPDATE SET
 		nullString(a.SinceDate),
 		a.MaxPosts,
 	}
-	if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
-		return fmt.Errorf("store: account upsert: %w", err)
-	}
-	return nil
+	_, err = tx.ExecContext(ctx, query, args...)
+	return err
 }
 
 func (s *AccountStore) List(ctx context.Context) ([]Account, error) {
@@ -94,13 +130,6 @@ ORDER BY platform, username`)
 		out = append(out, a)
 	}
 	return out, rows.Err()
-}
-
-func (s *AccountStore) Delete(ctx context.Context, platform, username string) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM accounts WHERE platform = ? AND username = ?`, platform, username); err != nil {
-		return fmt.Errorf("store: account delete: %w", err)
-	}
-	return nil
 }
 
 func (s *AccountStore) GetSyncInfo(ctx context.Context, platform, username string) (SyncInfo, error) {

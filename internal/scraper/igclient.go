@@ -180,7 +180,7 @@ func (c *igClient) csrfFromJar() {
 
 // sessionRedirectErr: a 3xx means the session cookie was rejected.
 func sessionRedirectErr(code int) error {
-	return fmt.Errorf("unexpected status %d: instagram session cookie (sessionid) is invalid or expired", code)
+	return fmt.Errorf("%w: instagram redirected with status %d, the sessionid cookie is invalid or expired", ErrAuthExpired, code)
 }
 
 // bootstrap fetches whatever session metadata is still missing: the csrf token from the home page and the own user id from the edit page. Both are skipped when a full cookie export already provided them. Serialized with bootMu so concurrent targets do not double-bootstrap the shared client.
@@ -290,12 +290,12 @@ func igStatusErr(status int, body []byte) error {
 		// Rate limiting can masquerade as 401/403 with a "please wait" body.
 		if isRateLimitBody(string(body)) {
 			slog.Warn("Instagram auth-style response is actually rate limiting", "status", status, "body", snippet)
-			return fmt.Errorf("%w: instagram returned %d (rate limited)", download.ErrRateLimited, status)
+			return fmt.Errorf("%w: instagram returned %d (rate limited)", ErrRateLimited, status)
 		}
 		slog.Warn("Instagram rejected the session", "status", status, "body", snippet)
 		return fmt.Errorf("%w: instagram returned %d", ErrAuthExpired, status)
 	case status == fhttp.StatusTooManyRequests:
-		return fmt.Errorf("%w: instagram returned 429", download.ErrRateLimited)
+		return fmt.Errorf("%w: instagram returned 429", ErrRateLimited)
 	case status >= 300 && status < 400:
 		return sessionRedirectErr(status)
 	default:

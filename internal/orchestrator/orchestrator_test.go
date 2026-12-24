@@ -1,75 +1,497 @@
 package orchestrator
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"idolhub/internal/config"
 	"idolhub/internal/gallery"
+	"idolhub/internal/scraper"
 	"idolhub/internal/store"
 )
 
-// newTestOrchestrator builds an orchestrator on a throwaway store without starting its workers.
-func newTestOrchestrator(t *testing.T) *Orchestrator {
+// call is one sync the fake scraper received; it runs until the test finishes it.
+type call struct {
+	ctx    context.Context
+	target scraper.Target
+	opts   scraper.Options
+	result chan error
+}
+
+func (c call) name() string { return c.target.Platform + "/" + c.target.Username }
+
+type fixture struct {
+	*Orchestrator
+	t     *testing.T
+	st    *store.Store
+	calls chan call
+}
+
+func acc(platform, username string) config.Account {
+	return config.Account{Account: store.Account{Platform: platform, Username: username}}
+}
+
+func newFixture(t *testing.T, accounts ...config.Account) fixture {
 	t.Helper()
 	t.Chdir(t.TempDir())
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
-	return New(gallery.NewIndex(st.Posts), st)
+	f := fixture{t: t, st: st, calls: make(chan call, 1000)}
+	f.Orchestrator = New(gallery.NewIndex(st.Posts), st, func(ctx context.Context, target scraper.Target, opts scraper.Options) error {
+		c := call{ctx, target, opts, make(chan error, 1)}
+		f.calls <- c
+		select {
+		case err := <-c.result:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		f.Shutdown(ctx)
+		_ = st.Close()
+	})
+	if err := config.LoadConfig(st); err != nil {
+		t.Fatal(err)
+	}
+	f.settings(func(s *config.Settings) {})
+	f.setAccounts(accounts...)
+	f.Open()
+	return f
 }
 
-// StartScrape must not deadlock when the circuit breaker check runs (it once double-locked o.mu).
-func TestStartScrapeBreakerNoDeadlock(t *testing.T) {
-	o := newTestOrchestrator(t)
-	o.blockUntil["instagram"] = time.Now().Add(time.Hour)
+func (f fixture) settings(fn func(*config.Settings)) {
+	f.t.Helper()
+	if _, _, err := config.UpdateSettings(f.st, func(s *config.Settings) error { fn(s); return nil }); err != nil {
+		f.t.Fatal(err)
+	}
+}
 
+func (f fixture) setAccounts(accounts ...config.Account) {
+	f.t.Helper()
+	_, err := config.UpdateAccounts(f.st, func([]config.Account) ([]config.Account, error) { return accounts, nil })
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.SyncTargets()
+}
+
+// next waits for the scraper to be called.
+func (f fixture) next() call {
+	f.t.Helper()
+	select {
+	case c := <-f.calls:
+		return c
+	case <-time.After(5 * time.Second):
+		f.t.Fatal("no sync started")
+		return call{}
+	}
+}
+
+// noneStarted checks that no further sync has started.
+func (f fixture) noneStarted() {
+	f.t.Helper()
+	select {
+	case c := <-f.calls:
+		f.t.Fatalf("sync of %s started, want none", c.name())
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func (f fixture) progress(platform, username string) TaskProgress {
+	f.t.Helper()
+	for _, p := range f.GetAllProgress(config.GetConfig().Accounts) {
+		if p.Platform == platform && p.Username == username {
+			return p
+		}
+	}
+	f.t.Fatalf("no target %s/%s", platform, username)
+	return TaskProgress{}
+}
+
+func (f fixture) waitStatus(platform, username, status string) TaskProgress {
+	f.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p := f.progress(platform, username)
+		if p.Status == status {
+			return p
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("%s/%s is %q, want %q", platform, username, p.Status, status)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// sync runs one sync to its end and returns what the scraper was given.
+func (f fixture) sync(platform, username string, result error) call {
+	f.t.Helper()
+	f.StartScrape(platform, username, false)
+	c := f.next()
+	c.result <- result
+	status := statusCompleted
+	if result != nil {
+		status = statusFailed
+	}
+	f.waitStatus(platform, username, status)
+	return c
+}
+
+func TestSyncMovesTheWatermark(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "idol"))
+	if c := f.sync("tiktok", "idol", nil); !c.opts.LastSync.IsZero() {
+		t.Errorf("first sync has watermark %v", c.opts.LastSync)
+	}
+	c := f.sync("tiktok", "idol", errors.New("network"))
+	if c.opts.LastSync.IsZero() || c.opts.ForceFull {
+		t.Errorf("second sync = %+v, want an incremental one", c.opts)
+	}
+	if again := f.sync("tiktok", "idol", nil); !again.opts.LastSync.Equal(c.opts.LastSync) {
+		t.Errorf("a failed sync moved the watermark from %v to %v", c.opts.LastSync, again.opts.LastSync)
+	}
+}
+
+// Erase files must make the next sync download everything again, without a restart.
+func TestResetTargetForgetsTheWatermark(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "idol"))
+	f.sync("tiktok", "idol", nil)
+	f.ResetTarget("tiktok", "idol")
+	if c := f.sync("tiktok", "idol", nil); !c.opts.LastSync.IsZero() {
+		t.Errorf("watermark after reset = %v, want zero", c.opts.LastSync)
+	}
+}
+
+func TestSaveTextBackfillsOnce(t *testing.T) {
+	withText := acc("tiktok", "idol")
+	withText.SaveText = true
+	f := newFixture(t, acc("tiktok", "idol"))
+	f.sync("tiktok", "idol", nil)
+	f.setAccounts(withText)
+	if c := f.sync("tiktok", "idol", nil); !c.opts.ForceFull {
+		t.Error("turning post text on must force a full sync")
+	}
+	if err := f.st.Posts.UpsertPost(context.Background(), store.Post{Platform: "tiktok", Username: "idol", ExternalID: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	if c := f.sync("tiktok", "idol", nil); c.opts.ForceFull {
+		t.Error("stored posts still force a full sync")
+	}
+}
+
+// Text also needs a full sync when no sync has succeeded yet but files are already on disk.
+func TestSaveTextBackfillsWithoutWatermark(t *testing.T) {
+	withText := acc("instagram", "idol")
+	withText.SaveText = true
+	f := newFixture(t, withText)
+	if c := f.sync("instagram", "idol", nil); !c.opts.ForceFull {
+		t.Error("the first sync with post text on must be a full one")
+	}
+}
+
+func TestFullResyncRequest(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "Idol"))
+	f.sync("tiktok", "Idol", nil)
+	f.RequestFullResync("tiktok", "idol")
+	if c := f.sync("tiktok", "Idol", errors.New("network")); !c.opts.ForceFull {
+		t.Error("requested full sync ran as an incremental one")
+	}
+	// it failed, so the request stands; one more arrives while the retry runs
+	f.StartScrape("tiktok", "Idol", false)
+	c := f.next()
+	if !c.opts.ForceFull || !c.opts.LastSync.IsZero() {
+		t.Errorf("retry = %+v, want a full sync", c.opts)
+	}
+	f.RequestFullResync("tiktok", "idol")
+	c.result <- nil
+	f.waitStatus("tiktok", "Idol", statusCompleted)
+	if c := f.sync("tiktok", "Idol", nil); !c.opts.ForceFull {
+		t.Error("a request made during a full sync was dropped")
+	}
+	if c := f.sync("tiktok", "Idol", nil); c.opts.ForceFull {
+		t.Error("the request outlived the full sync that served it")
+	}
+}
+
+// A platform that syncs one target at a time must not use up the slots of the others.
+func TestSerialPlatformLeavesSlots(t *testing.T) {
+	f := newFixture(t, acc("instagram", "a"), acc("instagram", "b"), acc("instagram", "c"), acc("tiktok", "d"), acc("youtube", "e"))
+	for _, a := range config.GetConfig().Accounts {
+		f.StartScrape(a.Platform, a.Username, false)
+	}
+	calls := []call{f.next(), f.next(), f.next()}
+	f.noneStarted()
+	var got []string
+	for _, c := range calls {
+		got = append(got, c.name())
+	}
+	slices.Sort(got)
+	if len(got) != 3 || !strings.HasPrefix(got[0], "instagram/") || got[1] != "tiktok/d" || got[2] != "youtube/e" {
+		t.Fatalf("running = %v, want one instagram, tiktok/d and youtube/e", got)
+	}
+	for _, c := range calls {
+		if c.target.Platform == "instagram" {
+			c.result <- nil
+		}
+	}
+	if c := f.next(); c.target.Platform != "instagram" {
+		t.Errorf("next sync = %s, want a waiting instagram target", c.name())
+	}
+}
+
+func TestConcurrencyLimit(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "a"), acc("tiktok", "b"))
+	f.settings(func(s *config.Settings) { s.MaxConcurrent = 1 })
+	f.StartScrape("tiktok", "a", false)
+	f.StartScrape("tiktok", "b", false)
+	if c := f.next(); c.name() != "tiktok/a" {
+		t.Errorf("first sync = %s, want tiktok/a", c.name())
+	}
+	f.noneStarted()
+	f.settings(func(s *config.Settings) { s.MaxConcurrent = 2 })
+	f.ConcurrencyChanged()
+	if c := f.next(); c.name() != "tiktok/b" {
+		t.Errorf("second sync = %s, want tiktok/b", c.name())
+	}
+}
+
+func TestLongQueueDoesNotBlock(t *testing.T) {
+	var accounts []config.Account
+	for i := range 250 {
+		accounts = append(accounts, acc("instagram", fmt.Sprintf("u%d", i)))
+	}
+	f := newFixture(t, accounts...)
 	done := make(chan struct{})
 	go func() {
-		o.StartScrape("user1", "instagram", false)
-		close(done)
+		defer close(done)
+		for _, a := range accounts {
+			f.StartScrape(a.Platform, a.Username, false)
+		}
 	}()
 	select {
 	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("StartScrape blocked on a long queue")
+	}
+}
+
+// A rejected session stops the targets that already wait in the queue, not only new requests.
+func TestRejectedSessionStopsTheQueue(t *testing.T) {
+	f := newFixture(t, acc("twitter", "a"), acc("twitter", "b"), acc("tiktok", "c"))
+	f.StartScrape("twitter", "a", false)
+	f.StartScrape("twitter", "b", false)
+	f.next().result <- fmt.Errorf("%w: test", scraper.ErrAuthExpired)
+	if p := f.waitStatus("twitter", "a", statusFailed); !p.AuthError {
+		t.Error("AuthError not set")
+	}
+	f.waitStatus("twitter", "b", statusIdle)
+	f.StartScrape("twitter", "b", false)
+	f.noneStarted()
+	f.sync("tiktok", "c", nil)
+
+	f.ResetSessionBlock("twitter", "")
+	f.sync("twitter", "b", nil)
+}
+
+// A rate limit leaves the session alone.
+func TestRateLimitDoesNotPause(t *testing.T) {
+	f := newFixture(t, acc("instagram", "a"))
+	f.sync("instagram", "a", scraper.ErrRateLimited)
+	f.sync("instagram", "a", nil)
+}
+
+// Cookies saved for one account are a session of their own: neither pause affects the other.
+func TestOwnSessionPausesAlone(t *testing.T) {
+	own := acc("instagram", "own")
+	own.Cookies = "own cookies"
+	f := newFixture(t, own, acc("instagram", "shared"))
+	f.settings(func(s *config.Settings) {
+		s.InstagramCookies, s.InstagramSidecarURL = "shared cookies", "http://sidecar"
+	})
+	c := f.sync("instagram", "own", scraper.ErrAuthExpired)
+	if c.opts.Session != (scraper.Session{Cookies: "own cookies"}) {
+		t.Errorf("own session = %+v", c.opts.Session)
+	}
+	c = f.sync("instagram", "shared", nil)
+	if c.opts.Session != (scraper.Session{Cookies: "shared cookies", SidecarURL: "http://sidecar"}) {
+		t.Errorf("shared session = %+v", c.opts.Session)
+	}
+	f.StartScrape("instagram", "own", false)
+	f.noneStarted()
+	f.ResetSessionBlock("instagram", "own")
+	f.sync("instagram", "own", nil)
+}
+
+// Cookies replaced while a sync runs must not be paused for the failure of the old ones.
+func TestReplacedSessionIsNotPaused(t *testing.T) {
+	f := newFixture(t, acc("twitter", "a"))
+	f.StartScrape("twitter", "a", false)
+	c := f.next()
+	f.settings(func(s *config.Settings) { s.TwitterCookies = "fresh" })
+	f.ResetSessionBlock("twitter", "")
+	c.result <- scraper.ErrAuthExpired
+	f.waitStatus("twitter", "a", statusFailed)
+	f.sync("twitter", "a", nil)
+}
+
+func TestCancel(t *testing.T) {
+	f := newFixture(t, acc("instagram", "idol"), acc("twitter", "idol"), acc("twitter", "queued"))
+	f.sync("twitter", "idol", nil)
+	before := f.progress("twitter", "idol").UpdatedAt
+	f.StartScrape("instagram", "idol", false)
+	f.StartScrape("twitter", "idol", false)
+	f.StartScrape("twitter", "queued", false)
+	f.next()
+	f.next()
+	if !f.CancelScrape("twitter", "queued") || f.progress("twitter", "queued").Status != statusIdle {
+		t.Error("queued sync not cancelled")
+	}
+	if !f.CancelScrape("twitter", "idol") {
+		t.Error("running sync not cancelled")
+	}
+	if p := f.waitStatus("twitter", "idol", statusIdle); !p.UpdatedAt.Equal(before) {
+		t.Errorf("a cancelled sync moved the watermark from %v to %v", before, p.UpdatedAt)
+	}
+	if p := f.progress("instagram", "idol"); p.Status != statusRunning {
+		t.Errorf("instagram/idol = %q, want running", p.Status)
+	}
+	if f.CancelScrape("twitter", "idol") {
+		t.Error("cancelled an idle target")
+	}
+	runs, err := f.st.Runs.List(context.Background(), "twitter", "idol", 10)
+	if err != nil || len(runs) != 2 || runs[0].Status != "cancelled" {
+		t.Errorf("runs = %+v, %v", runs, err)
+	}
+}
+
+func TestWhileIdle(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "idol"))
+	err := f.WhileIdle("tiktok", "idol", func() error {
+		f.StartScrape("tiktok", "idol", false)
+		f.ResetTarget("tiktok", "idol")
+		f.noneStarted()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the sync asked for meanwhile starts now
+	c := f.next()
+	if err := f.WhileIdle("tiktok", "idol", func() error { t.Error("ran during a sync"); return nil }); !errors.Is(err, ErrBusy) {
+		t.Errorf("error = %v, want ErrBusy", err)
+	}
+	c.result <- nil
+}
+
+// Requests during the startup migrations must not start syncs or change files.
+func TestNothingRunsBeforeOpen(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "idol"))
+	closed := New(f.mediaIndex, f.st, f.scrape)
+	closed.SyncTargets()
+	closed.StartScrape("tiktok", "idol", false)
+	f.noneStarted()
+	if err := closed.WhileIdle("tiktok", "idol", func() error { return nil }); !errors.Is(err, ErrBusy) {
+		t.Errorf("error = %v, want ErrBusy", err)
+	}
+}
+
+// Removing an account and adding it again must not free files that are still being changed.
+func TestHoldSurvivesRemoval(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "idol"))
+	_ = f.WhileIdle("tiktok", "idol", func() error {
+		f.setAccounts()
+		f.setAccounts(acc("tiktok", "idol"))
+		f.StartScrape("tiktok", "idol", false)
+		f.noneStarted()
+		return nil
+	})
+	f.next().result <- nil
+}
+
+func TestWhenIdleWaits(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "idol"))
+	f.StartScrape("tiktok", "idol", false)
+	c := f.next()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := f.WhenIdle(ctx, "tiktok", "idol", func() error { t.Error("ran during a sync"); return nil }); !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+	done := make(chan error, 1)
+	ran := false
+	go func() {
+		done <- f.WhenIdle(context.Background(), "tiktok", "idol", func() error { ran = true; return nil })
+	}()
+	c.result <- nil
+	select {
+	case err := <-done:
+		if err != nil || !ran {
+			t.Errorf("ran = %v, err = %v", ran, err)
+		}
+	case <-time.After(3 * idlePoll):
+		t.Fatal("WhenIdle never ran")
+	}
+}
+
+func TestRemovedTargetStops(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "idol"))
+	f.StartScrape("tiktok", "idol", false)
+	c := f.next()
+	f.setAccounts()
+	select {
+	case <-c.ctx.Done():
 	case <-time.After(5 * time.Second):
-		t.Fatal("StartScrape deadlocked on the breaker check")
+		t.Fatal("sync of a removed target keeps running")
 	}
 }
 
-// The same handle on two platforms must be two targets: a shared entry made the second StartScrape a no-op and mixed their watermarks.
-func TestStartScrapeKeysByPlatform(t *testing.T) {
-	o := newTestOrchestrator(t)
-	o.StartScrape("idol", "instagram", false)
-	o.StartScrape("idol", "twitter", false)
-
-	if len(o.jobCh) != 2 {
-		t.Fatalf("queued jobs = %d, want 2", len(o.jobCh))
+func TestRenameKeepsState(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "old"))
+	f.sync("tiktok", "old", nil)
+	f.RequestFullResync("tiktok", "old")
+	err := f.Rename("tiktok", "old", "new", func() error {
+		if err := f.st.Accounts.Rename(context.Background(), "tiktok", "old", "new"); err != nil {
+			return err
+		}
+		// another request that syncs the targets halfway through must not lose the state
+		f.setAccounts(acc("tiktok", "new"), acc("tiktok", "other"))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(o.progress) != 2 {
-		t.Fatalf("progress entries = %d, want 2", len(o.progress))
+	f.sync("tiktok", "other", nil)
+	if p := f.progress("tiktok", "new"); p.UpdatedAt.IsZero() {
+		t.Error("rename lost the last sync time")
 	}
-
-	if !o.CancelScrape("twitter", "idol") {
-		t.Fatal("cancel twitter/idol reported nothing to cancel")
-	}
-	if got := o.progress[taskKey("instagram", "idol")].Status; got != "queued" {
-		t.Errorf("instagram status = %q, want queued after cancelling twitter", got)
-	}
-	if got := o.progress[taskKey("twitter", "idol")].Status; got != "idle" {
-		t.Errorf("twitter status = %q, want idle", got)
+	if c := f.sync("tiktok", "new", nil); !c.opts.ForceFull {
+		t.Error("rename lost the full sync request")
 	}
 }
 
-// A pending full resync turns the next scrape into a full one, even when the caller asked for an incremental run.
-func TestRequestFullResyncForcesFullScrape(t *testing.T) {
-	o := newTestOrchestrator(t)
-	o.RequestFullResync("twitter", "Idol")
-	o.StartScrape("idol", "twitter", false)
-
-	job := <-o.jobCh
-	if !job.forceFullSync || !job.lastSync.IsZero() {
-		t.Errorf("job = %+v, want forced full sync from zero watermark", job)
+// slog.With must not detach a logger from the task logs.
+func TestTaskLogKeepsLoggerAttrs(t *testing.T) {
+	events := make(chan logEvent, 1)
+	log := slog.New(&taskLogHandler{Handler: slog.NewJSONHandler(io.Discard, nil), events: events})
+	log.With("user", "idol", "platform", "twitter").Warn("Photo failed", "file", "a.jpg")
+	select {
+	case evt := <-events:
+		if evt.user != "idol" || evt.platform != "twitter" || !strings.Contains(evt.msg, "file=a.jpg") {
+			t.Errorf("event = %+v", evt)
+		}
+	default:
+		t.Error("record did not reach the task logs")
 	}
 }

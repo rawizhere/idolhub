@@ -5,11 +5,12 @@ IdolHub is a Go web app that downloads media from social platforms, stores state
 ## Structure
 
 - `cmd/parser`: entry point, HTTP handlers and the web UI (`web/templates` for templ, `web/static` for JS and CSS)
-- `internal/orchestrator`: sync queue, scheduler, progress events
-- `internal/scraper`: platform scrapers and media file migrations
+- `internal/orchestrator`: sync queue, scheduler, session pauses, progress events
+- `internal/scraper`: platform list, platform scrapers, media file migrations
+- `internal/library`: media folders on disk (paths, clear, rename, delete, thumbnails, quarantine, yt-dlp archive)
 - `internal/xscraper`, `internal/igbrowser`: X client and Instagram sidecar client
-- `internal/download`: file downloads, thumbnails, integrity checks
-- `internal/gallery`: media index and filters
+- `internal/download`: file downloads, ffmpeg work, integrity checks
+- `internal/gallery`: media index, search, posts and filters
 - `internal/store`: SQLite access and schema migrations
 - `internal/config`, `internal/cookies`, `internal/browser`: settings, cookie parsing, shared browser identity
 - `deployments`: Docker files and the Python Instagram sidecar (`camoufox`)
@@ -29,21 +30,24 @@ IdolHub is a Go web app that downloads media from social platforms, stores state
 
 - Test with fixtures or `httptest`, not live platform requests.
 - `browser.TLS` and `browser.UA` must describe the same Firefox version.
-- `ErrAuthExpired` from X or Instagram pauses that whole platform. Return it only when the session is rejected, not for rate limits or network errors.
-- Platform-specific lists exist in Go and in `static/js`. When adding a platform, search for an existing one such as `youtube` to find them all.
+- `ErrAuthExpired` from X or Instagram pauses every account that uses the same session. Return it only when the session is rejected, not for rate limits or network errors.
+- `internal/scraper/platform.go` lists the platforms. The API and the UI read it, through `/api/platforms` and `static/js/platforms.js`. A new platform also needs a `<platform>_cookies` field in `config.Settings`, its `fields()` map and `configDTO`, a link pattern in `accounts.js`, and its help text and colors in `static/js`. If it downloads through yt-dlp, teach `library.VideoID` its file names.
 - The bgutil plugin version in `deployments/Dockerfile` must match the `bgutil-pot` image tag in the compose files and README.
 
 ### Data
 
-- Media lives in `downloads/<platform>/<username>/`. The gallery reads dates from the `YYYY-MM-DD_HH-MM-SS_` file name prefix.
+- Media lives in `downloads/<platform>/<username>/`. Get its paths from `internal/library`, which checks the names. The gallery reads dates from the `YYYY-MM-DD_HH-MM-SS_` file name prefix.
 - Folders starting with a dot hold quarantined or temporary files. Skip them when walking `downloads/`.
 - Media migrations run at startup and must be safe to repeat.
 - Add new schema migrations instead of editing existing ones. SQL and Go migrations share one number sequence, and `00005` is a Go file.
-- Change the account list through `config.UpdateAccounts`.
+- Change the account list through `config.UpdateAccounts` and other settings through `config.UpdateSettings`.
+- Change or move an account's files inside `orchestrator.WhileIdle`, so no sync runs at the same time. Background jobs use `WhenIdle`, which waits for the account. Startup migrations that run before `orchestrator.Open` need neither.
+- Save every media item of a post with its file name, also when that media type is switched off. The gallery uses it to match files to posts.
 
 ### Secrets and logs
 
 - The API never returns cookies, only their status.
+- Cookie parsing errors must not include the cookie line.
 - Raw yt-dlp output can contain cookies. Log it through `ytdlpFailure`.
 - Add `user` and `platform` attributes to `slog` calls about an account, so the UI shows them in its log.
 

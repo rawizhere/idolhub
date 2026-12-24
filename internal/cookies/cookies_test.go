@@ -75,3 +75,12 @@ func TestJSONToNetscapeRejectsGarbage(t *testing.T) {
 		}
 	}
 }
+
+func TestParseErrorsHideCookieValues(t *testing.T) {
+	for _, raw := range []string{"auth_token=SECRET", ".x.com\tTRUE\t/\tTRUE\tSECRET\tauth_token\tSECRET"} {
+		_, err := ParseNetscape(raw, "")
+		if err == nil || strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("ParseNetscape(%q) error = %v, want one without the value", raw, err)
+		}
+	}
+}

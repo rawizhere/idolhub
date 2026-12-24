@@ -4,9 +4,9 @@ import { toast, escapeHtml, openDialog, closeDialog, platformBadgeClass, compact
 import { createAccount, lookupProfile } from "./api.js";
 import { loadProgress } from "./sse.js";
 import { goTarget } from "./nav.js";
+import { platforms, platformInfo, platformLabel, showPlatformFields } from "./platforms.js";
 
 const $ = (id) => document.getElementById(id);
-const PLATFORM_NAMES = { twitter: "X", instagram: "Instagram", tiktok: "TikTok", youtube: "YouTube" };
 
 export function parseProfileInput(raw) {
   const val = (raw || "").trim();
@@ -90,7 +90,7 @@ function lookup(row) {
   if (state.cachedProgress.some(t => t.platform === row.platform && t.username.toLowerCase() === row.username.toLowerCase())) {
     return { code: "exists" };
   }
-  if (row.platform === "tiktok" || row.platform === "youtube") return { code: "unsupported" };
+  if (!platformInfo(row.platform)?.online) return { code: "unsupported" };
   if (!lookups.has(key)) {
     const entry = { code: "pending" };
     lookups.set(key, entry);
@@ -110,13 +110,14 @@ function lookup(row) {
 function statusLine(row, info) {
   if (row.result === "added") return ["text-emerald-600 dark:text-emerald-400", "Added"];
   if (row.result) return ["text-rose-600 dark:text-rose-400", row.result];
-  const platform = PLATFORM_NAMES[row.platform];
+  const platform = platformLabel(row.platform);
   switch (info.code) {
     case "pending": return ["text-slate-400", "Checking profile…"];
     case "exists": return ["text-slate-400", "Already added — will be skipped"];
     case "unsupported": return ["text-slate-400", `${platform} profiles can't be previewed; checked on the first sync`];
     case "not_found": return ["text-rose-600 dark:text-rose-400", `No such account on ${platform} — will be skipped`];
     case "auth": return ["text-amber-600 dark:text-amber-400", `Can't check: the ${platform} session was rejected. Fix it in Settings → Sessions`];
+    case "rate_limited": return ["text-amber-600 dark:text-amber-400", `Can't check now: ${platform} is limiting requests. You can still add it`];
     case "error": return ["text-amber-600 dark:text-amber-400", `Can't check right now (${info.error || "unknown error"})`];
   }
   const p = info.profile || {};
@@ -141,8 +142,8 @@ function renderRows() {
           <div class="flex items-center gap-1.5">
             <span class="text-xs font-bold truncate">@${escapeHtml(r.username)}</span>
             ${r.explicit
-              ? `<span class="text-xs font-bold uppercase px-1 py-0.5 rounded border ${platformBadgeClass(r.platform)}">${PLATFORM_NAMES[r.platform]}</span>`
-              : `<button type="button" data-action="add-row-platform" data-index="${i}" class="text-xs font-bold uppercase px-1 py-0.5 rounded border cursor-pointer ${platformBadgeClass(r.platform)}" title="Switch platform">${PLATFORM_NAMES[r.platform]} ⇄</button>`}
+              ? `<span class="text-xs font-bold uppercase px-1 py-0.5 rounded border ${platformBadgeClass(r.platform)}">${escapeHtml(platformLabel(r.platform))}</span>`
+              : `<button type="button" data-action="add-row-platform" data-index="${i}" class="text-xs font-bold uppercase px-1 py-0.5 rounded border cursor-pointer ${platformBadgeClass(r.platform)}" title="Switch platform">${escapeHtml(platformLabel(r.platform))} ⇄</button>`}
           </div>
           <p class="text-xs truncate ${tone}" title="${escapeHtml(text)}">${r.info.code === "pending" ? '<span class="inline-block w-2.5 h-2.5 mr-1 align-middle border-2 border-slate-300 border-t-[#ff9900] rounded-full animate-spin"></span>' : ""}${escapeHtml(text)}</p>
         </div>
@@ -154,11 +155,14 @@ function renderRows() {
   const btn = $("add-submit");
   btn.textContent = addable.length > 1 ? `Add ${addable.length} targets` : "Add target";
   btn.disabled = addable.length === 0 || !!depthError();
-  const twitterRelevant = rows.length ? addable.some(r => r.platform === "twitter") : defaultPlatform === "twitter";
-  document.querySelectorAll('#add-dialog [data-only="twitter"]').forEach(el => el.classList.toggle("hidden", !twitterRelevant));
+  showPlatformFields($("add-dialog"), rows.length ? addable.map(r => r.platform) : [defaultPlatform]);
 }
 
 const refresh = debounce(() => { rows = parseRows(); renderRows(); }, 400);
+
+function renderPlatformPills() {
+  $("add-platform-pills").innerHTML = platforms.map(p => `<button type="button" aria-pressed="${p.name === defaultPlatform}" data-action="add-platform" data-plat="${escapeHtml(p.name)}">${escapeHtml(p.label)}</button>`).join("");
+}
 
 function setDefaultPlatform(p) {
   defaultPlatform = p;
@@ -204,6 +208,7 @@ export function openAddDialog(prefill = "") {
   $("add-input").value = prefill;
   chipLists.add = [];
   renderChips("add");
+  renderPlatformPills();
   $("add-since").max = new Date().toISOString().slice(0, 10);
   rows = parseRows();
   setDepth("all");
@@ -268,10 +273,9 @@ onClick({
   },
   "add-row-platform": (el) => {
     const r = rows[Number(el.dataset.index)];
-    const order = ["instagram", "twitter", "tiktok", "youtube"];
-    const next = order[(order.indexOf(r.platform) + 1) % order.length];
+    const next = platforms[(platforms.findIndex(p => p.name === r.platform) + 1) % platforms.length];
     // a bare handle carries no platform, so rewrite the token as a link the parser understands
-    const link = { instagram: `instagram.com/${r.username}`, twitter: `x.com/${r.username}`, tiktok: `tiktok.com/@${r.username}`, youtube: `youtube.com/@${r.username}` }[next];
+    const link = next.profile.replace("{user}", r.username);
     $("add-input").value = $("add-input").value.split(/(\s+|,)/).map(t => (t === r.token ? link : t)).join("");
     rows = parseRows();
     renderRows();

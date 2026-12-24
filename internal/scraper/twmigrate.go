@@ -15,19 +15,22 @@ import (
 
 	"idolhub/internal/browser"
 	"idolhub/internal/download"
+	"idolhub/internal/library"
 	"idolhub/internal/store"
 )
 
 const twitterOrigMigrationKey = "twitter_orig_photos_migrated"
 
 type twOrigJob struct {
-	filePath string
-	url      string
+	name string
+	url  string
 }
 
+// twOrigBatch is how many photos are replaced before a waiting sync gets its turn.
+const twOrigBatch = 100
+
 // MigrateTwitterOrigPhotos upgrades previously downloaded Twitter photos to name=orig once per account.
-// It runs in the background so startup is not blocked, and skips accounts already recorded in settings.
-func MigrateTwitterOrigPhotos(ctx context.Context, settings *store.SettingsStore, thumbsDir string, onAccountDone func(platform, username string)) {
+func MigrateTwitterOrigPhotos(ctx context.Context, settings *store.SettingsStore, thumbsDir string, guard library.Guard, onAccountDone func(platform, username string)) {
 	if settings == nil {
 		return
 	}
@@ -50,76 +53,74 @@ func MigrateTwitterOrigPhotos(ctx context.Context, settings *store.SettingsStore
 		}
 	}
 
-	root := filepath.Join(mediaRoot, "twitter")
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			_ = settings.Set(ctx, twitterOrigMigrationKey, "done")
-		}
-		return
-	}
-
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 45 * time.Second
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Minute}
 
 	allDone := true
-	for _, entry := range entries {
+	for _, t := range library.Accounts("twitter", thumbsDir) {
 		if ctx.Err() != nil {
 			allDone = false
 			break
 		}
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		username := entry.Name()
+		username := t.Username
 		if doneAccounts[username] {
 			continue
 		}
 
-		dir := filepath.Join(root, username)
-		jobs := collectTwitterOrigJobs(dir)
+		jobs := collectTwitterOrigJobs(t)
 		if len(jobs) == 0 {
 			doneAccounts[username] = true
 			saveTwitterOrigProgress(ctx, settings, doneAccounts)
 			continue
 		}
 
-		slog.Info("Upgrading existing Twitter photos to orig", "user", username, "files", len(jobs))
-		ch := make(chan twOrigJob, len(jobs))
-		for _, j := range jobs {
-			ch <- j
-		}
-		close(ch)
-
-		pool := download.Start(ctx, ch, 5, func(ctx context.Context, j twOrigJob) download.Result {
-			downloaded, err := download.File(ctx, client, j.url, j.filePath, download.FileOpts{
+		log := slog.With("user", username, "platform", t.Platform)
+		log.Info("Upgrading existing Twitter photos to orig", "files", len(jobs))
+		upgrade := func(ctx context.Context, j twOrigJob) download.Result {
+			// deleted or renamed since the scan
+			if _, err := os.Stat(t.Path(j.name)); err != nil {
+				return download.Skipped
+			}
+			downloaded, err := download.File(ctx, client, j.url, t.Path(j.name), download.FileOpts{
 				Header: http.Header{"User-Agent": []string{browser.UA}},
 				Jitter: 200 * time.Millisecond,
 				Force:  true,
 			})
 			if err != nil {
 				if download.Gone(err) {
-					slog.Debug("Twitter orig migration: media gone, keeping existing file", "file", j.filePath)
+					log.Debug("Twitter orig migration: media gone, keeping existing file", "file", j.name)
 					return download.Skipped
 				}
-				slog.Warn("Twitter orig migration: download failed", "file", j.filePath, "error", err)
+				log.Warn("Twitter orig migration: download failed", "file", j.name, "error", err)
 				return download.Failed
 			}
 			if !downloaded {
 				return download.Skipped
 			}
-			if thumbsDir != "" {
-				if dest := thumbDest(thumbsDir, j.filePath); dest != "" {
-					_ = download.GenerateThumbnail(j.filePath, dest)
-				}
-			} else {
-				download.ThumbnailAsync(j.filePath)
-			}
+			t.RefreshThumbnail(j.name)
 			return download.Downloaded
-		})
-		counts := pool.Wait()
-		slog.Info("Twitter orig migration finished for account", "user", username, "upgraded", counts.Downloaded, "skipped", counts.Skipped, "failed", counts.Failed)
+		}
+		var counts download.Counts
+		for batch := range slices.Chunk(jobs, twOrigBatch) {
+			err := guard(t.Platform, username, func() error {
+				ch := make(chan twOrigJob, len(batch))
+				for _, j := range batch {
+					ch <- j
+				}
+				close(ch)
+				c := download.Start(ctx, ch, 5, upgrade).Wait()
+				counts.Downloaded += c.Downloaded
+				counts.Skipped += c.Skipped
+				counts.Failed += c.Failed
+				return nil
+			})
+			// the guard fails only when the app shuts down
+			if err != nil {
+				break
+			}
+		}
+		log.Info("Twitter orig migration finished for account", "upgraded", counts.Downloaded, "skipped", counts.Skipped, "failed", counts.Failed)
 
 		if counts.Downloaded > 0 && onAccountDone != nil {
 			onAccountDone("twitter", username)
@@ -148,24 +149,12 @@ func saveTwitterOrigProgress(ctx context.Context, settings *store.SettingsStore,
 	}
 }
 
-func collectTwitterOrigJobs(accountDir string) []twOrigJob {
-	entries, err := os.ReadDir(accountDir)
-	if err != nil {
-		return nil
-	}
+func collectTwitterOrigJobs(t library.Target) []twOrigJob {
 	var jobs []twOrigJob
-	for _, e := range entries {
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-			continue
+	for _, f := range t.Files() {
+		if base, ok := twitterMediaBase(f.Name); ok {
+			jobs = append(jobs, twOrigJob{name: f.Name, url: "https://pbs.twimg.com/media/" + base + "?name=orig"})
 		}
-		mediaBase, ok := twitterMediaBase(e.Name())
-		if !ok {
-			continue
-		}
-		jobs = append(jobs, twOrigJob{
-			filePath: filepath.Join(accountDir, e.Name()),
-			url:      "https://pbs.twimg.com/media/" + mediaBase + "?name=orig",
-		})
 	}
 	return jobs
 }

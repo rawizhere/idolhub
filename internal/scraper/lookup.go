@@ -29,91 +29,87 @@ type Profile struct {
 	Private   bool   `json:"private,omitempty"`
 }
 
-// LookupProfile fetches a profile summary with the configured session. It is one request, made only on user action.
-func LookupProfile(ctx context.Context, platform, username string, opts Options) (Profile, error) {
-	switch platform {
-	case "twitter":
-		s, err := xscraper.New(opts.TwitterCookies)
-		if err != nil {
-			return Profile{}, err
-		}
-		p, err := s.Profile(ctx, username)
-		if errors.Is(err, xscraper.ErrNotFound) {
-			return Profile{}, ErrProfileNotFound
-		}
-		if errors.Is(err, xscraper.ErrAuthExpired) {
-			return Profile{}, fmt.Errorf("%w: %w", ErrAuthExpired, err)
-		}
-		if err != nil {
-			return Profile{}, err
-		}
-		return Profile{Username: p.ScreenName, Name: p.Name, Avatar: p.Avatar, Posts: p.Tweets, Followers: p.Followers, Private: p.Protected}, nil
-	case "instagram":
-		f, err := instagramFetcher(ctx, opts)
-		if f == nil {
-			return Profile{}, err
-		}
-		if err != nil {
-			return Profile{}, fmt.Errorf("%w: %w", ErrAuthExpired, err)
-		}
-		return lookupInstagram(ctx, f, username)
+// twitterErr translates the X client's errors to the ones callers of this package check for.
+func twitterErr(err error) error {
+	switch {
+	case errors.Is(err, xscraper.ErrNotFound):
+		return ErrProfileNotFound
+	case errors.Is(err, xscraper.ErrAuthExpired):
+		return fmt.Errorf("%w: twitter rejected the session: %w", ErrAuthExpired, err)
 	}
-	return Profile{}, ErrLookupUnsupported
+	return err
 }
 
-// CheckSession makes one authenticated request and reports who the session belongs to.
-func CheckSession(ctx context.Context, platform string, opts Options) (string, error) {
-	switch platform {
-	case "twitter":
-		if opts.TwitterCookies == "" {
-			return "", errors.New("no x.com cookies saved")
-		}
-		s, err := xscraper.New(opts.TwitterCookies)
-		if err != nil {
-			return "", err
-		}
-		name, err := s.Viewer(ctx)
-		if err != nil {
-			return "", err
-		}
-		return "@" + name, nil
-	case "instagram":
-		if opts.InstagramSidecarURL != "" {
-			st, err := igbrowser.New(opts.InstagramSidecarURL).Status(ctx)
-			if err != nil {
-				return "", fmt.Errorf("sidecar unreachable: %w", err)
-			}
-			if st.Session != "ok" {
-				return "", fmt.Errorf("%w: sidecar session is %s", ErrAuthExpired, st.Session)
-			}
-			return "user id " + st.DsUserID, nil
-		}
-		if opts.InstagramCookies == "" {
-			return "", errors.New("no instagram.com cookies saved")
-		}
-		c := getIGClient(opts.InstagramCookies)
-		if err := c.bootstrap(ctx); err != nil {
-			return "", fmt.Errorf("%w: %w", ErrAuthExpired, err)
-		}
-		return "user id " + c.userID, nil
+func lookupTwitter(ctx context.Context, sess Session, username string) (Profile, error) {
+	s, err := xscraper.New(sess.Cookies)
+	if err != nil {
+		return Profile{}, err
 	}
-	return "", ErrLookupUnsupported
+	p, err := s.Profile(ctx, username)
+	if err != nil {
+		return Profile{}, twitterErr(err)
+	}
+	return Profile{Username: p.ScreenName, Name: p.Name, Avatar: p.Avatar, Posts: p.Tweets, Followers: p.Followers, Private: p.Protected}, nil
+}
+
+func checkTwitter(ctx context.Context, sess Session) (string, error) {
+	if sess.Cookies == "" {
+		return "", errors.New("no x.com cookies saved")
+	}
+	s, err := xscraper.New(sess.Cookies)
+	if err != nil {
+		return "", err
+	}
+	name, err := s.Viewer(ctx)
+	if err != nil {
+		return "", twitterErr(err)
+	}
+	return "@" + name, nil
+}
+
+func lookupInstagramProfile(ctx context.Context, sess Session, username string) (Profile, error) {
+	f, err := instagramFetcher(ctx, sess)
+	if err != nil {
+		return Profile{}, err
+	}
+	return lookupInstagram(ctx, f, username)
+}
+
+func checkInstagram(ctx context.Context, sess Session) (string, error) {
+	if sess.SidecarURL != "" {
+		st, err := igbrowser.New(sess.SidecarURL).Status(ctx)
+		if err != nil {
+			return "", fmt.Errorf("sidecar unreachable: %w", err)
+		}
+		if st.Session != "ok" {
+			return "", fmt.Errorf("%w: sidecar session is %s", ErrAuthExpired, st.Session)
+		}
+		return "user id " + st.DsUserID, nil
+	}
+	if sess.Cookies == "" {
+		return "", errors.New("no instagram.com cookies saved")
+	}
+	c := getIGClient(sess.Cookies)
+	if err := c.bootstrap(ctx); err != nil {
+		return "", err
+	}
+	return "user id " + c.userID, nil
 }
 
 // instagramFetcher picks the sidecar when one is configured, else the shared direct client. A nil fetcher is a
 // hard failure; a fetcher with an error is a direct client whose bootstrap failed, which may still work.
-func instagramFetcher(ctx context.Context, opts Options) (igFetcher, error) {
-	if opts.InstagramSidecarURL != "" {
-		bc := newIGBrowserClient(opts.InstagramSidecarURL)
+func instagramFetcher(ctx context.Context, sess Session) (igFetcher, error) {
+	if sess.SidecarURL != "" {
+		bc := newIGBrowserClient(sess.SidecarURL)
 		if err := bc.OwnID(ctx); err != nil {
 			return nil, err
 		}
 		return bc, nil
 	}
-	if opts.InstagramCookies == "" {
+	if sess.Cookies == "" {
 		return nil, errors.New("instagram session is not configured")
 	}
-	c := getIGClient(opts.InstagramCookies)
+	c := getIGClient(sess.Cookies)
 	if c.csrf == "" || c.userID == "" {
 		if err := c.bootstrap(ctx); err != nil {
 			return c, err

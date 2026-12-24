@@ -12,7 +12,7 @@ import (
 	"idolhub/internal/igbrowser"
 )
 
-// igFetcher is the request surface scrapeInstagramDirect needs; both the tls-client and the browser-sidecar paths implement it.
+// igFetcher is the request surface scrapeInstagram needs; both the tls-client and the browser-sidecar paths implement it.
 type igFetcher interface {
 	doGet(ctx context.Context, apiURL, username string) ([]byte, error)
 	doGraphQL(ctx context.Context, username, userID, after string, count int) ([]byte, error)
@@ -46,17 +46,24 @@ func resolveUserIDShared(ctx context.Context, f igFetcher, username string) (str
 		}
 		return "", fmt.Errorf("%w: could not resolve Instagram user ID for @%s (session may be expired or rate-limited)", ErrAuthExpired, username)
 	}
-	var profileData struct {
-		Data struct {
+	// a logged-out session gets the login page with status 200
+	if strings.HasPrefix(strings.TrimSpace(string(profile)), "<") {
+		return "", fmt.Errorf("%w: instagram answered the profile request for @%s with a web page", ErrAuthExpired, username)
+	}
+	var answer struct {
+		Data *struct {
 			User struct {
 				ID string `json:"id"`
 			} `json:"user"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(profile, &profileData) == nil && profileData.Data.User.ID != "" {
-		return profileData.Data.User.ID, nil
+	if err := json.Unmarshal(profile, &answer); err != nil || answer.Data == nil {
+		return "", fmt.Errorf("could not resolve Instagram user ID for @%s: unexpected answer", username)
 	}
-	return "", fmt.Errorf("%w: could not resolve Instagram user ID for @%s", ErrAuthExpired, username)
+	if answer.Data.User.ID == "" {
+		return "", fmt.Errorf("%w: instagram has no account @%s", ErrProfileNotFound, username)
+	}
+	return answer.Data.User.ID, nil
 }
 
 // igBrowserClient runs instagram requests inside the camoufox sidecar. The sidecar swaps its freshly captured
@@ -131,8 +138,8 @@ func handleBrowserStatus(res *igbrowser.FetchResult, what string) ([]byte, error
 			return nil, fmt.Errorf("%w: %s returned a non-JSON response (stale request identity or session rejected)", ErrAuthExpired, what)
 		}
 		return []byte(res.Body), nil
-	case res.Status == 429:
-		return nil, fmt.Errorf("%w: %s returned 429%s", ErrRateLimited, what, reason())
+	case res.Status == 429 || (res.Status == 401 || res.Status == 403) && isRateLimitBody(res.Body):
+		return nil, fmt.Errorf("%w: %s returned %d%s", ErrRateLimited, what, res.Status, reason())
 	case res.Status == 401 || res.Status == 403 || (res.Status >= 300 && res.Status < 400):
 		return nil, fmt.Errorf("%w: %s returned %d%s", ErrAuthExpired, what, res.Status, reason())
 	default:

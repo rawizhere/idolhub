@@ -2,86 +2,70 @@ package main
 
 import (
 	"archive/zip"
-	"cmp"
 	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
-	"path"
-	"path/filepath"
-	"slices"
 	"strconv"
-	"strings"
 
 	"idolhub/internal/config"
+	"idolhub/internal/library"
+	"idolhub/internal/orchestrator"
 )
 
-const (
-	recentDefaultLimit = 24
-	recentMaxLimit     = 100
-	maxBulkFiles       = 2000
-)
+const maxBulkFiles = 2000
 
-// handleRecent lists the newest files across every target for the overview strip.
-func (a *App) handleRecent(w http.ResponseWriter, r *http.Request) {
-	limit := recentDefaultLimit
-	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 {
-		limit = min(n, recentMaxLimit)
-	}
-
-	var out []GlobalSearchResultFile
-	for _, acc := range config.GetConfig().Accounts {
-		files := a.mediaIndex.View(acc.Platform, acc.Username)
-		if len(files) == 0 {
-			continue
-		}
-		captions := a.mediaIndex.FilePostText(acc.Platform, acc.Username)
-		for _, f := range files {
-			out = append(out, GlobalSearchResultFile{
-				Platform:     acc.Platform,
-				Username:     acc.Username,
-				Filename:     f.Filename,
-				Type:         f.Type,
-				Date:         f.Date,
-				Size:         f.Size,
-				URL:          f.URL,
-				ThumbnailURL: f.ThumbnailURL,
-				Caption:      captions[f.Filename],
-			})
-		}
-	}
-	// filenames start with the date, so they break same-day ties newest-first too
-	slices.SortFunc(out, func(x, y GlobalSearchResultFile) int {
-		return cmp.Or(cmp.Compare(y.Date, x.Date), cmp.Compare(y.Filename, x.Filename))
-	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	if out == nil {
-		out = []GlobalSearchResultFile{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"files": out})
+// openTarget names an account's files.
+func openTarget(platform, username string) (library.Target, error) {
+	return library.Open(platform, username, config.GetConfig().ThumbnailsDir)
 }
 
-// targetFiles validates a bulk request and returns the on-disk paths of the selected files.
-func targetFiles(platform, username string, names []string) ([]string, error) {
-	if !validSegment(platform) || !validSegment(username) {
-		return nil, errors.New("invalid platform or username")
+func (a *App) handleMedia(w http.ResponseWriter, r *http.Request) {
+	t, err := openTarget(r.PathValue("platform"), r.PathValue("username"))
+	name := r.PathValue("file")
+	if err != nil || !library.ValidName(name) {
+		http.NotFound(w, r)
+		return
 	}
+	path := t.Path(name)
+	// a directory would be served as a file listing
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	http.ServeFile(w, r, path)
+}
+
+func (a *App) handleThumbnail(w http.ResponseWriter, r *http.Request) {
+	t, err := openTarget(r.PathValue("platform"), r.PathValue("username"))
+	name := r.PathValue("file")
+	if err != nil || !library.ValidName(name) {
+		http.NotFound(w, r)
+		return
+	}
+	path, ok := t.Thumbnail(name)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	http.ServeFile(w, r, path)
+}
+
+// openSelection validates a bulk request and opens its target.
+func openSelection(platform, username string, names []string) (library.Target, error) {
 	if len(names) == 0 || len(names) > maxBulkFiles {
-		return nil, errors.New("select between 1 and " + strconv.Itoa(maxBulkFiles) + " files")
+		return library.Target{}, errors.New("select between 1 and " + strconv.Itoa(maxBulkFiles) + " files")
 	}
-	dir := filepath.Join("downloads", platform, username)
-	paths := make([]string, 0, len(names))
 	for _, n := range names {
-		if !validSegment(n) {
-			return nil, errors.New("invalid filename: " + n)
+		if !library.ValidName(n) {
+			return library.Target{}, errors.New("invalid filename: " + n)
 		}
-		paths = append(paths, filepath.Join(dir, n))
 	}
-	return paths, nil
+	return openTarget(platform, username)
 }
 
 // handleMediaZip streams the selected files as an uncompressed zip; media is already compressed.
@@ -92,20 +76,20 @@ func (a *App) handleMediaZip(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	platform, username := r.PostForm.Get("platform"), r.PostForm.Get("username")
-	paths, err := targetFiles(platform, username, r.PostForm["file"])
+	names := r.PostForm["file"]
+	t, err := openSelection(r.PostForm.Get("platform"), r.PostForm.Get("username"), names)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+username+"-"+strconv.Itoa(len(paths))+`-files.zip"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+t.Username+"-"+strconv.Itoa(len(names))+`-files.zip"`)
 	zw := zip.NewWriter(w)
-	for _, p := range paths {
-		if err := addZipFile(zw, p); err != nil {
+	for _, name := range names {
+		if err := addZipFile(zw, t.Path(name)); err != nil {
 			// headers are gone already; a truncated archive is the only signal left
-			slog.Warn("Zip export aborted", "file", p, "error", err)
+			slog.Warn("Zip export aborted", "user", t.Username, "platform", t.Platform, "file", name, "error", err)
 			return
 		}
 	}
@@ -153,27 +137,25 @@ func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	paths, err := targetFiles(req.Platform, req.Username, req.Files)
+	t, err := openSelection(req.Platform, req.Username, req.Files)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
 	deleted := 0
-	for i, p := range paths {
-		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			slog.Warn("Failed to delete media file", "file", p, "error", err)
-			continue
-		}
-		deleted++
-		base := strings.TrimSuffix(req.Files[i], filepath.Ext(req.Files[i]))
-		thumbRel := path.Join(req.Platform, req.Username, "thumbnails", base+".jpg")
-		for _, t := range []string{a.thumbnailFilePath(thumbRel), filepath.Join("downloads", filepath.FromSlash(thumbRel))} {
-			_ = os.Remove(t)
-		}
+	err = a.orch.WhileIdle(t.Platform, t.Username, func() (err error) {
+		deleted, err = t.Delete(req.Files)
+		return err
+	})
+	if errors.Is(err, orchestrator.ErrBusy) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
 	}
-	slog.Info("Deleted selected media", "user", req.Username, "platform", req.Platform, "count", deleted)
-	a.mediaIndex.Invalidate(req.Platform, req.Username)
+	if err != nil {
+		slog.Warn("Failed to update the download archive", "user", t.Username, "platform", t.Platform, "error", err)
+	}
+	slog.Info("Deleted selected media", "user", t.Username, "platform", t.Platform, "count", deleted)
+	a.mediaIndex.Invalidate(t.Platform, t.Username)
 
 	writeJSON(w, http.StatusOK, map[string]int{"deleted": deleted})
 }

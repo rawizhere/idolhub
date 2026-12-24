@@ -125,26 +125,3 @@ func GenerateThumbnail(srcPath, dstPath string) error {
 	slog.Debug("Image thumbnail generated successfully", "src", srcPath, "dst", dstPath)
 	return nil
 }
-
-func GenerateVideoThumbnails(outputDir string) {
-	thumbDir := filepath.Join(outputDir, "thumbnails")
-	if err := os.MkdirAll(thumbDir, 0755); err != nil {
-		return
-	}
-	entries, err := os.ReadDir(outputDir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if IsVideo(name) {
-			thumbPath := filepath.Join(thumbDir, strings.TrimSuffix(name, filepath.Ext(name))+".jpg")
-			if _, err := os.Stat(thumbPath); os.IsNotExist(err) {
-				_ = GenerateThumbnail(filepath.Join(outputDir, name), thumbPath)
-			}
-		}
-	}
-}

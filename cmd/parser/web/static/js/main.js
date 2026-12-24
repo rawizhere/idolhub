@@ -1,15 +1,16 @@
 import { state } from "./state.js";
 import { onClick } from "./actions.js";
-import { openDialog } from "./utils.js";
+import { openDialog, toast } from "./utils.js";
 import { initSSE, pollProgress, whenReady } from "./sse.js";
 import { startCountdownTicker } from "./overview.js";
-import { visibleTargets } from "./sidebar.js";
+import { renderPlatformFilter, visibleTargets } from "./sidebar.js";
 import { setView, setSelecting, syncFilterUI } from "./gallery.js";
 import { toggleBottomConsole, setTerminalLevel } from "./dock.js";
 import { loadConfig } from "./settings.js";
 import { openAddDialog } from "./accounts.js";
 import { openPalette } from "./palette.js";
 import { applyRoute, goTarget } from "./nav.js";
+import { loadPlatforms } from "./platforms.js";
 import "./theme-toggle.js";
 
 const scrollArea = document.getElementById("workspace-scroll-area");
@@ -83,6 +84,8 @@ scrollArea.addEventListener("scroll", () => {
 }, { passive: true });
 
 whenReady(applyRoute);
+await loadPlatforms().catch(err => toast(err.message, "error"));
+renderPlatformFilter();
 syncFilterUI();
 setTerminalLevel("all");
 loadConfig();

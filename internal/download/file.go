@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -112,14 +111,4 @@ func isRetryable(err error) bool {
 		return se.code >= 500
 	}
 	return true
-}
-
-// ThumbnailAsync regenerates the thumbnail of path in background.
-func ThumbnailAsync(srcPath string) {
-	go func() {
-		dir := filepath.Dir(srcPath)
-		name := filepath.Base(srcPath)
-		thumb := filepath.Join(dir, "thumbnails", strings.TrimSuffix(name, filepath.Ext(name))+".jpg")
-		_ = GenerateThumbnail(srcPath, thumb)
-	}()
 }

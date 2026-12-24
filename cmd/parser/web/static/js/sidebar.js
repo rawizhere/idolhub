@@ -7,6 +7,7 @@ import { showTarget } from "./gallery.js";
 import { openSettings } from "./settings.js";
 import { renderPauseState } from "./target-settings.js";
 import { loadProgress } from "./sse.js";
+import { platforms } from "./platforms.js";
 
 const $ = (id) => document.getElementById(id);
 const isRunning = (t) => t.status === "running" || t.status === "queued";
@@ -251,6 +252,10 @@ export function openSidebar() {
 export function closeSidebar() {
   $("sidebar-container").classList.add("-translate-x-full");
   $("sidebar-overlay").classList.add("hidden");
+}
+
+export function renderPlatformFilter() {
+  $("target-platform-chips").insertAdjacentHTML("beforeend", platforms.map(p => `<button aria-pressed="false" data-action="platform-filter" data-platform="${escapeHtml(p.name)}" title="${escapeHtml(p.label)}">${escapeHtml(p.short)}</button>`).join(""));
 }
 
 export function setPlatformFilter(platform) {

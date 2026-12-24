@@ -1,4 +1,4 @@
-package scraper
+package library
 
 import (
 	"image"
@@ -37,7 +37,7 @@ func TestMigrateThumbnailsLayout(t *testing.T) {
 	mkfile(filepath.Join(thumbs, thumbVersionMarker), []byte("480p\n"))
 	mkfile(filepath.Join(thumbs, "downloads/twitter/idol/thumbnails/moved.jpg"), []byte("MISPLACED"))
 
-	migrateThumbnails(thumbs)
+	MigrateThumbnails(thumbs, unguarded)
 
 	got, err := os.ReadFile(filepath.Join(thumbs, "twitter/idol/thumbnails/moved.jpg"))
 	if err != nil || string(got) != "MISPLACED" {

@@ -1,6 +1,10 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -8,16 +12,16 @@ import (
 
 	"idolhub/internal/config"
 	"idolhub/internal/cookies"
+	"idolhub/internal/igbrowser"
+	"idolhub/internal/orchestrator"
+	"idolhub/internal/scraper"
 
 	fhttp "github.com/bogdanfinn/fhttp"
 )
 
-// configDTO is the wire shape of /api/config. Secrets are never sent to the browser: GET omits them and
-// reports cookieStatus instead, POST treats an absent secret as "keep" and an empty string as "clear".
-// The depth-0 pointer fields shadow the embedded Config fields of the same JSON name; the account list
-// is not part of it, the account API owns it.
+// configDTO is the wire shape of /api/config. Its pointer fields hide the secrets: nil keeps the stored one, "" clears it.
 type configDTO struct {
-	config.Config
+	config.Settings
 	TwitterCookies   *string `json:"twitter_cookies,omitempty"`
 	InstagramCookies *string `json:"instagram_cookies,omitempty"`
 	TikTokCookies    *string `json:"tiktok_cookies,omitempty"`
@@ -36,14 +40,6 @@ type cookieStatus struct {
 	Error   string `json:"error,omitempty"`
 }
 
-var requiredCookies = map[string][]string{
-	"twitter":   {"auth_token", "ct0"},
-	"instagram": {"sessionid"},
-	"tiktok":    {"sessionid"},
-	// public shorts need no auth; an export only helps when YouTube bot-checks the host
-	"youtube": {},
-}
-
 // inspectCookies is a static check of a Netscape export: it cannot tell a revoked session from a live one.
 func inspectCookies(platform, raw string) cookieStatus {
 	st := cookieStatus{Set: strings.TrimSpace(raw) != ""}
@@ -57,7 +53,8 @@ func inspectCookies(platform, raw string) cookieStatus {
 	}
 	st.Count = len(parsed)
 	var earliest time.Time
-	for _, name := range requiredCookies[platform] {
+	p, _ := scraper.PlatformByName(platform)
+	for _, name := range p.RequiredCookies {
 		i := slices.IndexFunc(parsed, func(c *fhttp.Cookie) bool { return c.Name == name })
 		if i < 0 {
 			st.Missing = append(st.Missing, name)
@@ -79,48 +76,87 @@ func inspectCookies(platform, raw string) cookieStatus {
 }
 
 func (a *App) handleConfigGet(w http.ResponseWriter, r *http.Request) {
-	cfg := config.GetConfig()
-	writeJSON(w, http.StatusOK, configDTO{
-		Config: cfg,
-		CookieStatus: map[string]cookieStatus{
-			"twitter":   inspectCookies("twitter", cfg.TwitterCookies),
-			"instagram": inspectCookies("instagram", cfg.InstagramCookies),
-			"tiktok":    inspectCookies("tiktok", cfg.TikTokCookies),
-			"youtube":   inspectCookies("youtube", cfg.YouTubeCookies),
-		},
-	})
+	settings := config.GetConfig().Settings
+	status := make(map[string]cookieStatus)
+	for _, p := range scraper.Platforms() {
+		status[p.Name] = inspectCookies(p.Name, settings.Cookies(p.Name))
+	}
+	writeJSON(w, http.StatusOK, configDTO{Settings: settings, CookieStatus: status})
 }
 
-// merge resolves the request against the stored config: absent secrets keep their stored value and
-// cookie-editor JSON exports are normalised to Netscape.
-func (d configDTO) merge(old config.Config) (config.Config, error) {
-	cfg := d.Config
-	if err := validateSyncSettings(syncSettings{AutoSyncInterval: cfg.AutoSyncInterval, QuietHours: cfg.QuietHours, MaxConcurrent: cfg.MaxConcurrent}); err != nil {
-		return cfg, err
+// errInvalidSettings marks a rejected request, as opposed to a failure to store it.
+var errInvalidSettings = errors.New("invalid settings")
+
+// applyTo writes the request onto the stored settings and converts cookie-editor JSON exports to Netscape.
+func (d configDTO) applyTo(cur *config.Settings) error {
+	next := d.Settings
+	if err := validateSyncSettings(syncSettings{AutoSyncInterval: next.AutoSyncInterval, QuietHours: next.QuietHours, MaxConcurrent: next.MaxConcurrent}); err != nil {
+		return fmt.Errorf("%w: %w", errInvalidSettings, err)
 	}
-	cfg.Accounts = old.Accounts
 	for _, f := range []struct {
 		dst *string
 		v   *string
 		cur string
 	}{
-		{&cfg.TwitterCookies, d.TwitterCookies, old.TwitterCookies},
-		{&cfg.InstagramCookies, d.InstagramCookies, old.InstagramCookies},
-		{&cfg.TikTokCookies, d.TikTokCookies, old.TikTokCookies},
-		{&cfg.YouTubeCookies, d.YouTubeCookies, old.YouTubeCookies},
+		{&next.TwitterCookies, d.TwitterCookies, cur.TwitterCookies},
+		{&next.InstagramCookies, d.InstagramCookies, cur.InstagramCookies},
+		{&next.TikTokCookies, d.TikTokCookies, cur.TikTokCookies},
+		{&next.YouTubeCookies, d.YouTubeCookies, cur.YouTubeCookies},
 	} {
-		val := f.cur
-		if f.v != nil {
-			val = strings.TrimSpace(*f.v)
+		*f.dst = f.cur
+		if f.v == nil {
+			continue
 		}
+		val := strings.TrimSpace(*f.v)
 		if strings.HasPrefix(val, "[") {
 			converted, err := cookies.JSONToNetscape(val)
 			if err != nil {
-				return cfg, err
+				return fmt.Errorf("%w: %w", errInvalidSettings, err)
 			}
 			val = converted
 		}
 		*f.dst = val
 	}
-	return cfg, nil
+	*cur = next
+	return nil
+}
+
+func (a *App) handleConfigPost(w http.ResponseWriter, r *http.Request) {
+	var req configDTO
+	if err := decodeJSON(w, r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	before, after, err := config.UpdateSettings(a.st, req.applyTo)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, errInvalidSettings) {
+			status = http.StatusBadRequest
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+
+	// a new session means the operator fixed the old one, so its syncs may go on
+	for _, p := range scraper.Platforms() {
+		if orchestrator.SharedSession(before, p.Name) != orchestrator.SharedSession(after, p.Name) {
+			a.orch.ResetSessionBlock(p.Name, "")
+		}
+	}
+	if after.InstagramSidecarURL != "" && after.InstagramCookies != "" {
+		go importSidecarCookies(after.InstagramSidecarURL, after.InstagramCookies)
+	}
+	a.orch.ConcurrencyChanged()
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// importSidecarCookies hands the Instagram session to the camoufox sidecar.
+func importSidecarCookies(sidecarURL, netscape string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := igbrowser.New(sidecarURL).ImportCookies(ctx, netscape); err != nil {
+		slog.Warn("Failed to import instagram cookies into sidecar", "error", err)
+		return
+	}
+	slog.Info("Imported instagram cookies into camoufox sidecar")
 }

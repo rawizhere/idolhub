@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"idolhub/internal/download"
+	"idolhub/internal/library"
 	"idolhub/internal/store"
 )
 
@@ -36,14 +38,15 @@ func TestInstagramResyncOfRotatedVideoURLDownloadsNothing(t *testing.T) {
 		_, _ = w.Write([]byte("video bytes"))
 	}))
 	defer srv.Close()
-	dir := t.TempDir()
+	files := testTarget(t, "instagram")
+	dir := files.Dir()
 
 	sync := func(token string) download.Result {
 		entries := igPostEntries(igFeedJSON(t, srv.URL, token))
 		if len(entries) != 1 || !entries[0].SoleVideo || entries[0].MediaID != "3925744544839203694" {
 			t.Fatalf("entries = %+v", entries)
 		}
-		return downloadInstagramDirectMedia(context.Background(), entries[0], dir, "u", newIgFileIndex(dir), srv.Client())
+		return downloadInstagramDirectMedia(context.Background(), entries[0], newIgFileIndex(files), srv.Client())
 	}
 
 	if got := sync("AQOldToken"); got != download.Downloaded {
@@ -66,7 +69,8 @@ func TestInstagramResyncAdoptsLegacyTokenVideo(t *testing.T) {
 		t.Errorf("unexpected CDN request %s", r.URL)
 	}))
 	defer srv.Close()
-	dir := t.TempDir()
+	files := testTarget(t, "instagram")
+	dir := files.Dir()
 	for _, name := range []string{"2026-06-23_09-00-01_AQaaa.mp4", "2026-06-23_09-00-01_AQbbb.mp4", "2026-06-23_09-00-01_111_222_n.jpg"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0644); err != nil {
 			t.Fatal(err)
@@ -74,7 +78,7 @@ func TestInstagramResyncAdoptsLegacyTokenVideo(t *testing.T) {
 	}
 
 	entries := igPostEntries(igFeedJSON(t, srv.URL, "AQccc"))
-	if got := downloadInstagramDirectMedia(context.Background(), entries[0], dir, "u", newIgFileIndex(dir), srv.Client()); got != download.Skipped {
+	if got := downloadInstagramDirectMedia(context.Background(), entries[0], newIgFileIndex(files), srv.Client()); got != download.Skipped {
 		t.Fatalf("resync = %v, want Skipped", got)
 	}
 	want := []string{"2026-06-23_09-00-01_111_222_n.jpg", "2026-06-23_09-00-01_3925744544839203694.mp4", "2026-06-23_09-00-01_AQaaa.mp4"}
@@ -178,6 +182,9 @@ func TestMigrateInstagramVideoNames(t *testing.T) {
 	for _, p := range posts {
 		for _, m := range p.Media {
 			media[p.ExternalID] = append(media[p.ExternalID], m.URL)
+			if !strings.HasSuffix(m.File, "_"+m.URL) {
+				t.Errorf("post %s: file %q does not belong to %s", p.ExternalID, m.File, m.URL)
+			}
 		}
 	}
 	want := map[string][]string{
@@ -195,6 +202,20 @@ func TestMigrateInstagramVideoNames(t *testing.T) {
 	if got := MigrateInstagramVideoNames(ctx, st.Posts, ""); len(got) != 0 {
 		t.Errorf("rerun changed = %v", got)
 	}
+}
+
+// testTarget is the media folder of account u in a fresh working directory.
+func testTarget(t *testing.T, platform string) library.Target {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	target, err := library.Open(platform, "u", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	return target
 }
 
 func dirNames(t *testing.T, dir string) []string {

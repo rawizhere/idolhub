@@ -5,6 +5,7 @@ import { listAccounts, patchAccount, fetchRuns, fetchFilterPreview, checkSession
 import { chipLists, renderChips } from "./accounts.js";
 import { loadProgress } from "./sse.js";
 import { cookieHealthFor } from "./overview.js";
+import { platformInfo, showPlatformFields } from "./platforms.js";
 
 const $ = (id) => document.getElementById(id);
 const form = () => $("target-settings-form");
@@ -44,7 +45,7 @@ function fillForm(acc) {
 
 function validate(values) {
   const errors = {};
-  if (!["tiktok", "youtube"].includes(account.platform) && !values.download_photos && !values.download_videos) errors.media = "Pick at least photos or videos.";
+  if (platformInfo(account.platform)?.media_toggles && !values.download_photos && !values.download_videos) errors.media = "Pick at least photos or videos.";
   if (values.since && new Date(values.since) > new Date()) errors.since = "The date cannot be in the future.";
   if (!Number.isInteger(values.max_posts) || values.max_posts < 0 || values.max_posts > 100000) errors.max_posts = "Use a whole number up to 100000, or leave empty.";
   form().querySelectorAll("[data-error]").forEach(el => {
@@ -75,7 +76,7 @@ function syncSaveBar() {
 
 const refreshPreview = debounce(async () => {
   const el = $("ts-filter-preview");
-  if (!account || account.platform !== "twitter") return;
+  if (!account || !platformInfo(account.platform)?.text_options) return;
   if (previewAbort) previewAbort.abort();
   previewAbort = new AbortController();
   try {
@@ -125,7 +126,7 @@ function renderSession() {
   $("ts-cookies-remove").classList.toggle("hidden", !st);
   $("ts-cookies").value = "";
   $("ts-cookies-result").textContent = "";
-  $("ts-cookies-check").classList.toggle("hidden", account.platform === "tiktok" || account.platform === "youtube");
+  $("ts-cookies-check").classList.toggle("hidden", !platformInfo(account.platform)?.online);
 }
 
 export function renderPauseState() {
@@ -149,7 +150,7 @@ export async function renderTargetSettings() {
     if (!account) return;
     fillForm(account);
     baseline = JSON.stringify(readForm());
-    document.querySelectorAll('#target-settings [data-only="twitter"]').forEach(el => el.classList.toggle("hidden", account.platform !== "twitter"));
+    showPlatformFields($("target-settings"), [account.platform]);
     $("ts-username").value = account.username;
     $("ts-rename-btn").disabled = true;
     $("ts-rename-error").classList.add("hidden");

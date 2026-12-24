@@ -43,12 +43,12 @@ func TestCollectYTDLPPosts(t *testing.T) {
 	if err := json.Unmarshal(raw, &infos); err != nil {
 		t.Fatal(err)
 	}
-	posts := collectYTDLPPosts(infos, "tiktok")
+	posts := collectYTDLPPosts(infos, map[string]string{"vid1": "2023-01-02_00-00-00_vid1.mp4"})
 	if len(posts) != 3 {
 		t.Fatalf("got %d posts, want 3", len(posts))
 	}
 	first := posts[0]
-	if first.Platform != "tiktok" || first.ExternalID != "vid1" {
+	if first.ExternalID != "vid1" {
 		t.Errorf("post[0] = %+v", first)
 	}
 	want := time.Date(2023, 1, 2, 0, 0, 0, 0, time.UTC)
@@ -58,7 +58,7 @@ func TestCollectYTDLPPosts(t *testing.T) {
 	if first.Text != "Title One\n\nDesc One" {
 		t.Errorf("post[0].Text = %q", first.Text)
 	}
-	if len(first.Media) != 1 || first.Media[0].URL != "vid1" || first.Media[0].Kind != "video" {
+	if len(first.Media) != 1 || first.Media[0].URL != "vid1" || first.Media[0].Kind != "video" || first.Media[0].File != "2023-01-02_00-00-00_vid1.mp4" {
 		t.Errorf("post[0].Media = %+v", first.Media)
 	}
 	if posts[1].Text != "Same" || !posts[1].PostedAt.IsZero() {

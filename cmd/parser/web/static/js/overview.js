@@ -3,6 +3,7 @@ import { onClick } from "./actions.js";
 import { toast, escapeHtml, platformBadgeClass, safeUrl, timeAgo } from "./utils.js";
 import { startSyncApi, fetchGlobalSearch, fetchRecent } from "./api.js";
 import { initVideoHoverPreviews } from "./gallery.js";
+import { platforms, platformLabel } from "./platforms.js";
 
 let searchAbort = null;
 let recentAbort = null;
@@ -132,8 +133,6 @@ export async function renderGlobalSearchResults(query) {
   }
 }
 
-const PLATFORM_NAMES = { twitter: "Twitter / X", instagram: "Instagram", tiktok: "TikTok", youtube: "YouTube" };
-
 // cookieHealth summarises a platform's saved session for the overview; platforms without targets are skipped.
 export function cookieHealth(platform) {
   return cookieHealthFor(platform, state.cookieStatus?.[platform]);
@@ -154,20 +153,20 @@ export function cookieHealthFor(platform, st) {
 
 // sessionPills shows one pill per platform in use: just the name while the session is fine, the problem when it isn't.
 function sessionPills() {
-  const platforms = [...new Set(state.cachedProgress.map(t => t.platform))].filter(p => PLATFORM_NAMES[p]);
-  if (!platforms.length) return "";
+  const used = platforms.map(p => p.name).filter(p => state.cachedProgress.some(t => t.platform === p));
+  if (!used.length) return "";
   const tones = {
     ok: "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900",
     warn: "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-900",
     bad: "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900",
     muted: "bg-slate-100 text-slate-600 border-slate-200 dark:bg-zinc-800 dark:text-zinc-400 dark:border-zinc-700"
   };
-  const pills = platforms.map(p => {
+  const pills = used.map(p => {
     const h = cookieHealth(p) || { tone: "muted", text: "Loading…" };
     const authErrors = state.cachedProgress.filter(t => t.platform === p && t.auth_error).length;
     const tone = authErrors ? "bad" : h.tone;
     const text = authErrors ? `${authErrors} target${authErrors > 1 ? "s" : ""} rejected — refresh cookies` : h.text;
-    const label = tone === "ok" ? PLATFORM_NAMES[p] : `${PLATFORM_NAMES[p]} · ${text}`;
+    const label = tone === "ok" ? platformLabel(p) : `${platformLabel(p)} · ${text}`;
     return `<button data-action="fix-cookies" data-platform="${p}" title="${escapeHtml(text)}" class="text-xs font-semibold px-2.5 py-1 rounded-full border cursor-pointer hover:brightness-110 ${tones[tone]}">${escapeHtml(label)}</button>`;
   }).join("");
   return `<div class="flex items-center gap-2 flex-wrap"><span class="text-xs font-semibold text-slate-500 dark:text-zinc-400">Sessions</span>${pills}</div>`;
@@ -204,7 +203,7 @@ export function renderOverviewDashboard() {
     container.innerHTML = `
       <div class="flex-1 flex flex-col items-center justify-center py-24 gap-4 text-slate-400 dark:text-zinc-500 text-center">
         <h3 class="text-sm font-bold text-slate-800 dark:text-zinc-200">No Target Accounts Configured</h3>
-        <p class="text-xs max-w-sm">Add Instagram, Twitter, or TikTok accounts to begin automatic media archiving.</p>
+        <p class="text-xs max-w-sm">Add ${escapeHtml(new Intl.ListFormat("en", { type: "disjunction" }).format(platforms.map(p => p.label)))} accounts to begin automatic media archiving.</p>
         <button data-action="open-add" class="btn btn-primary mt-2">Add First Target</button>
       </div>`;
     return;
