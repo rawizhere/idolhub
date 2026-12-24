@@ -19,6 +19,7 @@ import (
 
 	"idolhub/internal/browser"
 	"idolhub/internal/download"
+	"idolhub/internal/library"
 	"idolhub/internal/store"
 )
 
@@ -98,41 +99,40 @@ func bestURL(rs []igRendition) string {
 	return slices.MaxFunc(rs, func(a, b igRendition) int { return cmp.Compare(a.Width*a.Height, b.Width*b.Height) }).URL
 }
 
-// ScrapeInstagramUser pulls timeline media via the private Instagram web API.
-func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
+func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 	username, lastSync, maxPosts := t.Username, opts.cutoff(), opts.MaxPosts
 	numWorkers := 5
 
-	slog.Info("Scraping Instagram target user via direct API", "user", username, "platform", "instagram", "last_sync", lastSync)
+	log := slog.With("user", username, "platform", t.Platform)
+	log.Info("Scraping Instagram target user via direct API", "last_sync", lastSync)
 
-	outputDir := filepath.Join("downloads", "instagram", username)
-	if err := os.MkdirAll(outputDir, 0755); err != nil {
-		slog.Error("Failed to create output folder", "user", username, "error", err)
+	files, err := openFiles(t, opts)
+	if err != nil {
 		return err
 	}
 
-	fetcher, err := instagramFetcher(ctx, opts)
+	fetcher, err := instagramFetcher(ctx, opts.Session)
 	if fetcher == nil {
 		return err
 	}
 	if err != nil {
-		slog.Warn("Instagram client bootstrap failed, graphql requests may be rejected", "user", username, "error", err)
+		log.Warn("Instagram client bootstrap failed, graphql requests may be rejected", "error", err)
 	}
 	userID, err := fetcher.resolveUserID(ctx, username)
 	if err != nil {
 		return err
 	}
-	slog.Info("Resolved Instagram user ID", "user", username, "user_id", userID)
+	log.Info("Resolved Instagram user ID", "user_id", userID)
 	opts.OnProgress(35)
 
-	fileIdx := newIgFileIndex(outputDir)
+	fileIdx := newIgFileIndex(files)
 	cdnClient := &http.Client{Timeout: 5 * time.Minute}
 
 	jobs := make(chan igDirectItem, 1000)
 	postsSaved := 0
 
 	pool := download.Start(ctx, jobs, numWorkers, func(ctx context.Context, item igDirectItem) download.Result {
-		return downloadInstagramDirectMedia(ctx, item, outputDir, username, fileIdx, cdnClient)
+		return downloadInstagramDirectMedia(ctx, item, fileIdx, cdnClient)
 	})
 	// abort drains the workers; a feed that stopped early is never a success, or the caller advances the watermark past unseen posts.
 	abort := func(err error) error {
@@ -152,14 +152,14 @@ func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
 		}
 		page++
 
-		slog.Info("Fetching Instagram media feed page via graphql", "user", username, "page", page)
+		log.Info("Fetching Instagram media feed page via graphql", "page", page)
 
 		feedBytes, ferr := fetcher.doGraphQL(ctx, username, userID, nextMaxID, 33)
 		if ferr != nil {
 			if ctx.Err() != nil {
 				return abort(ctx.Err())
 			}
-			slog.Error("Failed to fetch Instagram feed page", "user", username, "page", page, "error", ferr)
+			log.Error("Failed to fetch Instagram feed page", "page", page, "error", ferr)
 			return abort(fmt.Errorf("instagram feed page %d: %w", page, ferr))
 		}
 		if len(feedBytes) == 0 {
@@ -168,11 +168,11 @@ func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
 
 		feedPage, err := parseInstagramFeedPage(feedBytes)
 		if err != nil {
-			slog.Error("Failed to parse Instagram feed JSON", "user", username, "page", page, "error", err)
+			log.Error("Failed to parse Instagram feed JSON", "page", page, "error", err)
 			return abort(fmt.Errorf("instagram feed page %d: %w", page, err))
 		}
 
-		slog.Info("Instagram feed page parsed", "user", username, "page", page, "items", len(feedPage.Edges), "has_next_page", feedPage.PageInfo.HasNextPage)
+		log.Info("Instagram feed page parsed", "page", page, "items", len(feedPage.Edges), "has_next_page", feedPage.PageInfo.HasNextPage)
 		opts.OnProgress(50)
 
 		for _, edge := range feedPage.Edges {
@@ -182,7 +182,9 @@ func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
 			if item.Caption != nil {
 				caption = item.Caption.Text
 			}
-			postEntries := igPostEntries(item)
+			allEntries := igPostEntries(item)
+			postEntries := slices.DeleteFunc(slices.Clone(allEntries), func(e igDirectItem) bool { return !t.wants(e.IsVideo) })
+			nothingWanted := len(allEntries) > 0 && len(postEntries) == 0
 
 			// Check if this post is older than lastSync or already exists on disk
 			isOlderThanLastSync := !lastSync.IsZero() && itemTime.Before(lastSync)
@@ -191,7 +193,7 @@ func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
 			if !opts.ForceFull {
 				allExisting = len(postEntries) > 0
 				for _, pe := range postEntries {
-					if !fileIdx.exists(pe) {
+					if _, ok := fileIdx.find(pe); !ok {
 						allExisting = false
 						break
 					}
@@ -199,7 +201,7 @@ func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
 			}
 
 			if maxPosts > 0 && taken >= maxPosts {
-				slog.Info("Reached the post limit for this sync, stopping pagination", "user", username, "max_posts", maxPosts)
+				log.Info("Reached the post limit for this sync, stopping pagination", "max_posts", maxPosts)
 				reachedOldPosts = true
 				break
 			}
@@ -211,7 +213,7 @@ func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
 					reachedOldPosts = true
 					break
 				}
-			} else {
+			} else if !nothingWanted {
 				consecutiveExistingPosts = 0
 			}
 			// posts past the cutoff only count towards the pinned-post allowance above; they are never fetched
@@ -220,7 +222,20 @@ func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
 			}
 			taken++
 
-			for _, entry := range postEntries {
+			var media []store.PostMedia
+			for _, entry := range allEntries {
+				kind := "photo"
+				if entry.IsVideo {
+					kind = "video"
+				}
+				file, ok := fileIdx.find(entry)
+				if !ok {
+					file, _, _ = igFilename(entry)
+				}
+				media = append(media, store.PostMedia{URL: igMediaKey(entry), Kind: kind, File: file})
+				if !t.wants(entry.IsVideo) {
+					continue
+				}
 				select {
 				case jobs <- entry:
 				case <-ctx.Done():
@@ -228,24 +243,14 @@ func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
 				}
 			}
 
-			if len(postEntries) > 0 && t.SaveText {
-				var media []store.PostMedia
-				for _, pe := range postEntries {
-					kind := "photo"
-					if pe.IsVideo {
-						kind = "video"
-					}
-					media = append(media, store.PostMedia{URL: igMediaKey(pe), Kind: kind})
-				}
-				if err := opts.Posts.UpsertPost(ctx, store.Post{
-					Platform:   "instagram",
-					Username:   username,
+			if len(allEntries) > 0 && t.SaveText {
+				if err := opts.savePost(ctx, t, store.Post{
 					ExternalID: item.ID,
 					PostedAt:   itemTime,
 					Text:       caption,
-					Media:      media,
+					Media:      uniqueMedia(media),
 				}); err != nil {
-					slog.Warn("Failed to save post to store", "user", username, "media_id", item.ID, "error", err)
+					log.Warn("Failed to save post to store", "media_id", item.ID, "error", err)
 				} else {
 					postsSaved++
 				}
@@ -253,13 +258,13 @@ func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
 		}
 
 		if reachedOldPosts {
-			slog.Info("Reached previously scraped Instagram posts (older than last sync date or existing on disk), stopping pagination", "user", username)
+			log.Info("Reached previously scraped Instagram posts (older than last sync date or existing on disk), stopping pagination")
 			break
 		}
 
 		pageInfo := feedPage.PageInfo
 		if !pageInfo.HasNextPage || pageInfo.EndCursor == "" {
-			slog.Info("Reached end of Instagram media feed", "user", username)
+			log.Info("Reached end of Instagram media feed")
 			break
 		}
 		nextMaxID = pageInfo.EndCursor
@@ -280,7 +285,7 @@ func ScrapeInstagramUser(ctx context.Context, t Target, opts Options) error {
 		return fmt.Errorf("instagram: %d media downloads failed, keeping the sync watermark so they are retried", counts.Failed)
 	}
 
-	slog.Info("Instagram direct sync progress summary", "user", username, "platform", "instagram", "downloaded", counts.Downloaded, "skipped_existing", counts.Skipped, "posts_saved", postsSaved)
+	log.Info("Instagram direct sync progress summary", "downloaded", counts.Downloaded, "skipped_existing", counts.Skipped, "posts_saved", postsSaved)
 	return nil
 }
 
@@ -323,19 +328,15 @@ func (c *igClient) resolveUserID(ctx context.Context, username string) (string, 
 }
 
 type igFileIndex struct {
-	dir   string
-	mu    sync.RWMutex
-	files map[string]bool
+	target library.Target
+	mu     sync.RWMutex
+	files  map[string]bool
 }
 
-func newIgFileIndex(outputDir string) *igFileIndex {
-	idx := &igFileIndex{dir: outputDir, files: make(map[string]bool)}
-	if entries, err := os.ReadDir(outputDir); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() {
-				idx.files[e.Name()] = true
-			}
-		}
+func newIgFileIndex(t library.Target) *igFileIndex {
+	idx := &igFileIndex{target: t, files: make(map[string]bool)}
+	for _, name := range t.Names() {
+		idx.files[name] = true
 	}
 	return idx
 }
@@ -362,10 +363,10 @@ func igFilename(item igDirectItem) (filename, baseName string, ok bool) {
 			}
 		}
 	}
-	return igDatePrefix(item.Date) + baseName, baseName, true
+	return datePrefix(item.Date) + baseName, baseName, true
 }
 
-func igDatePrefix(t time.Time) string {
+func datePrefix(t time.Time) string {
 	return t.UTC().Format("2006-01-02_15-04-05") + "_"
 }
 
@@ -377,28 +378,30 @@ func igMediaKey(item igDirectItem) string {
 	return item.URL
 }
 
-func (idx *igFileIndex) exists(item igDirectItem) bool {
+func (idx *igFileIndex) find(item igDirectItem) (string, bool) {
 	filename, baseName, ok := igFilename(item)
 	if !ok {
-		return false
+		return "", false
 	}
 	idx.mu.RLock()
-	found := idx.has(filename, baseName, item.MediaID)
+	name, found := idx.lookup(filename, baseName, item.MediaID)
 	idx.mu.RUnlock()
-	return found || (item.SoleVideo && idx.adoptLegacyVideo(item, filename))
+	if found {
+		return name, true
+	}
+	return filename, item.SoleVideo && idx.adoptLegacyVideo(item, filename)
 }
 
-// has needs idx.mu held.
-func (idx *igFileIndex) has(filename, baseName, mediaID string) bool {
+func (idx *igFileIndex) lookup(filename, baseName, mediaID string) (string, bool) {
 	if idx.files[filename] {
-		return true
+		return filename, true
 	}
-	for existingName := range idx.files {
-		if strings.Contains(existingName, baseName) || (mediaID != "" && strings.Contains(existingName, mediaID)) {
-			return true
+	for name := range idx.files {
+		if strings.Contains(name, baseName) || (mediaID != "" && strings.Contains(name, mediaID)) {
+			return name, true
 		}
 	}
-	return false
+	return "", false
 }
 
 // adoptLegacyVideo renames a video saved under its old CDN-token name (<date>_AQ….mp4) to the media-id name, so an
@@ -410,19 +413,18 @@ func (idx *igFileIndex) adoptLegacyVideo(item igDirectItem, filename string) boo
 	if idx.files[filename] {
 		return true
 	}
-	legacy := igLegacyVideos(idx.dir, slices.Collect(maps.Keys(idx.files)), igDatePrefix(item.Date))
+	legacy := igLegacyVideos(idx.target.Dir(), slices.Collect(maps.Keys(idx.files)), datePrefix(item.Date))
 	if len(legacy) == 0 {
 		return false
 	}
 	old := legacy[len(legacy)-1]
-	if err := os.Rename(filepath.Join(idx.dir, old), filepath.Join(idx.dir, filename)); err != nil {
-		slog.Warn("Failed to adopt legacy Instagram video", "file", old, "error", err)
+	if err := idx.target.RenameFile(old, filename); err != nil {
+		slog.Warn("Failed to adopt legacy Instagram video", "user", idx.target.Username, "platform", idx.target.Platform, "file", old, "error", err)
 		return false
 	}
 	delete(idx.files, old)
 	idx.files[filename] = true
-	download.ThumbnailAsync(filepath.Join(idx.dir, filename))
-	slog.Info("Adopted legacy Instagram video under its media id", "from", old, "to", filename)
+	slog.Info("Adopted legacy Instagram video under its media id", "user", idx.target.Username, "platform", idx.target.Platform, "from", old, "to", filename)
 	return true
 }
 
@@ -453,32 +455,31 @@ func (idx *igFileIndex) add(filename string) {
 }
 
 // downloadInstagramDirectMedia downloads a media item from CDN
-func downloadInstagramDirectMedia(ctx context.Context, item igDirectItem, outputDir string, username string, fileIdx *igFileIndex, client *http.Client) download.Result {
-	if fileIdx.exists(item) {
+func downloadInstagramDirectMedia(ctx context.Context, item igDirectItem, fileIdx *igFileIndex, client *http.Client) download.Result {
+	log := slog.With("user", fileIdx.target.Username, "platform", fileIdx.target.Platform)
+	if _, ok := fileIdx.find(item); ok {
 		return download.Skipped
 	}
 	filename, _, ok := igFilename(item)
 	if !ok {
-		slog.Warn("Failed to parse Instagram CDN URL", "user", username, "url", item.URL)
+		log.Warn("Failed to parse Instagram CDN URL", "url", item.URL)
 		return download.Skipped
 	}
-	filePath := filepath.Join(outputDir, filename)
-
 	header := http.Header{
 		"User-Agent": []string{browser.UA},
 		"Referer":    []string{"https://www.instagram.com/"},
 		"Accept":     []string{"image/avif,image/webp,*/*;q=0.8"},
 	}
-	downloaded, err := download.File(ctx, client, item.URL, filePath, download.FileOpts{Header: header})
+	downloaded, err := download.File(ctx, client, item.URL, fileIdx.target.Path(filename), download.FileOpts{Header: header})
 	if err != nil {
-		slog.Warn("Failed to download Instagram direct media", "user", username, "filename", filename, "error", err)
+		log.Warn("Failed to download Instagram direct media", "filename", filename, "error", err)
 		if download.Gone(err) {
 			return download.Skipped
 		}
 		return download.Failed
 	}
+	fileIdx.add(filename)
 	if !downloaded {
-		fileIdx.add(filename)
 		return download.Skipped
 	}
 
@@ -486,8 +487,8 @@ func downloadInstagramDirectMedia(ctx context.Context, item igDirectItem, output
 	if item.IsVideo {
 		label = "video"
 	}
-	slog.Info("Instagram file downloaded", "user", username, "filename", filename, "type", label)
+	log.Info("Instagram file downloaded", "filename", filename, "type", label)
 
-	download.ThumbnailAsync(filePath)
+	go fileIdx.target.RefreshThumbnail(filename)
 	return download.Downloaded
 }

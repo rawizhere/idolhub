@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"slices"
 	"strconv"
@@ -28,27 +29,39 @@ func (a Account) ShouldDownloadVideos() bool {
 	return a.DownloadVideos == nil || *a.DownloadVideos
 }
 
+// Config is a snapshot of the settings and the account list, which are saved separately.
 type Config struct {
-	// Accounts never goes over the wire: secrets live in it, and the account API owns the list.
-	Accounts            []Account `json:"-"`
-	TwitterCookies      string    `json:"twitter_cookies"`
-	InstagramCookies    string    `json:"instagram_cookies"`
-	InstagramSidecarURL string    `json:"instagram_sidecar_url"`
-	ThumbnailsDir       string    `json:"thumbnails_dir"`
-	TikTokCookies       string    `json:"tiktok_cookies"`
-	YouTubeCookies      string    `json:"youtube_cookies"`
-	AutoSyncInterval    int       `json:"auto_sync_interval"` // In hours
+	Settings
+	Accounts []Account
+}
+
+// Settings is everything configured globally; the JSON names are the wire and storage keys.
+type Settings struct {
+	TwitterCookies      string `json:"twitter_cookies"`
+	InstagramCookies    string `json:"instagram_cookies"`
+	InstagramSidecarURL string `json:"instagram_sidecar_url"`
+	ThumbnailsDir       string `json:"thumbnails_dir"`
+	TikTokCookies       string `json:"tiktok_cookies"`
+	YouTubeCookies      string `json:"youtube_cookies"`
+	AutoSyncInterval    int    `json:"auto_sync_interval"` // In hours
 	// QuietHours is "HH-HH" in server local time; auto-sync does not start inside the window. Empty disables it.
 	QuietHours string `json:"quiet_hours"`
 	// MaxConcurrent bounds simultaneous scrapes; 0 means DefaultMaxConcurrent.
 	MaxConcurrent int `json:"max_concurrent"`
 }
 
+func (c Settings) Cookies(platform string) string {
+	if v, ok := c.fields()[platform+"_cookies"].(*string); ok {
+		return *v
+	}
+	return ""
+}
+
 // DefaultMaxConcurrent is the scrape parallelism when none is configured.
 const DefaultMaxConcurrent = 3
 
 // Concurrency returns the effective scrape parallelism.
-func (c Config) Concurrency() int {
+func (c Settings) Concurrency() int {
 	if c.MaxConcurrent <= 0 {
 		return DefaultMaxConcurrent
 	}
@@ -56,7 +69,7 @@ func (c Config) Concurrency() int {
 }
 
 // InQuietHours reports whether t falls inside the configured quiet window, which may wrap midnight.
-func (c Config) InQuietHours(t time.Time) bool {
+func (c Settings) InQuietHours(t time.Time) bool {
 	from, to, ok := ParseQuietHours(c.QuietHours)
 	if !ok || from == to {
 		return false
@@ -87,101 +100,75 @@ var (
 	globalConfig Config
 )
 
-// LoadConfig loads accounts and secrets from the store DB, the single source of truth.
 func LoadConfig(st *store.Store) error {
 	configMu.Lock()
 	defer configMu.Unlock()
 
-	globalConfig = Config{Accounts: []Account{}}
 	ctx := context.Background()
-	rows, err := st.Accounts.List(ctx)
-	if err != nil {
-		slog.Warn("Failed to read accounts from store", "error", err)
-		return nil
-	}
-	accounts := make([]Account, 0, len(rows))
-	for _, row := range rows {
-		info, err := st.Accounts.GetSyncInfo(ctx, row.Platform, row.Username)
-		if err != nil {
-			slog.Warn("Failed to read sync info from store", "user", row.Username, "error", err)
-		}
-		accounts = append(accounts, Account{Account: row, LastSyncStatus: info.Status, LastSyncTime: info.Time})
-	}
-	globalConfig = Config{
-		Accounts:            accounts,
-		TwitterCookies:      setting[string](st, ctx, "twitter_cookies"),
-		InstagramCookies:    setting[string](st, ctx, "instagram_cookies"),
-		InstagramSidecarURL: setting[string](st, ctx, "instagram_sidecar_url"),
-		ThumbnailsDir:       setting[string](st, ctx, "thumbnails_dir"),
-		TikTokCookies:       setting[string](st, ctx, "tiktok_cookies"),
-		YouTubeCookies:      setting[string](st, ctx, "youtube_cookies"),
-		AutoSyncInterval:    setting[int](st, ctx, "auto_sync_interval"),
-		QuietHours:          setting[string](st, ctx, "quiet_hours"),
-		MaxConcurrent:       setting[int](st, ctx, "max_concurrent"),
-	}
-	return nil
-}
-
-// setting reads a JSON-encoded settings value; a missing or unreadable one is the zero value.
-func setting[T any](st *store.Store, ctx context.Context, key string) T {
-	var value T
-	if raw, err := st.Settings.Get(ctx, key); err == nil {
-		_ = json.Unmarshal([]byte(raw), &value)
-	}
-	return value
-}
-
-// SaveConfig hot-reloads the in-memory config and persists it to the store DB.
-func SaveConfig(st *store.Store, cfg Config) error {
-	configMu.Lock()
-	defer configMu.Unlock()
-	globalConfig = cfg
-	return saveToStore(st)
-}
-
-func saveToStore(st *store.Store) error {
-	ctx := context.Background()
-	keep := make(map[string]bool)
-	for _, acc := range globalConfig.Accounts {
-		keep[acc.Platform+"/"+acc.Username] = true
-		if err := st.Accounts.Upsert(ctx, acc.Account); err != nil {
-			return err
-		}
-	}
 	rows, err := st.Accounts.List(ctx)
 	if err != nil {
 		return err
 	}
+	cfg := Config{Accounts: make([]Account, 0, len(rows))}
 	for _, row := range rows {
-		// exact match: the primary key is case-sensitive, so a renamed "Foo" -> "foo" must drop the old row
-		if keep[row.Platform+"/"+row.Username] {
-			continue
-		}
-		if err := st.Accounts.Delete(ctx, row.Platform, row.Username); err != nil {
-			return err
-		}
-	}
-	settings := map[string]any{
-		"twitter_cookies":       globalConfig.TwitterCookies,
-		"instagram_cookies":     globalConfig.InstagramCookies,
-		"instagram_sidecar_url": globalConfig.InstagramSidecarURL,
-		"thumbnails_dir":        globalConfig.ThumbnailsDir,
-		"tiktok_cookies":        globalConfig.TikTokCookies,
-		"youtube_cookies":       globalConfig.YouTubeCookies,
-		"auto_sync_interval":    globalConfig.AutoSyncInterval,
-		"quiet_hours":           globalConfig.QuietHours,
-		"max_concurrent":        globalConfig.MaxConcurrent,
-	}
-	for key, value := range settings {
-		b, err := json.Marshal(value)
+		info, err := st.Accounts.GetSyncInfo(ctx, row.Platform, row.Username)
 		if err != nil {
 			return err
 		}
-		if err := st.Settings.Set(ctx, key, string(b)); err != nil {
+		cfg.Accounts = append(cfg.Accounts, Account{Account: row, LastSyncStatus: info.Status, LastSyncTime: info.Time})
+	}
+	for key, dst := range cfg.fields() {
+		raw, err := st.Settings.Get(ctx, key)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
 			return err
 		}
+		if err := json.Unmarshal([]byte(raw), dst); err != nil {
+			slog.Warn("Ignoring an unreadable setting", "key", key, "error", err)
+		}
 	}
+	globalConfig = cfg
 	return nil
+}
+
+func (c *Settings) fields() map[string]any {
+	return map[string]any{
+		"twitter_cookies":       &c.TwitterCookies,
+		"instagram_cookies":     &c.InstagramCookies,
+		"instagram_sidecar_url": &c.InstagramSidecarURL,
+		"thumbnails_dir":        &c.ThumbnailsDir,
+		"tiktok_cookies":        &c.TikTokCookies,
+		"youtube_cookies":       &c.YouTubeCookies,
+		"auto_sync_interval":    &c.AutoSyncInterval,
+		"quiet_hours":           &c.QuietHours,
+		"max_concurrent":        &c.MaxConcurrent,
+	}
+}
+
+// UpdateSettings applies fn to the settings and saves them; an error changes nothing. It returns the old and new ones.
+func UpdateSettings(st *store.Store, fn func(*Settings) error) (before, after Settings, err error) {
+	configMu.Lock()
+	defer configMu.Unlock()
+	before = globalConfig.Settings
+	next := before
+	if err := fn(&next); err != nil {
+		return before, before, err
+	}
+	values := map[string]string{}
+	for key, v := range next.fields() {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return before, before, err
+		}
+		values[key] = string(b)
+	}
+	if err := st.Settings.SetAll(context.Background(), values); err != nil {
+		return before, before, err
+	}
+	globalConfig.Settings = next
+	return before, next, nil
 }
 
 // UpdateAccounts applies fn to the account list and persists the result under the config lock, so concurrent
@@ -193,12 +180,14 @@ func UpdateAccounts(st *store.Store, fn func([]Account) ([]Account, error)) (Con
 	if err != nil {
 		return globalConfig, err
 	}
-	prev := globalConfig.Accounts
-	globalConfig.Accounts = next
-	if err := saveToStore(st); err != nil {
-		globalConfig.Accounts = prev
+	rows := make([]store.Account, len(next))
+	for i, acc := range next {
+		rows[i] = acc.Account
+	}
+	if err := st.Accounts.ReplaceAll(context.Background(), rows); err != nil {
 		return globalConfig, err
 	}
+	globalConfig.Accounts = next
 	return globalConfig, nil
 }
 

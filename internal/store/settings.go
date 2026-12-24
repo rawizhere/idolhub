@@ -28,11 +28,19 @@ func (s *SettingsStore) Get(ctx context.Context, key string) (string, error) {
 }
 
 func (s *SettingsStore) Set(ctx context.Context, key, value string) error {
-	query := `
+	return s.SetAll(ctx, map[string]string{key: value})
+}
+
+// SetAll writes several settings in one transaction: either all of them change or none.
+func (s *SettingsStore) SetAll(ctx context.Context, values map[string]string) error {
+	return inTx(ctx, s.db, "settings set", func(tx *sql.Tx) error {
+		for key, value := range values {
+			if _, err := tx.ExecContext(ctx, `
 INSERT INTO settings (key, value) VALUES (?, ?)
-ON CONFLICT (key) DO UPDATE SET value = excluded.value`
-	if _, err := s.db.ExecContext(ctx, query, key, value); err != nil {
-		return fmt.Errorf("store: settings set: %w", err)
-	}
-	return nil
+ON CONFLICT (key) DO UPDATE SET value = excluded.value`, key, value); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

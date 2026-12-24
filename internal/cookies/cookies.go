@@ -15,7 +15,7 @@ import (
 // Only cookies whose domain contains domainSuffix are returned; everything else is ignored.
 func ParseNetscape(raw, domainSuffix string) ([]*fhttp.Cookie, error) {
 	var cookies []*fhttp.Cookie
-	for _, line := range strings.Split(raw, "\n") {
+	for i, line := range strings.Split(raw, "\n") {
 		line = strings.TrimRight(line, "\r")
 		if line == "" || line == `""` {
 			continue
@@ -29,7 +29,7 @@ func ParseNetscape(raw, domainSuffix string) ([]*fhttp.Cookie, error) {
 		}
 		parts := strings.SplitN(line, "\t", 8)
 		if len(parts) < 7 {
-			return nil, fmt.Errorf("malformed netscape cookie line: %q", line)
+			return nil, fmt.Errorf("line %d is not a netscape cookie line", i+1)
 		}
 		domain := parts[0]
 		path := parts[2]
@@ -46,7 +46,7 @@ func ParseNetscape(raw, domainSuffix string) ([]*fhttp.Cookie, error) {
 		}
 		exp, err := strconv.ParseInt(expires, 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("bad cookie expiry for %s: %w", name, err)
+			return nil, fmt.Errorf("line %d has a bad cookie expiry", i+1)
 		}
 		cookies = append(cookies, &fhttp.Cookie{
 			Name:     name,

@@ -25,6 +25,8 @@ export const fetchConfig = () => request("/api/config", {}, "Failed to load conf
 // GET /api/config never returns secrets; any secret left out of the body keeps its stored value.
 export const postConfig = (body) => postJSON("/api/config", body, "Failed to save configuration");
 
+export const fetchPlatforms = () => request("/api/platforms", {}, "Failed to load platforms").then(r => r.json()).then(d => d.platforms);
+
 export const fetchProgress = () => request("/api/progress", {}, "Failed to load progress data").then(r => r.json());
 export const fetchIgSession = () => request("/api/instagram/session").then(r => r.json());
 

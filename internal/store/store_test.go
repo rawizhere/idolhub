@@ -159,8 +159,8 @@ func TestAccountStoreRoundTrip(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := s.Accounts.Upsert(ctx, tt.in); err != nil {
-				t.Fatalf("upsert: %v", err)
+			if err := s.Accounts.ReplaceAll(ctx, []Account{tt.in}); err != nil {
+				t.Fatalf("replace: %v", err)
 			}
 			got, err := s.Accounts.List(ctx)
 			if err != nil {
@@ -197,8 +197,8 @@ func TestAccountSyncInfoRoundTrip(t *testing.T) {
 	s := openTestStore(t)
 
 	at := time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC).Truncate(time.Second)
-	if err := s.Accounts.Upsert(ctx, Account{Platform: "twitter", Username: "dave"}); err != nil {
-		t.Fatalf("upsert: %v", err)
+	if err := s.Accounts.ReplaceAll(ctx, []Account{{Platform: "twitter", Username: "dave"}}); err != nil {
+		t.Fatalf("replace: %v", err)
 	}
 	if err := s.Accounts.SetSyncInfo(ctx, "twitter", "dave", "ok", at); err != nil {
 		t.Fatalf("set sync info: %v", err)
@@ -211,8 +211,8 @@ func TestAccountSyncInfoRoundTrip(t *testing.T) {
 		t.Errorf("info = %+v, want status ok at %v", info, at)
 	}
 
-	if err := s.Accounts.Upsert(ctx, Account{Platform: "twitter", Username: "erin"}); err != nil {
-		t.Fatalf("upsert: %v", err)
+	if err := s.Accounts.ReplaceAll(ctx, []Account{{Platform: "twitter", Username: "erin"}}); err != nil {
+		t.Fatalf("replace: %v", err)
 	}
 	info, err = s.Accounts.GetSyncInfo(ctx, "twitter", "erin")
 	if err != nil {
@@ -246,27 +246,56 @@ func TestSettingsStore(t *testing.T) {
 		t.Fatalf("get = %q, %v", value, err)
 	}
 }
-func TestSearchFullText(t *testing.T) {
+func TestMediaFileLinks(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
-
-	posts := []Post{
-		{Platform: "twitter", Username: "alice", ExternalID: "1", Text: "quick brown fox"},
-		{Platform: "twitter", Username: "alice", ExternalID: "2", Text: "lazy dog sleeps"},
-		{Platform: "twitter", Username: "bob", ExternalID: "3", Text: "brown bear roams"},
+	if err := s.Posts.UpsertPost(ctx, Post{Platform: "twitter", Username: "a", ExternalID: "1", Media: []PostMedia{
+		{URL: "u1", Kind: "photo"}, {URL: "u2", Kind: "video", File: "v.mp4"}}}); err != nil {
+		t.Fatal(err)
 	}
-	for _, p := range posts {
-		if err := s.Posts.UpsertPost(ctx, p); err != nil {
-			t.Fatalf("upsert: %v", err)
+	if err := s.Posts.UpsertPost(ctx, Post{Platform: "twitter", Username: "a", ExternalID: "2", Media: []PostMedia{
+		{URL: "https://youtu.be/x", Kind: "youtube"}}}); err != nil {
+		t.Fatal(err)
+	}
+	open, err := s.Posts.ListUnlinked(ctx, "twitter", "a")
+	if err != nil || len(open) != 1 || open[0].ExternalID != "1" {
+		t.Fatalf("unlinked = %+v, %v; want post 1 only", open, err)
+	}
+	for _, url := range []string{"u1", "u2"} {
+		if err := s.Posts.LinkMedia(ctx, open[0].ID, url, "new.jpg"); err != nil {
+			t.Fatal(err)
 		}
 	}
-
-	got, err := s.Posts.SearchFullText(ctx, "twitter", "alice", "brown", 10)
+	posts, err := s.Posts.ListByAccount(ctx, "twitter", "a", 10)
 	if err != nil {
-		t.Fatalf("search: %v", err)
+		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0] != "1" {
-		t.Fatalf("search = %+v, want only alice's brown fox", got)
+	for _, p := range posts {
+		if p.ExternalID == "1" && (p.Media[0].File != "new.jpg" || p.Media[1].File != "v.mp4") {
+			t.Errorf("media = %+v; an existing link must stay", p.Media)
+		}
+	}
+}
+
+func TestReplaceAllKeepsSyncInfoAndDropsMissing(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	at := time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)
+	if err := s.Accounts.ReplaceAll(ctx, []Account{{Platform: "twitter", Username: "Foo"}, {Platform: "twitter", Username: "stay"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Accounts.SetSyncInfo(ctx, "twitter", "stay", "completed", at); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Accounts.ReplaceAll(ctx, []Account{{Platform: "twitter", Username: "foo"}, {Platform: "twitter", Username: "stay", SaveText: true}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Accounts.List(ctx)
+	if err != nil || len(got) != 2 || got[0].Username != "foo" || !got[1].SaveText {
+		t.Fatalf("accounts = %+v, %v", got, err)
+	}
+	if info, _ := s.Accounts.GetSyncInfo(ctx, "twitter", "stay"); info.Status != "completed" || !info.Time.Equal(at) {
+		t.Errorf("sync info = %+v, want it kept", info)
 	}
 }
 

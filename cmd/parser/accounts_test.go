@@ -44,7 +44,7 @@ func TestCleanUsername(t *testing.T) {
 			t.Errorf("cleanUsername(%q) = %q, %v", in, got, err)
 		}
 	}
-	for _, bad := range []string{"", "../x", "a b", "a/b"} {
+	for _, bad := range []string{"", "../x", ".quarantine", "a b", "a/b"} {
 		if _, err := cleanUsername(bad); err == nil {
 			t.Errorf("cleanUsername(%q) accepted", bad)
 		}

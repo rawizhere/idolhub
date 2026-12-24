@@ -10,8 +10,8 @@ func TestAccountControlsRoundTrip(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 	in := Account{Platform: "twitter", Username: "alice", Paused: true, Cookies: "# Netscape", SinceDate: "2024-01-31", MaxPosts: 200}
-	if err := s.Accounts.Upsert(ctx, in); err != nil {
-		t.Fatalf("upsert: %v", err)
+	if err := s.Accounts.ReplaceAll(ctx, []Account{in}); err != nil {
+		t.Fatalf("replace: %v", err)
 	}
 	got, err := s.Accounts.List(ctx)
 	if err != nil || len(got) != 1 {
@@ -26,7 +26,7 @@ func TestAccountControlsRoundTrip(t *testing.T) {
 func TestRenameMovesPostsAndRuns(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	if err := s.Accounts.Upsert(ctx, Account{Platform: "twitter", Username: "old"}); err != nil {
+	if err := s.Accounts.ReplaceAll(ctx, []Account{{Platform: "twitter", Username: "old"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Posts.UpsertPost(ctx, Post{Platform: "twitter", Username: "old", ExternalID: "1", Text: "hi"}); err != nil {

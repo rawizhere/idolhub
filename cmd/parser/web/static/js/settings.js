@@ -4,17 +4,18 @@ import { toast, escapeHtml, withLoading, openDialog, closeDialog, confirmDialog,
 import { fetchConfig, postConfig, startSyncApi, fetchIgSession, checkSession, listAccounts, fetchStorage, clearQuarantine, importAccounts } from "./api.js";
 import { loadProgress } from "./sse.js";
 import { cookieHealth } from "./overview.js";
+import { platforms } from "./platforms.js";
 import { syncScaleButtons, syncThemeButtons } from "./theme-toggle.js";
 
 const $ = (id) => document.getElementById(id);
 const dialog = () => $("settings-dialog");
 
-const COOKIE_FIELDS = [
-  { platform: "twitter", key: "twitter_cookies", label: "Twitter / X", help: "Export of x.com cookies while logged in. auth_token and ct0 are required; device cookies (kdt, twid) keep the session looking like its browser." },
-  { platform: "instagram", key: "instagram_cookies", label: "Instagram", help: "Export of instagram.com cookies. sessionid is required; mid, ig_did and datr keep the scraper looking like the browser the session came from." },
-  { platform: "tiktok", key: "tiktok_cookies", label: "TikTok", help: "Export of tiktok.com cookies, handed to yt-dlp. Only needed for age-restricted or private videos. TikTok has no cheap online check." },
-  { platform: "youtube", key: "youtube_cookies", label: "YouTube", help: "Export of youtube.com cookies while logged in, handed to yt-dlp. Only needed when YouTube bot-checks the host; public shorts usually work without." }
-];
+const COOKIE_HELP = {
+  twitter: "Export of x.com cookies while logged in. auth_token and ct0 are required; device cookies (kdt, twid) keep the session looking like its browser.",
+  instagram: "Export of instagram.com cookies. sessionid is required; mid, ig_did and datr keep the scraper looking like the browser the session came from.",
+  tiktok: "Export of tiktok.com cookies, handed to yt-dlp. Only needed for age-restricted or private videos. TikTok has no cheap online check.",
+  youtube: "Export of youtube.com cookies while logged in, handed to yt-dlp. Only needed when YouTube bot-checks the host; public shorts usually work without."
+};
 const PRESETS = [0, 1, 3, 6, 12, 24];
 const TONES = { ok: "text-emerald-600 dark:text-emerald-400", warn: "text-amber-600 dark:text-amber-400", bad: "text-rose-600 dark:text-rose-400", muted: "text-slate-400" };
 
@@ -41,21 +42,21 @@ function buildCookieFields() {
   const box = $("cookie-fields");
   if (box.childElementCount) return;
   const tpl = $("cookie-field-template");
-  COOKIE_FIELDS.forEach((f, i) => {
+  platforms.forEach((p, i) => {
     const node = tpl.content.firstElementChild.cloneNode(true);
-    node.dataset.key = f.key;
-    node.dataset.platform = f.platform;
+    node.dataset.key = `${p.name}_cookies`;
+    node.dataset.platform = p.name;
     if (i > 0) node.classList.add("border-t", "border-slate-200", "dark:border-zinc-800/80", "pt-4");
-    const id = `cookies-${f.platform}`;
+    const id = `cookies-${p.name}`;
     node.querySelector("textarea").id = id;
     const label = node.querySelector('[data-slot="label"]');
-    label.textContent = f.label;
+    label.textContent = p.label;
     label.htmlFor = id;
-    node.querySelector('[data-slot="help"]').textContent = f.help;
-    node.querySelector('[data-action="remove-cookies"]').dataset.key = f.key;
+    node.querySelector('[data-slot="help"]').textContent = COOKIE_HELP[p.name] || "";
+    node.querySelector('[data-action="remove-cookies"]').dataset.key = node.dataset.key;
     const check = node.querySelector('[data-action="check-session"]');
-    check.dataset.platform = f.platform;
-    check.classList.toggle("hidden", f.platform === "tiktok" || f.platform === "youtube");
+    check.dataset.platform = p.name;
+    check.classList.toggle("hidden", !p.online);
     box.appendChild(node);
   });
 }

@@ -1,44 +1,31 @@
 package main
 
 import (
-	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"log/slog"
-	"maps"
 	"mime"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
-	"regexp"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
-	"github.com/agnivade/levenshtein"
-
-	"idolhub/cmd/parser/web/templates"
 	"idolhub/internal/config"
-	"idolhub/internal/download"
 	"idolhub/internal/gallery"
 	"idolhub/internal/igbrowser"
+	"idolhub/internal/library"
 	"idolhub/internal/orchestrator"
 	"idolhub/internal/scraper"
 	"idolhub/internal/store"
-
-	"github.com/a-h/templ"
-	"golang.org/x/sync/singleflight"
 )
 
 //go:embed all:web/static
@@ -46,18 +33,10 @@ var staticAssets embed.FS
 
 const maxBodyBytes = 1 << 20
 
-var segmentRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
-
-func validSegment(s string) bool {
-	return s != "" && s != "." && !strings.Contains(s, "..") && segmentRe.MatchString(s)
-}
-
 type App struct {
 	orch       *orchestrator.Orchestrator
 	mediaIndex *gallery.Index
 	st         *store.Store
-	thumbs     singleflight.Group
-	thumbSem   chan struct{}
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -154,6 +133,44 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	return json.NewDecoder(r.Body).Decode(v)
 }
 
+func (a *App) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /", a.serveStatic())
+	mux.HandleFunc("GET /api/platforms", a.handlePlatforms)
+	mux.HandleFunc("GET /api/config", a.handleConfigGet)
+	mux.HandleFunc("POST /api/config", a.handleConfigPost)
+	mux.HandleFunc("GET /api/progress", a.handleProgress)
+	mux.HandleFunc("GET /api/instagram/session", a.handleIGSessionStatus)
+	mux.HandleFunc("POST /api/scrape/start", a.handleScrapeStart)
+	mux.HandleFunc("POST /api/scrape/cancel", a.handleScrapeCancel)
+	mux.HandleFunc("POST /api/scrape/clear", a.handleScrapeClear)
+	mux.HandleFunc("GET /api/gallery/meta", a.handleGalleryMeta)
+	mux.HandleFunc("GET /api/search", a.handleGlobalSearchAPI)
+	mux.HandleFunc("GET /api/recent", a.handleRecent)
+	mux.HandleFunc("POST /api/media/zip", a.handleMediaZip)
+	mux.HandleFunc("POST /api/media/delete", a.handleMediaDelete)
+	mux.HandleFunc("GET /api/accounts", a.handleAccountsList)
+	mux.HandleFunc("POST /api/accounts", a.handleAccountCreate)
+	mux.HandleFunc("GET /api/accounts/export", a.handleAccountsExport)
+	mux.HandleFunc("POST /api/accounts/import", a.handleAccountsImport)
+	mux.HandleFunc("PATCH /api/accounts/{platform}/{username}", a.handleAccountPatch)
+	mux.HandleFunc("DELETE /api/accounts/{platform}/{username}", a.handleAccountDelete)
+	mux.HandleFunc("GET /api/accounts/{platform}/{username}/runs", a.handleAccountRuns)
+	mux.HandleFunc("GET /api/accounts/{platform}/{username}/filter-preview", a.handleFilterPreview)
+	mux.HandleFunc("GET /api/lookup", a.handleLookup)
+	mux.HandleFunc("POST /api/sessions/{platform}/check", a.handleSessionCheck)
+	mux.HandleFunc("GET /api/storage", a.handleStorage)
+	mux.HandleFunc("POST /api/storage/quarantine/clear", a.handleQuarantineClear)
+	mux.Handle("GET /api/events", a.orch.SSEHandler())
+	mux.HandleFunc("GET /gallery/{platform}/{username}", a.handleGalleryFiles)
+	mux.HandleFunc("GET /gallery/{platform}/{username}/page/{page}", a.handleGalleryFiles)
+	mux.HandleFunc("GET /gallery/{platform}/{username}/posts", a.handleGalleryPosts)
+	mux.HandleFunc("GET /gallery/{platform}/{username}/posts/page/{page}", a.handleGalleryPosts)
+	mux.HandleFunc("GET /media/{platform}/{username}/{file}", a.handleMedia)
+	mux.HandleFunc("GET /media/{platform}/{username}/thumbnails/{file}", a.handleThumbnail)
+	return securityHeaders(gzipMiddleware(mux))
+}
+
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 
@@ -169,7 +186,7 @@ func main() {
 	}
 
 	mediaIndex := gallery.NewIndex(st.Posts)
-	orch := orchestrator.New(mediaIndex, st)
+	orch := orchestrator.New(mediaIndex, st, scraper.Scrape)
 	orch.Start()
 	cfg := config.GetConfig()
 	slog.Info("Configuration loaded successfully", "targets_count", len(cfg.Accounts), "auto_sync_interval_hours", cfg.AutoSyncInterval)
@@ -177,41 +194,7 @@ func main() {
 		orch:       orch,
 		mediaIndex: mediaIndex,
 		st:         st,
-		thumbSem:   make(chan struct{}, 2),
 	}
-
-	mux := http.NewServeMux()
-	mux.Handle("GET /", app.serveStatic())
-	mux.HandleFunc("GET /api/config", app.handleConfigGet)
-	mux.HandleFunc("POST /api/config", app.handleConfigPost)
-	mux.HandleFunc("GET /api/progress", app.handleProgress)
-	mux.HandleFunc("GET /api/instagram/session", app.handleIGSessionStatus)
-	mux.HandleFunc("POST /api/scrape/start", app.handleScrapeStart)
-	mux.HandleFunc("POST /api/scrape/cancel", app.handleScrapeCancel)
-	mux.HandleFunc("POST /api/scrape/clear", app.handleScrapeClear)
-	mux.HandleFunc("GET /api/gallery/meta", app.handleGalleryMeta)
-	mux.HandleFunc("GET /api/search", app.handleGlobalSearchAPI)
-	mux.HandleFunc("GET /api/recent", app.handleRecent)
-	mux.HandleFunc("POST /api/media/zip", app.handleMediaZip)
-	mux.HandleFunc("POST /api/media/delete", app.handleMediaDelete)
-	mux.HandleFunc("GET /api/accounts", app.handleAccountsList)
-	mux.HandleFunc("POST /api/accounts", app.handleAccountCreate)
-	mux.HandleFunc("GET /api/accounts/export", app.handleAccountsExport)
-	mux.HandleFunc("POST /api/accounts/import", app.handleAccountsImport)
-	mux.HandleFunc("PATCH /api/accounts/{platform}/{username}", app.handleAccountPatch)
-	mux.HandleFunc("DELETE /api/accounts/{platform}/{username}", app.handleAccountDelete)
-	mux.HandleFunc("GET /api/accounts/{platform}/{username}/runs", app.handleAccountRuns)
-	mux.HandleFunc("GET /api/accounts/{platform}/{username}/filter-preview", app.handleFilterPreview)
-	mux.HandleFunc("GET /api/lookup", app.handleLookup)
-	mux.HandleFunc("POST /api/sessions/{platform}/check", app.handleSessionCheck)
-	mux.HandleFunc("GET /api/storage", app.handleStorage)
-	mux.HandleFunc("POST /api/storage/quarantine/clear", app.handleQuarantineClear)
-	mux.Handle("GET /api/events", app.orch.SSEHandler())
-	mux.HandleFunc("GET /gallery/{platform}/{username}", app.handleGalleryPage)
-	mux.HandleFunc("GET /gallery/{platform}/{username}/page/{page}", app.handleGalleryPage)
-	mux.HandleFunc("GET /gallery/{platform}/{username}/posts", app.handleGalleryPage)
-	mux.HandleFunc("GET /gallery/{platform}/{username}/posts/page/{page}", app.handleGalleryPage)
-	mux.HandleFunc("GET /media/", app.handleMedia)
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -223,7 +206,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              port,
-		Handler:           securityHeaders(gzipMiddleware(mux)),
+		Handler:           app.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -240,29 +223,41 @@ func main() {
 	}()
 
 	// Before any sync: a scrape of an unmigrated account would adopt and rename the same files concurrently.
-	for _, u := range scraper.MigrateInstagramVideoNames(context.Background(), st.Posts, config.GetConfig().ThumbnailsDir) {
+	migCtx, migCancel := context.WithCancel(context.Background())
+	thumbsDir := cfg.ThumbnailsDir
+	for _, u := range scraper.MigrateInstagramVideoNames(migCtx, st.Posts, thumbsDir) {
 		mediaIndex.Invalidate("instagram", u)
 	}
-	for _, u := range scraper.MigrateTikTokNames(config.GetConfig().ThumbnailsDir) {
+	for _, u := range scraper.MigrateTikTokNames(thumbsDir) {
 		mediaIndex.Invalidate("tiktok", u)
 	}
-	orch.SyncTargets(cfg.Accounts)
+	scraper.LinkPostFiles(migCtx, st.Posts, thumbsDir, orch.RequestFullResync)
+	for _, acc := range config.GetConfig().Accounts {
+		mediaIndex.Invalidate(acc.Platform, acc.Username)
+	}
+	orch.Open()
 
-	migCtx, migCancel := context.WithCancel(context.Background())
-	go func() {
+	guard := func(platform, username string, fn func() error) error {
+		return orch.WhenIdle(migCtx, platform, username, fn)
+	}
+	var background sync.WaitGroup
+	background.Go(func() {
 		// Integrity first: the thumbnail and codec migrations must not work from truncated files.
-		thumbsDir := config.GetConfig().ThumbnailsDir
-		affected, err := download.QuarantineIncomplete("downloads", thumbsDir)
+		affected, err := library.QuarantineIncomplete(thumbsDir, guard)
 		if err != nil {
 			slog.Error("Media integrity check failed", "error", err)
 		}
 		for _, t := range affected {
-			app.orch.RequestFullResync(t.Platform, t.Username)
+			mediaIndex.Invalidate(t.Platform, t.Username)
+			orch.RequestFullResync(t.Platform, t.Username)
 		}
-		scraper.MigrateThumbnails(thumbsDir)
-		scraper.MigrateVideoCodecs()
-		scraper.MigrateTwitterOrigPhotos(migCtx, st.Settings, thumbsDir, mediaIndex.Invalidate)
-	}()
+		if migCtx.Err() != nil {
+			return
+		}
+		background.Go(func() { library.MigrateThumbnails(thumbsDir, guard) })
+		background.Go(func() { scraper.MigrateVideoCodecs(migCtx, thumbsDir, guard) })
+		scraper.MigrateTwitterOrigPhotos(migCtx, st.Settings, thumbsDir, guard, mediaIndex.Invalidate)
+	})
 
 	sig := <-quit
 	migCancel()
@@ -271,8 +266,20 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
 
-	app.orch.ShutdownSSE()
-	app.orch.Shutdown()
+	orch.ShutdownSSE()
+	stopCtx, stopCancel := context.WithTimeout(shutdownCtx, 5*time.Second)
+	orch.Shutdown(stopCtx)
+	migrated := make(chan struct{})
+	go func() {
+		background.Wait()
+		close(migrated)
+	}()
+	select {
+	case <-migrated:
+	case <-stopCtx.Done():
+		slog.Warn("Background migrations did not stop in time")
+	}
+	stopCancel()
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("Server shutdown failed", "error", err)
@@ -343,49 +350,6 @@ func (a *App) serveStatic() http.Handler {
 	})
 }
 
-func (a *App) handleConfigPost(w http.ResponseWriter, r *http.Request) {
-	var req configDTO
-	if err := decodeJSON(w, r, &req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	oldCfg := config.GetConfig()
-	cfg, err := req.merge(oldCfg)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	if err := config.SaveConfig(a.st, cfg); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	// Fresh session credentials mean the operator fixed the session; lift the circuit breakers.
-	if cfg.InstagramCookies != oldCfg.InstagramCookies ||
-		cfg.InstagramSidecarURL != oldCfg.InstagramSidecarURL ||
-		cfg.TwitterCookies != oldCfg.TwitterCookies {
-		a.orch.ResetSessionBlocks()
-	}
-
-	// Push instagram cookies to the camoufox sidecar when one is configured.
-	if cfg.InstagramSidecarURL != "" && cfg.InstagramCookies != "" {
-		sc := igbrowser.New(cfg.InstagramSidecarURL)
-		importCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		go func(netscape string) {
-			defer cancel()
-			if err := sc.ImportCookies(importCtx, netscape); err != nil {
-				slog.Warn("Failed to import instagram cookies into sidecar", "error", err)
-			} else {
-				slog.Info("Imported instagram cookies into camoufox sidecar")
-			}
-		}(cfg.InstagramCookies)
-	}
-
-	a.orch.ConcurrencyChanged()
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
 func (a *App) handleIGSessionStatus(w http.ResponseWriter, r *http.Request) {
 	url := config.GetConfig().InstagramSidecarURL
 	if url == "" {
@@ -424,126 +388,6 @@ type scrapeRequest struct {
 	ForceFull bool   `json:"force_full,omitempty"`
 }
 
-func (a *App) handleMedia(w http.ResponseWriter, r *http.Request) {
-	relPath := strings.TrimPrefix(r.URL.Path, "/media/")
-	for _, seg := range strings.Split(relPath, "/") {
-		if !validSegment(seg) {
-			http.NotFound(w, r)
-			return
-		}
-	}
-	thumbRel := isThumbnailRel(relPath)
-	if thumbRel {
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-	} else {
-		w.Header().Set("Cache-Control", "private, max-age=300")
-	}
-
-	filePath := filepath.Join("downloads", filepath.FromSlash(filepath.Clean(relPath)))
-
-	// Thumbnails are served from the fast local dir when configured; the legacy in-tree copy is the fallback.
-	if thumbRel {
-		if alt := a.thumbnailFilePath(relPath); alt != "" {
-			filePath = alt
-		}
-	}
-
-	if info, err := os.Stat(filePath); err != nil || info.IsDir() {
-		if err == nil {
-			http.NotFound(w, r)
-			return
-		}
-		if thumbRel {
-			a.ensureThumbnail(filePath)
-		}
-	}
-
-	http.ServeFile(w, r, filePath)
-}
-
-// isThumbnailRel reports whether the /media/ relative path points at a thumbnail.
-func isThumbnailRel(rel string) bool {
-	return strings.Contains("/"+rel, "/thumbnails/")
-}
-
-// thumbnailFilePath resolves a thumbnail against the fast storage dir, falling back to the legacy in-tree location.
-func (a *App) thumbnailFilePath(relPath string) string {
-	rel := filepath.FromSlash(filepath.Clean(relPath))
-	legacy := filepath.Join("downloads", rel)
-	fast := filepath.Join(config.GetConfig().ThumbnailsDir, rel)
-	if config.GetConfig().ThumbnailsDir == "" {
-		return legacy
-	}
-	if _, err := os.Stat(fast); err == nil {
-		return fast
-	}
-	if _, err := os.Stat(legacy); err == nil {
-		return legacy
-	}
-	return fast
-}
-
-var thumbnailExts = []string{".mp4", ".mov", ".webm", ".jpg", ".jpeg", ".png", ".webp"}
-
-// ensureThumbnail generates a missing thumbnail. thumbPath is the fast-dir destination; the source media always lives in downloads/.
-func (a *App) ensureThumbnail(thumbPath string) {
-	if !strings.Contains(thumbPath, "thumbnails"+string(filepath.Separator)) {
-		return
-	}
-	// Map .../<user>/thumbnails/<base>.jpg back to the source file dir: thumbs_dir mirrors downloads/ minus the media root itself.
-	rel := relUnder(thumbPath, config.GetConfig().ThumbnailsDir)
-	if rel == "" {
-		rel = relUnder(thumbPath, "downloads")
-	}
-	parts := strings.SplitN(rel, string(filepath.Separator), 3)
-	if len(parts) < 3 {
-		return
-	}
-	base := strings.TrimSuffix(filepath.Base(thumbPath), filepath.Ext(thumbPath))
-	srcDir := filepath.Join("downloads", parts[0], parts[1])
-	var srcFile string
-	for _, ext := range thumbnailExts {
-		candidate := filepath.Join(srcDir, base+ext)
-		if _, err := os.Stat(candidate); err == nil {
-			srcFile = candidate
-			break
-		}
-	}
-	if srcFile == "" {
-		return
-	}
-	_, _, _ = a.thumbs.Do(thumbPath, func() (any, error) {
-		a.thumbSem <- struct{}{}
-		defer func() { <-a.thumbSem }()
-		if _, err := os.Stat(thumbPath); err == nil {
-			return nil, nil
-		}
-		_ = os.MkdirAll(filepath.Dir(thumbPath), 0755)
-		_ = download.GenerateThumbnail(srcFile, thumbPath)
-		return nil, nil
-	})
-}
-
-// relUnder returns path relative to base, or "" when path is not under base.
-func relUnder(path, base string) string {
-	if base == "" {
-		return ""
-	}
-	absPath, err := filepath.Abs(path)
-	if err != nil {
-		return ""
-	}
-	absBase, err := filepath.Abs(base)
-	if err != nil {
-		return ""
-	}
-	rel, err := filepath.Rel(absBase, absPath)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		return ""
-	}
-	return rel
-}
-
 func (a *App) handleScrapeStart(w http.ResponseWriter, r *http.Request) {
 	var req scrapeRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -565,7 +409,7 @@ func (a *App) handleScrapeStart(w http.ResponseWriter, r *http.Request) {
 
 	for _, acc := range targets {
 		slog.Info("Triggered sync for target", "user", acc.Username, "platform", acc.Platform, "force_full", req.ForceFull)
-		a.orch.StartScrape(acc.Username, acc.Platform, req.ForceFull)
+		a.orch.StartScrape(acc.Platform, acc.Username, req.ForceFull)
 	}
 	target := req.Username
 	if !all {
@@ -609,500 +453,33 @@ func (a *App) handleScrapeClear(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Missing platform or username", http.StatusBadRequest)
 		return
 	}
-	if !validSegment(req.Platform) || !validSegment(req.Username) {
-		http.Error(w, "Invalid platform or username", http.StatusBadRequest)
+	cfg := config.GetConfig()
+	i := findAccount(cfg.Accounts, req.Platform, req.Username)
+	if i < 0 {
+		http.Error(w, "Account not found in settings", http.StatusNotFound)
+		return
+	}
+	platform, username := cfg.Accounts[i].Platform, cfg.Accounts[i].Username
+	files, err := library.Open(platform, username, cfg.ThumbnailsDir)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	slog.Info("Clearing downloaded files for target", "user", req.Username, "platform", req.Platform)
-	dir := filepath.Join("downloads", req.Platform, req.Username)
-	if err := os.RemoveAll(dir); err != nil {
-		slog.Warn("Failed to delete target directory", "user", req.Username, "dir", dir, "error", err)
+	slog.Info("Clearing downloaded files for target", "user", username, "platform", platform)
+	err = a.orch.WhileIdle(platform, username, func() error {
+		defer a.mediaIndex.Invalidate(platform, username)
+		defer a.orch.ResetTarget(platform, username)
+		return files.Clear()
+	})
+	switch {
+	case errors.Is(err, orchestrator.ErrBusy):
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	case err != nil:
+		slog.Warn("Failed to delete the target's files", "user", username, "platform", platform, "error", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	a.orch.SavePersistedSyncInfo(req.Platform, req.Username, "idle", time.Time{})
-	a.mediaIndex.Invalidate(req.Platform, req.Username)
-	writeJSON(w, http.StatusOK, map[string]string{"status": "cleared", "target": req.Username})
-}
-
-func fileMap(files []gallery.File) map[string]*gallery.File {
-	m := make(map[string]*gallery.File, len(files))
-	for i := range files {
-		m[files[i].Filename] = &files[i]
-	}
-	return m
-}
-
-func (a *App) findLocalFile(mediaURL, platform, username string, byName map[string]*gallery.File) *gallery.File {
-	name, ok := a.mediaIndex.FindLocalFile(platform, username, mediaURL)
-	if !ok {
-		return nil
-	}
-	return byName[name]
-}
-
-// postLocalFiles resolves media URLs to local files, with the TweetID video fallback.
-func (a *App) postLocalFiles(p gallery.Post, platform, username string, byName map[string]*gallery.File) []*gallery.File {
-	var out []*gallery.File
-	for _, mediaURL := range p.MediaURLs {
-		gf := a.findLocalFile(mediaURL, platform, username, byName)
-		if gf == nil && p.TweetID != "" {
-			gf = byName[p.TweetID+"_video.mp4"]
-		}
-		if gf != nil {
-			out = append(out, gf)
-		}
-	}
-	return out
-}
-
-func fuzzyContains(haystack, needle string) bool {
-	if needle == "" {
-		return true
-	}
-	h := strings.ToLower(haystack)
-	n := strings.ToLower(needle)
-	if strings.Contains(h, n) {
-		return true
-	}
-	for _, w := range strings.Fields(h) {
-		if levenshtein.ComputeDistance(w, n) <= 2 {
-			return true
-		}
-	}
-	return false
-}
-
-const galleryPageSize = 48
-
-var youtubeRe = regexp.MustCompile(`^.*(youtu\.be/|v/|u/\w/|embed/|watch\?v=|&v=|shorts/)([^#&?]*).*`)
-
-var tcoRe = regexp.MustCompile(`https://t\.co/\S+`)
-
-func getYoutubeID(rawURL string) string {
-	m := youtubeRe.FindStringSubmatch(rawURL)
-	if len(m) >= 3 && len(m[2]) == 11 {
-		return m[2]
-	}
-	return ""
-}
-
-type galleryPageParams struct {
-	Platform string
-	Username string
-	Page     int
-	Dir      string
-	Sort     string
-	Search   string
-	Year     string
-	Month    string
-	Tags     string
-}
-
-func parseGalleryParams(r *http.Request) galleryPageParams {
-	p := galleryPageParams{
-		Platform: r.PathValue("platform"),
-		Username: r.PathValue("username"),
-		Sort:     r.URL.Query().Get("sort"),
-		Search:   r.URL.Query().Get("q"),
-		Year:     r.URL.Query().Get("year"),
-		Month:    r.URL.Query().Get("month"),
-		Tags:     r.URL.Query().Get("tags"),
-	}
-	page := 1
-	if pageStr := r.PathValue("page"); pageStr != "" {
-		if n, err := strconv.Atoi(pageStr); err == nil && n >= 1 {
-			page = n
-		}
-	}
-	p.Page = page
-	p.Dir = filepath.Join("downloads", p.Platform, p.Username)
-	return p
-}
-
-// handleGalleryPage renders a gallery grid or posts page
-func (a *App) handleGalleryPage(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-
-	p := parseGalleryParams(r)
-	if p.Platform == "" || p.Username == "" {
-		http.Error(w, "Invalid gallery path", http.StatusBadRequest)
-		return
-	}
-
-	if strings.Contains(r.URL.Path, "/posts") {
-		a.handleGalleryPostsPage(w, r, p)
-		return
-	}
-
-	platform := p.Platform
-	username := p.Username
-	page := p.Page
-	search := p.Search
-	sortParam := p.Sort
-	year := p.Year
-	month := p.Month
-
-	filter := r.URL.Query().Get("filter")
-	if filter == "" {
-		filter = "all"
-	}
-
-	galleryFiles := a.mediaIndex.View(platform, username)
-	byName := fileMap(galleryFiles)
-	filePostText := a.mediaIndex.FilePostText(platform, username)
-	fileSource := make(map[string]string)
-	for _, rp := range a.mediaIndex.Posts(platform, username) {
-		src := postSourceURL(platform, username, rp.TweetID)
-		if src == "" {
-			continue
-		}
-		for _, gf := range a.postLocalFiles(rp, platform, username, byName) {
-			fileSource[gf.Filename] = src
-		}
-	}
-	allFiles := make([]templates.GalleryFileData, 0, len(galleryFiles))
-	for _, f := range galleryFiles {
-		allFiles = append(allFiles, templates.GalleryFileData{
-			Filename:     f.Filename,
-			Type:         f.Type,
-			Date:         f.Date,
-			Size:         f.Size,
-			URL:          f.URL,
-			ThumbnailURL: f.ThumbnailURL,
-			Caption:      strings.TrimSpace(tcoRe.ReplaceAllString(filePostText[f.Filename], "")),
-			SourceURL:    fileSource[f.Filename],
-		})
-	}
-
-	if filter != "all" {
-		allFiles = gallery.Keep(allFiles, func(f templates.GalleryFileData) bool { return f.Type == filter })
-	}
-
-	if search != "" {
-		search = strings.ToLower(strings.TrimSpace(search))
-		allFiles = gallery.Keep(allFiles, func(f templates.GalleryFileData) bool {
-			return strings.Contains(strings.ToLower(f.Filename), search) ||
-				strings.Contains(f.Date, search) ||
-				fuzzyContains(strings.ToLower(filePostText[f.Filename]), search)
-		})
-	}
-
-	allFiles = gallery.FilterByYearMonth(allFiles, func(f templates.GalleryFileData) string { return f.Date }, gallery.SplitList(year), gallery.SplitList(month))
-
-	if sortParam == "asc" {
-		slices.Reverse(allFiles)
-	}
-
-	if p.Tags != "" && p.Tags != "all" {
-		matchingFilenames := make(map[string]bool)
-		for _, rp := range a.mediaIndex.Posts(platform, username) {
-			if !gallery.TagSelected(gallery.SplitList(p.Tags), gallery.Hashtags(rp.Text)) {
-				continue
-			}
-			for _, gf := range a.postLocalFiles(rp, platform, username, byName) {
-				matchingFilenames[gf.Filename] = true
-			}
-		}
-		allFiles = gallery.Keep(allFiles, func(f templates.GalleryFileData) bool { return matchingFilenames[f.Filename] })
-	}
-
-	pageFiles, totalPages := gallery.Page(allFiles, page, galleryPageSize)
-	next := nextPageURL("/gallery/"+url.PathEscape(platform)+"/"+url.PathEscape(username), r, page, totalPages)
-	templ.Handler(templates.GalleryGridPage(pageFiles, next)).ServeHTTP(w, r)
-}
-
-func (a *App) handleGalleryPostsPage(w http.ResponseWriter, r *http.Request, gp galleryPageParams) {
-	rawPosts := a.mediaIndex.Posts(gp.Platform, gp.Username)
-	files := a.mediaIndex.View(gp.Platform, gp.Username)
-	byName := fileMap(files)
-
-	var allPosts []templates.GalleryPostData
-	for _, p := range rawPosts {
-		dateLabel := ""
-		if p.Date != "" {
-			dateLabel = strings.ReplaceAll(p.Date, "_", " ")
-			if len(dateLabel) >= 10 {
-				dateLabel = dateLabel[:10]
-			}
-		}
-		cleanText := tcoRe.ReplaceAllString(p.Text, "")
-		cleanText = strings.TrimSpace(cleanText)
-
-		tweetIDSuffix := p.TweetID[max(0, len(p.TweetID)-6):]
-
-		var localFiles []templates.GalleryPostMediaFile
-		for _, gf := range a.postLocalFiles(p, gp.Platform, gp.Username, byName) {
-			localFiles = append(localFiles, templates.GalleryPostMediaFile{
-				Date:         gf.Date,
-				Filename:     gf.Filename,
-				URL:          gf.URL,
-				ThumbnailURL: gf.ThumbnailURL,
-				IsVideo:      gf.Type == "video",
-			})
-		}
-
-		var youtubeURLs []templates.GalleryPostYoutubeURL
-		for _, ytURL := range p.YoutubeURLs {
-			videoID := getYoutubeID(ytURL)
-			if videoID == "" {
-				continue
-			}
-			youtubeURLs = append(youtubeURLs, templates.GalleryPostYoutubeURL{
-				URL:     ytURL,
-				VideoID: videoID,
-			})
-		}
-
-		allPosts = append(allPosts, templates.GalleryPostData{
-			TweetID:       p.TweetID,
-			TweetIDSuffix: tweetIDSuffix,
-			DateLabel:     dateLabel,
-			CleanText:     cleanText,
-			SourceURL:     postSourceURL(gp.Platform, gp.Username, p.TweetID),
-			LocalFiles:    localFiles,
-			YoutubeURLs:   youtubeURLs,
-		})
-	}
-
-	// Sort posts by date (default descending = newest first)
-	slices.SortFunc(allPosts, func(a, b templates.GalleryPostData) int {
-		if gp.Sort == "asc" {
-			return cmp.Compare(a.DateLabel, b.DateLabel)
-		}
-		return cmp.Compare(b.DateLabel, a.DateLabel)
-	})
-
-	if gp.Search != "" {
-		searchLower := strings.ToLower(gp.Search)
-		allPosts = gallery.Keep(allPosts, func(p templates.GalleryPostData) bool {
-			return strings.Contains(strings.ToLower(p.CleanText), searchLower) ||
-				strings.Contains(strings.ToLower(p.TweetID), searchLower) ||
-				strings.Contains(p.DateLabel, gp.Search)
-		})
-	}
-
-	if gp.Tags != "" && gp.Tags != "all" {
-		allPosts = gallery.Keep(allPosts, func(p templates.GalleryPostData) bool {
-			return gallery.TagSelected(gallery.SplitList(gp.Tags), gallery.Hashtags(p.CleanText))
-		})
-	}
-
-	allPosts = gallery.FilterByYearMonth(allPosts, func(p templates.GalleryPostData) string { return p.DateLabel }, gallery.SplitList(gp.Year), gallery.SplitList(gp.Month))
-
-	pagePosts, totalPages := gallery.Page(allPosts, gp.Page, galleryPageSize)
-
-	next := nextPageURL("/gallery/"+url.PathEscape(gp.Platform)+"/"+url.PathEscape(gp.Username)+"/posts", r, gp.Page, totalPages)
-	templ.Handler(templates.GalleryPostsPage(pagePosts, next)).ServeHTTP(w, r)
-}
-
-// nextPageURL keeps the request's filters, re-encoded, so captions with & or # survive into the next page.
-func nextPageURL(base string, r *http.Request, page, totalPages int) string {
-	if page >= totalPages {
-		return ""
-	}
-	return base + "/page/" + strconv.Itoa(page+1) + "?" + r.URL.Query().Encode()
-}
-
-// postSourceURL links a post back to where it was scraped from; instagram media ids have no public URL.
-func postSourceURL(platform, username, id string) string {
-	if id == "" {
-		return ""
-	}
-	switch platform {
-	case "twitter":
-		return "https://x.com/" + url.PathEscape(username) + "/status/" + url.PathEscape(id)
-	case "tiktok":
-		return "https://www.tiktok.com/@" + url.PathEscape(username) + "/video/" + url.PathEscape(id)
-	case "youtube":
-		return "https://www.youtube.com/shorts/" + url.PathEscape(id)
-	}
-	return ""
-}
-
-type GlobalSearchResultFile struct {
-	Platform     string `json:"platform"`
-	Username     string `json:"username"`
-	Filename     string `json:"filename"`
-	Type         string `json:"type"`
-	Date         string `json:"date"`
-	Size         int64  `json:"size"`
-	URL          string `json:"url"`
-	ThumbnailURL string `json:"thumbnail_url"`
-	Caption      string `json:"caption,omitempty"`
-}
-
-type GlobalSearchResponse struct {
-	Query      string                   `json:"query"`
-	TotalFiles int                      `json:"total_files"`
-	Files      []GlobalSearchResultFile `json:"files"`
-}
-
-const (
-	minSearchQueryLen  = 2
-	searchResultLimit  = 200
-	searchFTSPostLimit = 100
-)
-
-// ftsQuery turns free text into a safe OR-joined FTS5 MATCH expression.
-func ftsQuery(q string) string {
-	words := strings.Fields(q)
-	for i, w := range words {
-		words[i] = `"` + strings.ReplaceAll(w, `"`, `""`) + `"`
-	}
-	return strings.Join(words, " ")
-}
-
-// ftsMatchedFiles maps local filenames whose post text matches an FTS5 query.
-func (a *App) ftsMatchedFiles(ctx context.Context, platform, username, query string) map[string]bool {
-	matched, err := a.st.Posts.SearchFullText(ctx, platform, username, query, searchFTSPostLimit)
-	if err != nil || len(matched) == 0 {
-		return nil
-	}
-	ids := make(map[string]bool, len(matched))
-	for _, id := range matched {
-		ids[id] = true
-	}
-	urlFiles := a.mediaIndex.URLFiles(platform, username)
-	names := make(map[string]bool)
-	for _, p := range a.mediaIndex.Posts(platform, username) {
-		if !ids[p.TweetID] {
-			continue
-		}
-		for _, mu := range p.MediaURLs {
-			if name, ok := urlFiles[mu]; ok {
-				names[name] = true
-			}
-		}
-		if videoName, ok := urlFiles["tweet:"+p.TweetID]; ok {
-			names[videoName] = true
-		}
-	}
-	return names
-}
-
-func (a *App) handleGlobalSearchAPI(w http.ResponseWriter, r *http.Request) {
-	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
-	resp := GlobalSearchResponse{Query: query, Files: []GlobalSearchResultFile{}}
-
-	if utf8.RuneCountInString(query) >= minSearchQueryLen {
-		cfg := config.GetConfig()
-		fts := ftsQuery(query)
-
-		matchingFiles := []GlobalSearchResultFile{}
-		for _, acc := range cfg.Accounts {
-			platform := acc.Platform
-			username := acc.Username
-			galleryFiles := a.mediaIndex.View(platform, username)
-			if len(galleryFiles) == 0 {
-				continue
-			}
-
-			filePostText := a.mediaIndex.FilePostText(platform, username)
-			ftsNames := a.ftsMatchedFiles(r.Context(), platform, username, fts)
-
-			for _, gf := range galleryFiles {
-				caption := filePostText[gf.Filename]
-				matchesQuery := strings.Contains(strings.ToLower(gf.Filename), query) ||
-					strings.Contains(gf.Date, query) ||
-					strings.Contains(strings.ToLower(username), query) ||
-					ftsNames[gf.Filename]
-
-				if matchesQuery {
-					matchingFiles = append(matchingFiles, GlobalSearchResultFile{
-						Platform:     platform,
-						Username:     username,
-						Filename:     gf.Filename,
-						Type:         gf.Type,
-						Date:         gf.Date,
-						Size:         gf.Size,
-						URL:          gf.URL,
-						ThumbnailURL: gf.ThumbnailURL,
-						Caption:      caption,
-					})
-				}
-			}
-		}
-
-		slices.SortFunc(matchingFiles, func(a, b GlobalSearchResultFile) int {
-			return cmp.Compare(b.Date, a.Date)
-		})
-
-		resp.TotalFiles = len(matchingFiles)
-		if len(matchingFiles) > searchResultLimit {
-			matchingFiles = matchingFiles[:searchResultLimit]
-		}
-		resp.Files = matchingFiles
-	}
-
-	writeJSON(w, http.StatusOK, resp)
-}
-
-type HashtagCount struct {
-	Tag   string `json:"tag"`
-	Count int    `json:"count"`
-}
-
-type GalleryFiltersResponse struct {
-	FileCount int            `json:"file_count"`
-	PostCount int            `json:"post_count"`
-	Years     []string       `json:"years"`
-	Hashtags  []HashtagCount `json:"hashtags"`
-}
-
-func (a *App) handleGalleryMeta(w http.ResponseWriter, r *http.Request) {
-	platform := r.URL.Query().Get("platform")
-	username := r.URL.Query().Get("username")
-	if platform == "" || username == "" {
-		http.Error(w, "Missing platform or username", http.StatusBadRequest)
-		return
-	}
-
-	years := make(map[string]struct{})
-	tagCounts := make(map[string]int)
-
-	files := a.mediaIndex.View(platform, username)
-	posts := a.mediaIndex.Posts(platform, username)
-	for _, f := range files {
-		if len(f.Date) >= 4 {
-			years[f.Date[:4]] = struct{}{}
-		}
-	}
-	for _, p := range posts {
-		if len(p.Date) >= 4 {
-			years[p.Date[:4]] = struct{}{}
-		}
-		for _, tag := range gallery.Hashtags(p.Text) {
-			tagCounts[tag]++
-		}
-	}
-
-	sortedYears := slices.Sorted(maps.Keys(years))
-	slices.Reverse(sortedYears)
-
-	hashtags := make([]HashtagCount, 0, len(tagCounts))
-	for tag, count := range tagCounts {
-		hashtags = append(hashtags, HashtagCount{Tag: tag, Count: count})
-	}
-	slices.SortFunc(hashtags, func(a, b HashtagCount) int {
-		if a.Count != b.Count {
-			return cmp.Compare(b.Count, a.Count)
-		}
-		return cmp.Compare(a.Tag, b.Tag)
-	})
-
-	writeJSON(w, http.StatusOK, GalleryFiltersResponse{
-		FileCount: len(files),
-		PostCount: len(posts),
-		Years:     sortedYears,
-		Hashtags:  hashtags,
-	})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cleared", "target": username})
 }

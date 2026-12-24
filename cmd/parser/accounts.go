@@ -7,20 +7,17 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"idolhub/internal/config"
 	"idolhub/internal/cookies"
+	"idolhub/internal/library"
 	"idolhub/internal/orchestrator"
 	"idolhub/internal/scraper"
 	"idolhub/internal/store"
 )
-
-var platforms = []string{"instagram", "twitter", "tiktok", "youtube"}
 
 const (
 	maxFilters  = 50
@@ -172,7 +169,7 @@ func normaliseCookies(raw string) (string, error) {
 
 func cleanUsername(raw string) (string, error) {
 	u := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(raw), "@"), "/")
-	if !validSegment(u) {
+	if !library.ValidUsername(u) {
 		return "", fmt.Errorf("invalid username %q", raw)
 	}
 	return u, nil
@@ -193,6 +190,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func jsonError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (a *App) handlePlatforms(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"platforms": scraper.Platforms()})
 }
 
 func (a *App) handleAccountsList(w http.ResponseWriter, r *http.Request) {
@@ -222,13 +223,13 @@ func (a *App) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.SyncNow {
-		a.orch.StartScrape(acc.Username, acc.Platform, false)
+		a.orch.StartScrape(acc.Platform, acc.Username, false)
 	}
 	writeJSON(w, http.StatusCreated, viewAccount(acc))
 }
 
 func (a *App) createAccount(req createAccountRequest) (config.Account, int, error) {
-	if !slices.Contains(platforms, req.Platform) {
+	if _, ok := scraper.PlatformByName(req.Platform); !ok {
 		return config.Account{}, http.StatusBadRequest, fmt.Errorf("unknown platform %q", req.Platform)
 	}
 	if req.Username == nil {
@@ -243,7 +244,7 @@ func (a *App) createAccount(req createAccountRequest) (config.Account, int, erro
 		return config.Account{}, http.StatusBadRequest, err
 	}
 	status := http.StatusInternalServerError
-	cfg, err := config.UpdateAccounts(a.st, func(accs []config.Account) ([]config.Account, error) {
+	_, err = config.UpdateAccounts(a.st, func(accs []config.Account) ([]config.Account, error) {
 		if findAccount(accs, acc.Platform, acc.Username) >= 0 {
 			status = http.StatusConflict
 			return nil, fmt.Errorf("@%s is already configured on %s", acc.Username, acc.Platform)
@@ -253,7 +254,7 @@ func (a *App) createAccount(req createAccountRequest) (config.Account, int, erro
 	if err != nil {
 		return config.Account{}, status, err
 	}
-	a.orch.SyncTargets(cfg.Accounts)
+	a.orch.SyncTargets()
 	slog.Info("Added target", "user", acc.Username, "platform", acc.Platform)
 	return acc, http.StatusCreated, nil
 }
@@ -267,6 +268,10 @@ func (a *App) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if patch.Username != nil && *patch.Username != username {
+		if _, err := patch.apply(&config.Account{}); err != nil {
+			jsonError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		renamed, status, err := a.renameAccount(platform, username, *patch.Username)
 		if err != nil {
 			jsonError(w, status, err.Error())
@@ -280,7 +285,7 @@ func (a *App) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 		reset   bool
 		status  = http.StatusInternalServerError
 	)
-	cfg, err := config.UpdateAccounts(a.st, func(accs []config.Account) ([]config.Account, error) {
+	_, err := config.UpdateAccounts(a.st, func(accs []config.Account) ([]config.Account, error) {
 		i := findAccount(accs, platform, username)
 		if i < 0 {
 			status = http.StatusNotFound
@@ -303,7 +308,10 @@ func (a *App) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 		// filters, media types or the date bound changed: the next sync must revisit posts the old settings skipped
 		a.orch.RequestFullResync(platform, updated.Username)
 	}
-	a.orch.SyncTargets(cfg.Accounts)
+	if patch.Cookies != nil {
+		a.orch.ResetSessionBlock(platform, updated.Username)
+	}
+	a.orch.SyncTargets()
 	writeJSON(w, http.StatusOK, viewAccount(updated))
 }
 
@@ -325,47 +333,66 @@ func (a *App) renameAccount(platform, from, toRaw string) (string, int, error) {
 	if j := findAccount(cfg.Accounts, platform, to); j >= 0 && j != i {
 		return "", http.StatusConflict, fmt.Errorf("@%s is already configured on %s", to, platform)
 	}
-	if a.orch.IsActive(platform, from) {
-		return "", http.StatusConflict, errors.New("wait for the running sync to finish before renaming")
+	files, err := library.Open(platform, from, cfg.ThumbnailsDir)
+	if err != nil {
+		return "", http.StatusBadRequest, err
 	}
 
-	dirs := [][2]string{{filepath.Join("downloads", platform, from), filepath.Join("downloads", platform, to)}}
-	if td := cfg.ThumbnailsDir; td != "" {
-		dirs = append(dirs, [2]string{filepath.Join(td, platform, from), filepath.Join(td, platform, to)})
-	}
-	for _, d := range dirs {
-		// a case-only rename on a case-insensitive filesystem stats the same directory; that is fine to rename
-		if _, err := os.Stat(d[1]); err == nil && !strings.EqualFold(d[0], d[1]) {
-			return "", http.StatusConflict, fmt.Errorf("folder %s already exists", d[1])
+	err = a.orch.Rename(platform, from, to, func() error {
+		if _, err := files.Rename(to); err != nil {
+			return err
 		}
-	}
-	for _, d := range dirs {
-		if err := os.Rename(d[0], d[1]); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", http.StatusInternalServerError, fmt.Errorf("move %s: %w", d[0], err)
+		if err := a.renameRows(platform, from, to); err != nil {
+			if moved, oerr := library.Open(platform, to, cfg.ThumbnailsDir); oerr == nil {
+				if _, rerr := moved.Rename(from); rerr != nil {
+					slog.Error("Failed to move the files back after a failed rename", "platform", platform, "user", from, "error", rerr)
+				}
+			}
+			return err
 		}
-	}
-	if err := a.st.Accounts.Rename(context.Background(), platform, from, to); err != nil {
-		return "", http.StatusInternalServerError, err
-	}
-	a.orch.RenameTarget(platform, from, to)
-	if _, err := config.UpdateAccounts(a.st, func(accs []config.Account) ([]config.Account, error) {
-		if k := findAccount(accs, platform, from); k >= 0 {
-			accs[k].Username = to
-		}
-		return accs, nil
-	}); err != nil {
-		return "", http.StatusInternalServerError, err
-	}
+		return nil
+	})
 	a.mediaIndex.Invalidate(platform, from)
 	a.mediaIndex.Invalidate(platform, to)
+	switch {
+	case errors.Is(err, orchestrator.ErrBusy), errors.Is(err, library.ErrExists):
+		return "", http.StatusConflict, err
+	case err != nil:
+		return "", http.StatusInternalServerError, err
+	}
 	slog.Info("Renamed target", "platform", platform, "from", from, "to", to)
 	return to, http.StatusOK, nil
+}
+
+func (a *App) renameRows(platform, from, to string) error {
+	renamed := false
+	_, err := config.UpdateAccounts(a.st, func(accs []config.Account) ([]config.Account, error) {
+		i := findAccount(accs, platform, from)
+		if i < 0 {
+			return nil, errors.New("target not found")
+		}
+		if j := findAccount(accs, platform, to); j >= 0 && j != i {
+			return nil, fmt.Errorf("@%s is already configured on %s", to, platform)
+		}
+		if err := a.st.Accounts.Rename(context.Background(), platform, from, to); err != nil {
+			return nil, err
+		}
+		renamed = true
+		accs[i].Username = to
+		return accs, nil
+	})
+	if err != nil && renamed {
+		if rerr := a.st.Accounts.Rename(context.Background(), platform, to, from); rerr != nil {
+			slog.Error("Failed to undo a rename in the store", "platform", platform, "user", from, "error", rerr)
+		}
+	}
+	return err
 }
 
 func (a *App) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 	platform, username := r.PathValue("platform"), r.PathValue("username")
 	status := http.StatusInternalServerError
-	cfg, err := config.UpdateAccounts(a.st, func(accs []config.Account) ([]config.Account, error) {
+	_, err := config.UpdateAccounts(a.st, func(accs []config.Account) ([]config.Account, error) {
 		i := findAccount(accs, platform, username)
 		if i < 0 {
 			status = http.StatusNotFound
@@ -378,10 +405,10 @@ func (a *App) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, status, err.Error())
 		return
 	}
-	a.orch.CancelScrape(platform, username)
-	a.orch.SyncTargets(cfg.Accounts)
+	a.orch.SyncTargets()
+	a.orch.ResetSessionBlock(platform, username)
 	if err := a.st.Runs.DeleteAccount(r.Context(), platform, username); err != nil {
-		slog.Warn("Failed to drop sync history", "user", username, "error", err)
+		slog.Warn("Failed to drop sync history", "user", username, "platform", platform, "error", err)
 	}
 	slog.Info("Removed target", "user", username, "platform", platform)
 	w.WriteHeader(http.StatusNoContent)
@@ -396,8 +423,6 @@ func (a *App) handleAccountRuns(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
 }
 
-// handleFilterPreview counts stored posts the given keyword filters would keep, matching the scraper's rule:
-// a post is kept when its text contains any filter, case-insensitively.
 func (a *App) handleFilterPreview(w http.ResponseWriter, r *http.Request) {
 	platform, username := r.PathValue("platform"), r.PathValue("username")
 	filters, err := cleanFilters(r.URL.Query()["f"])
@@ -405,29 +430,25 @@ func (a *App) handleFilterPreview(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	posts := a.mediaIndex.Posts(platform, username)
-	matched := 0
-	for _, p := range posts {
-		if scraper.MatchesFilters(p.Text, filters) {
-			matched++
-		}
+	total, matched, err := a.mediaIndex.PreviewFilters(platform, username, filters)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]int{"total": len(posts), "matched": matched})
+	writeJSON(w, http.StatusOK, map[string]int{"total": total, "matched": matched})
 }
 
 // handleLookup previews a profile before it is added. Errors carry a code the UI can explain.
 func (a *App) handleLookup(w http.ResponseWriter, r *http.Request) {
-	platform := r.URL.Query().Get("platform")
+	platform, ok := scraper.PlatformByName(r.URL.Query().Get("platform"))
 	username, err := cleanUsername(r.URL.Query().Get("username"))
-	if err != nil || !slices.Contains(platforms, platform) {
+	if err != nil || !ok {
 		jsonError(w, http.StatusBadRequest, "invalid platform or username")
 		return
 	}
-	var opts scraper.Options
-	orchestrator.SessionOptions(config.GetConfig(), &opts)
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	p, err := scraper.LookupProfile(ctx, platform, username, opts)
+	p, err := platform.Lookup(ctx, orchestrator.SharedSession(config.GetConfig().Settings, platform.Name), username)
 	if err != nil {
 		code := "error"
 		switch {
@@ -437,6 +458,8 @@ func (a *App) handleLookup(w http.ResponseWriter, r *http.Request) {
 			code = "unsupported"
 		case errors.Is(err, scraper.ErrAuthExpired):
 			code = "auth"
+		case errors.Is(err, scraper.ErrRateLimited):
+			code = "rate_limited"
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"code": code, "error": err.Error()})
 		return
@@ -446,28 +469,27 @@ func (a *App) handleLookup(w http.ResponseWriter, r *http.Request) {
 
 // handleSessionCheck makes one authenticated request with the platform session, or an account's own one.
 func (a *App) handleSessionCheck(w http.ResponseWriter, r *http.Request) {
-	platform := r.PathValue("platform")
-	if !slices.Contains(platforms, platform) {
+	platform, ok := scraper.PlatformByName(r.PathValue("platform"))
+	if !ok {
 		jsonError(w, http.StatusBadRequest, "unknown platform")
 		return
 	}
 	cfg := config.GetConfig()
-	var opts scraper.Options
-	orchestrator.SessionOptions(cfg, &opts)
+	session := orchestrator.SharedSession(cfg.Settings, platform.Name)
 	if u := r.URL.Query().Get("username"); u != "" {
-		i := findAccount(cfg.Accounts, platform, u)
+		i := findAccount(cfg.Accounts, platform.Name, u)
 		if i < 0 {
 			jsonError(w, http.StatusNotFound, "target not found")
 			return
 		}
-		orchestrator.AccountSession(cfg.Accounts[i], &opts)
+		session = orchestrator.SessionFor(cfg.Settings, cfg.Accounts[i])
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	who, err := scraper.CheckSession(ctx, platform, opts)
+	who, err := platform.CheckSession(ctx, session)
 	switch {
 	case errors.Is(err, scraper.ErrLookupUnsupported):
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "unsupported": true, "error": "online check is not available for " + platform})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "unsupported": true, "error": "online check is not available for " + platform.Label})
 	case err != nil:
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 	default:
@@ -541,9 +563,10 @@ func (a *App) applySyncSettings(s syncSettings) error {
 	if err := validateSyncSettings(s); err != nil {
 		return err
 	}
-	cfg := config.GetConfig()
-	cfg.AutoSyncInterval, cfg.QuietHours, cfg.MaxConcurrent = s.AutoSyncInterval, s.QuietHours, s.MaxConcurrent
-	if err := config.SaveConfig(a.st, cfg); err != nil {
+	if _, _, err := config.UpdateSettings(a.st, func(cfg *config.Settings) error {
+		cfg.AutoSyncInterval, cfg.QuietHours, cfg.MaxConcurrent = s.AutoSyncInterval, s.QuietHours, s.MaxConcurrent
+		return nil
+	}); err != nil {
 		return err
 	}
 	a.orch.ConcurrencyChanged()

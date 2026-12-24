@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"idolhub/internal/library"
 )
 
 func TestMigrateTikTokNames(t *testing.T) {
@@ -59,7 +61,13 @@ func TestMigrateTikTokNames(t *testing.T) {
 	if got := MigrateTikTokNames(""); len(got) != 0 {
 		t.Errorf("rerun changed = %v", got)
 	}
-	SeedArchiveFromFiles("tiktok", "u")
+	target, err := library.Open("tiktok", "u", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.SyncArchive(false); err != nil {
+		t.Fatal(err)
+	}
 	if archive2, _ := os.ReadFile(filepath.Join("downloads", "tiktok", ".u.archive.txt")); string(archive2) != wantArchive {
 		t.Errorf("archive after reseed = %q, want %q", archive2, wantArchive)
 	}

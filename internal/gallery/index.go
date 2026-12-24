@@ -1,257 +1,224 @@
+// Package gallery serves files and posts to the web UI. It joins the disk with the store and caches the result per account.
 package gallery
 
 import (
 	"cmp"
+	"context"
+	"log/slog"
 	"net/url"
-	"os"
-	"path"
-	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
-	"golang.org/x/sync/singleflight"
-
+	"idolhub/internal/download"
+	"idolhub/internal/library"
+	"idolhub/internal/scraper"
 	"idolhub/internal/store"
 )
 
-type MediaEntry struct {
-	Filename, Type string
-	Size           int64
+type File struct {
+	Platform     string `json:"platform"`
+	Username     string `json:"username"`
+	Filename     string `json:"filename"`
+	Type         string `json:"type"` // "image" or "video"
+	Date         string `json:"date"` // YYYY-MM-DD, empty when the name carries none
+	Size         int64  `json:"size"`
+	URL          string `json:"url"`
+	ThumbnailURL string `json:"thumbnail_url"`
+	Caption      string `json:"caption,omitempty"`
+	SourceURL    string `json:"-"`
+
+	tags []string
+	text searchText
 }
 
+type Post struct {
+	ID        string
+	Date      string // YYYY-MM-DD
+	Text      string
+	SourceURL string
+	Files     []File
+	YouTube   []YouTubeLink
+
+	raw      string
+	postedAt time.Time
+	tags     []string
+	text     searchText
+}
+
+type YouTubeLink struct {
+	URL, VideoID string
+}
+
+// Index serves gallery views. The methods are safe for concurrent use; returned files and posts must not be modified.
 type Index struct {
-	files      ttlCache[[]MediaEntry]
-	posts      ttlCache[[]Post]
-	urlFiles   ttlCache[map[string]string]
-	fileTexts  ttlCache[map[string]string]
-	postsStore *store.PostStore
-	sf         singleflight.Group
+	posts *store.PostStore
+	files cache[[]library.File]
+	snaps cache[*snapshot]
 }
-
-// cacheTTL bounds how long a view can miss changes made outside the app, such as files copied into downloads/.
-const cacheTTL = 10 * time.Minute
 
 func NewIndex(posts *store.PostStore) *Index {
-	return &Index{postsStore: posts}
+	return &Index{posts: posts}
 }
 
-// ttlCache is a per-target map whose entries expire after cacheTTL.
-type ttlCache[V any] struct {
-	mu sync.Mutex
-	m  map[string]ttlEntry[V]
-}
-
-type ttlEntry[V any] struct {
-	v  V
-	at time.Time
-}
-
-func (c *ttlCache[V]) Get(key string) (V, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.m[key]
-	if !ok || time.Since(e.at) > cacheTTL {
-		var zero V
-		return zero, false
-	}
-	return e.v, true
-}
-
-func (c *ttlCache[V]) Add(key string, v V) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.m == nil {
-		c.m = make(map[string]ttlEntry[V])
-	}
-	c.m[key] = ttlEntry[V]{v, time.Now()}
-}
-
-func (c *ttlCache[V]) Remove(key string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.m, key)
+type snapshot struct {
+	files []File
+	posts []Post
 }
 
 func keyOf(platform, username string) string {
 	return platform + "/" + username
 }
 
-func dirOf(platform, username string) string {
-	return filepath.Join("downloads", platform, username)
-}
-
-// isMediaFile skips dot files and the posts.json(.bak) left by old builds.
-func isMediaFile(name string) bool {
-	return !strings.HasPrefix(name, ".") && name != "posts.json" && !strings.HasSuffix(name, ".bak")
-}
-
-func mediaType(name string) string {
-	if filepath.Ext(name) == ".mp4" {
-		return "video"
-	}
-	return "image"
-}
-
-func scan(dir string) []MediaEntry {
-	entries, err := os.ReadDir(dir)
+func (x *Index) Count(platform, username string) int {
+	t, err := library.Open(platform, username, "")
 	if err != nil {
-		return nil
+		return 0
 	}
-	var files []MediaEntry
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		name := e.Name()
-		if !isMediaFile(name) {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		files = append(files, MediaEntry{
-			Filename: name,
-			Type:     mediaType(name),
-			Size:     info.Size(),
-		})
-	}
-	slices.SortFunc(files, func(a, b MediaEntry) int {
-		return cmp.Compare(b.Filename, a.Filename)
-	})
-	return files
+	return len(x.listFiles(t))
 }
 
-// Get returns cached file entries for a target
-func (idx *Index) Get(platform, username string) []MediaEntry {
+func (x *Index) Invalidate(platform, username string) {
 	key := keyOf(platform, username)
-	v, _, _ := idx.sf.Do("files/"+key, func() (any, error) {
-		if files, ok := idx.files.Get(key); ok {
-			return files, nil
-		}
-		files := scan(dirOf(platform, username))
-		if files == nil {
-			files = []MediaEntry{}
-		}
-		idx.files.Add(key, files)
+	x.files.drop(key)
+	x.snaps.drop(key)
+}
+
+func (x *Index) listFiles(t library.Target) []library.File {
+	return x.files.get(keyOf(t.Platform, t.Username), func() ([]library.File, error) {
+		files := t.Files()
+		slices.SortFunc(files, func(a, b library.File) int {
+			return cmp.Or(cmp.Compare(nameDate(b.Name), nameDate(a.Name)), cmp.Compare(b.Name, a.Name))
+		})
 		return files, nil
 	})
-	return v.([]MediaEntry)
 }
 
-// Count returns the number of media files for a target
-func (idx *Index) Count(platform, username string) int {
-	return len(idx.Get(platform, username))
-}
-
-// Invalidate removes cached entries for a target
-func (idx *Index) Invalidate(platform, username string) {
-	key := keyOf(platform, username)
-	idx.files.Remove(key)
-	idx.posts.Remove(key)
-	idx.urlFiles.Remove(key)
-	idx.fileTexts.Remove(key)
-}
-
-// URLFiles returns a cached map of post media URLs to local filenames for a target.
-func (idx *Index) URLFiles(platform, username string) map[string]string {
-	key := keyOf(platform, username)
-	v, _, _ := idx.sf.Do("urls/"+key, func() (any, error) {
-		if m, ok := idx.urlFiles.Get(key); ok {
-			return m, nil
-		}
-		m := idx.buildURLFiles(platform, username)
-		idx.urlFiles.Add(key, m)
-		return m, nil
-	})
-	return v.(map[string]string)
-}
-
-func (idx *Index) buildURLFiles(platform, username string) map[string]string {
-	files := idx.Get(platform, username)
-	byName := make(map[string]struct{}, len(files))
-	names := make([]string, 0, len(files))
-	for _, f := range files {
-		byName[f.Filename] = struct{}{}
-		names = append(names, f.Filename)
+func (x *Index) open(platform, username string) (*snapshot, error) {
+	t, err := library.Open(platform, username, "")
+	if err != nil {
+		return nil, err
 	}
-	res := make(map[string]string)
-	for _, p := range idx.Posts(platform, username) {
-		for _, mu := range p.MediaURLs {
-			base := urlBase(mu)
-			if base == "" {
+	return x.snaps.get(keyOf(platform, username), func() (*snapshot, error) {
+		rows, err := x.posts.ListByAccount(context.Background(), platform, username, noLimit)
+		if err != nil {
+			slog.Warn("Failed to list posts from store", "platform", platform, "user", username, "error", err)
+		}
+		return newSnapshot(t, x.listFiles(t), rows), err
+	}), nil
+}
+
+// noLimit is SQLite's LIMIT value for all rows.
+const noLimit = -1
+
+var tcoRe = regexp.MustCompile(`https://t\.co/\S+`)
+
+func newSnapshot(t library.Target, files []library.File, rows []store.Post) *snapshot {
+	platform, _ := scraper.PlatformByName(t.Platform)
+	base := "/media/" + t.Platform + "/" + t.Username + "/"
+	s := &snapshot{files: make([]File, len(files)), posts: make([]Post, 0, len(rows))}
+	byName := make(map[string]*File, len(files))
+	for i, f := range files {
+		thumb := f.Name
+		if dot := strings.LastIndexByte(thumb, '.'); dot >= 0 {
+			thumb = thumb[:dot]
+		}
+		s.files[i] = File{
+			Platform:     t.Platform,
+			Username:     t.Username,
+			Filename:     f.Name,
+			Type:         "image",
+			Date:         nameDate(f.Name),
+			Size:         f.Size,
+			URL:          base + url.PathEscape(f.Name),
+			ThumbnailURL: base + "thumbnails/" + url.PathEscape(thumb) + ".jpg",
+		}
+		if download.IsVideo(f.Name) {
+			s.files[i].Type = "video"
+		}
+		byName[f.Name] = &s.files[i]
+	}
+
+	captions := make([]string, len(rows))
+	for i, row := range rows {
+		captions[i] = strings.TrimSpace(tcoRe.ReplaceAllString(row.Text, ""))
+		tags := hashtags(row.Text)
+		for _, name := range postFiles(row) {
+			f := byName[name]
+			if f == nil {
 				continue
 			}
-			if _, ok := byName[base]; ok {
-				res[mu] = base
-				continue
-			}
-			for _, name := range names {
-				if strings.Contains(name, base) {
-					res[mu] = name
-					break
-				}
-			}
-		}
-		if p.TweetID != "" {
-			videoName := p.TweetID + "_video.mp4"
-			if _, ok := byName[videoName]; ok {
-				res["tweet:"+p.TweetID] = videoName
-			}
+			f.Caption = strings.TrimSpace(f.Caption + " " + captions[i])
+			f.SourceURL = platform.PostURL(t.Username, row.ExternalID)
+			f.tags = append(f.tags, tags...)
 		}
 	}
-	return res
+	for i := range s.files {
+		s.files[i].text = newSearchText(s.files[i].Caption, s.files[i].Filename)
+	}
+
+	for i, row := range rows {
+		p := Post{
+			ID:        row.ExternalID,
+			Text:      captions[i],
+			SourceURL: platform.PostURL(t.Username, row.ExternalID),
+			raw:       row.Text,
+			postedAt:  row.PostedAt,
+			tags:      hashtags(row.Text),
+		}
+		if !row.PostedAt.IsZero() {
+			p.Date = row.PostedAt.Format(time.DateOnly)
+		}
+		for _, name := range postFiles(row) {
+			if f := byName[name]; f != nil {
+				p.Files = append(p.Files, *f)
+			}
+		}
+		for _, m := range row.Media {
+			if id := youtubeID(m.URL); m.Kind == "youtube" && id != "" {
+				p.YouTube = append(p.YouTube, YouTubeLink{URL: m.URL, VideoID: id})
+			}
+		}
+		p.text = newSearchText(p.Text, p.ID, p.Date)
+		s.posts = append(s.posts, p)
+	}
+	slices.SortStableFunc(s.posts, func(a, b Post) int { return b.postedAt.Compare(a.postedAt) })
+	return s
 }
 
-func urlBase(mediaURL string) string {
-	parsed, err := url.Parse(mediaURL)
-	if err != nil || parsed.Path == "" || strings.HasSuffix(parsed.Path, "/") {
+func postFiles(p store.Post) []string {
+	var names []string
+	for _, m := range p.Media {
+		if m.File != "" && !slices.Contains(names, m.File) {
+			names = append(names, m.File)
+		}
+	}
+	return names
+}
+
+func nameDate(name string) string {
+	if len(name) < len(time.DateOnly) {
 		return ""
 	}
-	return path.Base(parsed.Path)
-}
-
-// FindLocalFile resolves a media URL to a cached local filename for a target.
-func (idx *Index) FindLocalFile(platform, username, mediaURL string) (string, bool) {
-	name, ok := idx.URLFiles(platform, username)[mediaURL]
-	return name, ok && !strings.HasPrefix(name, "tweet:")
-}
-
-// FilePostText maps each local filename of a target to its concatenated post captions.
-func (idx *Index) FilePostText(platform, username string) map[string]string {
-	key := keyOf(platform, username)
-	v, _, _ := idx.sf.Do("texts/"+key, func() (any, error) {
-		if m, ok := idx.fileTexts.Get(key); ok {
-			return m, nil
-		}
-		m := idx.buildFilePostText(platform, username)
-		idx.fileTexts.Add(key, m)
-		return m, nil
-	})
-	return v.(map[string]string)
-}
-
-func (idx *Index) buildFilePostText(platform, username string) map[string]string {
-	urls := idx.URLFiles(platform, username)
-	res := make(map[string]string)
-	for _, p := range idx.Posts(platform, username) {
-		for _, mu := range p.MediaURLs {
-			if name, ok := urls[mu]; ok {
-				res[name] = appendWithSpace(res[name], p.Text)
-			}
-		}
-		if videoName, ok := urls["tweet:"+p.TweetID]; ok {
-			res[videoName] = appendWithSpace(res[videoName], p.Text)
-		}
+	date := name[:len(time.DateOnly)]
+	if _, err := time.Parse(time.DateOnly, date); err != nil {
+		return ""
 	}
-	return res
+	return date
 }
 
-func appendWithSpace(existing, txt string) string {
-	if existing == "" {
-		return txt
+var hashtagRe = regexp.MustCompile(`#\w+`)
+
+func hashtags(text string) []string {
+	return hashtagRe.FindAllString(strings.ToLower(text), -1)
+}
+
+var youtubeRe = regexp.MustCompile(`^.*(youtu\.be/|v/|u/\w/|embed/|watch\?v=|&v=|shorts/)([^#&?]*).*`)
+
+func youtubeID(rawURL string) string {
+	if m := youtubeRe.FindStringSubmatch(rawURL); m != nil && len(m[2]) == 11 {
+		return m[2]
 	}
-	return existing + " " + txt
+	return ""
 }
