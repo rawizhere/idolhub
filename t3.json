@@ -1,0 +1,27 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Setup",
+      "command": "make templ",
+      "icon": "configure",
+      "runOnWorktreeCreate": true,
+      "async": false
+    },
+    {
+      "name": "Test",
+      "command": "go test -race ./...",
+      "icon": "test"
+    },
+    {
+      "name": "Lint",
+      "command": "make lint",
+      "icon": "lint"
+    },
+    {
+      "name": "Build",
+      "command": "make build",
+      "icon": "build"
+    }
+  ]
+}
