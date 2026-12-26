@@ -1,7 +1,6 @@
 package gallery
 
 import (
-	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +12,7 @@ import (
 // cacheTTL bounds how long a view can miss changes made outside the app, such as files copied into downloads/.
 const cacheTTL = 10 * time.Minute
 
+// cache keys ignore case.
 type cache[V any] struct {
 	mu      sync.Mutex
 	entries map[string]cacheEntry[V]
@@ -26,9 +26,10 @@ type cacheEntry[V any] struct {
 }
 
 func (c *cache[V]) get(key string, load func() (V, error)) V {
+	key = strings.ToLower(key)
 	c.mu.Lock()
 	e, ok := c.entries[key]
-	gen := c.gen[strings.ToLower(key)]
+	gen := c.gen[key]
 	c.mu.Unlock()
 	if ok && time.Since(e.at) <= cacheTTL {
 		return e.v
@@ -37,7 +38,7 @@ func (c *cache[V]) get(key string, load func() (V, error)) V {
 		v, err := load()
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if err == nil && c.gen[strings.ToLower(key)] == gen {
+		if err == nil && c.gen[key] == gen {
 			if c.entries == nil {
 				c.entries = map[string]cacheEntry[V]{}
 			}
@@ -49,11 +50,12 @@ func (c *cache[V]) get(key string, load func() (V, error)) V {
 }
 
 func (c *cache[V]) drop(key string) {
+	key = strings.ToLower(key)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	maps.DeleteFunc(c.entries, func(k string, _ cacheEntry[V]) bool { return strings.EqualFold(k, key) })
+	delete(c.entries, key)
 	if c.gen == nil {
 		c.gen = map[string]int{}
 	}
-	c.gen[strings.ToLower(key)]++
+	c.gen[key]++
 }

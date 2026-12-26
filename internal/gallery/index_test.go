@@ -198,3 +198,77 @@ func TestDropIgnoresCase(t *testing.T) {
 		t.Errorf("got %d, want the reloaded value", got)
 	}
 }
+
+func TestUnicodeHashtags(t *testing.T) {
+	x := newFixture(t)
+	x.file("twitter", "idol", "2024-05-01_10-00-00_a.jpg")
+	x.file("twitter", "idol", "2024-05-02_10-00-00_b.jpg")
+	x.post("idol", "1", "2024-05-01 10:00", "무대 #카리나, #カリナ! #น้ำ #Été_2024", "2024-05-01_10-00-00_a.jpg")
+	x.post("idol", "2", "2024-05-02 10:00", "#윈터", "2024-05-02_10-00-00_b.jpg")
+
+	for _, tag := range []string{"#카리나", "#カリナ", "#น้ำ", " #ÉTÉ_2024 "} {
+		page, err := x.Files("twitter", "idol", Filter{Tags: []string{tag}}, 1)
+		if got := names(page.Items); err != nil || !slices.Equal(got, []string{"2024-05-01_10-00-00_a.jpg"}) {
+			t.Errorf("tag %q: files = %v, %v", tag, got, err)
+		}
+		posts, err := x.Posts("twitter", "idol", Filter{Tags: []string{tag}}, 1)
+		if err != nil || len(posts.Items) != 1 || posts.Items[0].ID != "1" {
+			t.Errorf("tag %q: posts = %+v, %v", tag, posts.Items, err)
+		}
+	}
+	meta, err := x.Meta("twitter", "idol")
+	if err != nil || len(meta.Hashtags) != 5 {
+		t.Errorf("hashtags = %v, %v; want 5", meta.Hashtags, err)
+	}
+}
+
+func TestFilesSortUndatedLast(t *testing.T) {
+	x := newFixture(t)
+	want := []string{"2024-05-02_10-00-00_b.jpg", "2024-05-02_09-00-00_a.jpg", "2024-05-01_10-00-00_c.jpg", "zzz.jpg", "2024-13-45_bad.jpg"}
+	for _, name := range want {
+		x.file("twitter", "idol", name)
+	}
+	page, err := x.Files("twitter", "idol", Filter{}, 1)
+	if got := names(page.Items); err != nil || !slices.Equal(got, want) {
+		t.Errorf("order = %v, %v; want %v", got, err, want)
+	}
+}
+
+func TestPaginateOldestFirst(t *testing.T) {
+	items := make([]int, 2*pageSize+4)
+	for i := range items {
+		items[i] = i
+	}
+	even := func(i int) bool { return i%2 == 0 }
+	p := paginate(items, true, 1, even)
+	if len(p.Items) != pageSize || p.Items[0] != 2*pageSize+2 || !p.More {
+		t.Errorf("page 1 = %v, more %v", p.Items, p.More)
+	}
+	if p = paginate(items, true, 2, even); !slices.Equal(p.Items, []int{2, 0}) || p.More {
+		t.Errorf("page 2 = %v, more %v", p.Items, p.More)
+	}
+}
+
+func TestCacheKeyIgnoresCase(t *testing.T) {
+	var c cache[int]
+	load := func(v int) func() (int, error) { return func() (int, error) { return v, nil } }
+	c.get("x/Idol", load(1))
+	if got := c.get("X/idol", load(2)); got != 1 {
+		t.Errorf("got %d, want the cached value", got)
+	}
+	c.drop("x/IDOL")
+	if got := c.get("x/idol", load(3)); got != 3 {
+		t.Errorf("got %d, want the reloaded value", got)
+	}
+}
+
+func TestMissingFolderIsNotCached(t *testing.T) {
+	x := newFixture(t)
+	if n := x.Count("twitter", "idol"); n != 0 {
+		t.Fatalf("Count = %d, want 0", n)
+	}
+	x.file("twitter", "idol", "2024-05-01_10-00-00_a.jpg")
+	if n := x.Count("twitter", "idol"); n != 1 {
+		t.Errorf("Count = %d, want 1 without an Invalidate", n)
+	}
+}

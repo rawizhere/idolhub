@@ -37,6 +37,7 @@ func (x *Index) Files(platform, username string, f Filter, page int) (Page[File]
 		return Page[File]{}, err
 	}
 	m := newMatcher(f.Query)
+	f.Tags = normalizeTags(f.Tags)
 	return paginate(s.files, f.OldestFirst, page, func(it File) bool {
 		return (f.Type == "" || it.Type == f.Type) && f.matchDate(it.Date) && f.matchTags(it.tags) && m.match(it.text)
 	}), nil
@@ -49,27 +50,36 @@ func (x *Index) Posts(platform, username string, f Filter, page int) (Page[Post]
 		return Page[Post]{}, err
 	}
 	m := newMatcher(f.Query)
+	f.Tags = normalizeTags(f.Tags)
 	return paginate(s.posts, f.OldestFirst, page, func(it Post) bool {
 		return f.matchDate(it.Date) && f.matchTags(it.tags) && m.match(it.text)
 	}), nil
 }
 
 func paginate[T any](items []T, reverse bool, page int, keep func(T) bool) Page[T] {
-	kept := []T{}
-	for _, it := range items {
-		if keep(it) {
-			kept = append(kept, it)
+	p := Page[T]{Items: []T{}}
+	if page < 1 || page-1 > len(items)/pageSize {
+		return p
+	}
+	skip := (page - 1) * pageSize
+	for i := range items {
+		if reverse {
+			i = len(items) - 1 - i
 		}
+		if !keep(items[i]) {
+			continue
+		}
+		if skip > 0 {
+			skip--
+			continue
+		}
+		if len(p.Items) == pageSize {
+			p.More = true
+			break
+		}
+		p.Items = append(p.Items, items[i])
 	}
-	if reverse {
-		slices.Reverse(kept)
-	}
-	if page < 1 || page-1 > len(kept)/pageSize {
-		return Page[T]{Items: kept[:0]}
-	}
-	from := (page - 1) * pageSize
-	to := min(from+pageSize, len(kept))
-	return Page[T]{Items: kept[from:to], More: to < len(kept)}
+	return p
 }
 
 func (f Filter) matchDate(date string) bool {
@@ -83,10 +93,18 @@ func (f Filter) matchDate(date string) bool {
 		(len(f.Months) == 0 || slices.Contains(f.Months, date[5:7]))
 }
 
+// matchTags expects f.Tags from normalizeTags.
 func (f Filter) matchTags(tags []string) bool {
-	return len(f.Tags) == 0 || slices.ContainsFunc(f.Tags, func(t string) bool {
-		return slices.Contains(tags, strings.ToLower(strings.TrimSpace(t)))
-	})
+	return len(f.Tags) == 0 || slices.ContainsFunc(f.Tags, func(t string) bool { return slices.Contains(tags, t) })
+}
+
+// normalizeTags gives filter tags the form hashtags produces.
+func normalizeTags(tags []string) []string {
+	out := make([]string, 0, len(tags))
+	for _, t := range tags {
+		out = append(out, strings.ToLower(strings.TrimSpace(t)))
+	}
+	return out
 }
 
 type Account struct {

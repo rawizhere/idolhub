@@ -6,6 +6,7 @@ import (
 	"context"
 	"log/slog"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -88,11 +89,22 @@ func (x *Index) Invalidate(platform, username string) {
 func (x *Index) listFiles(t library.Target) []library.File {
 	return x.files.get(keyOf(t.Platform, t.Username), func() ([]library.File, error) {
 		files := t.Files()
+		dates := make(map[string]string, len(files))
+		for _, f := range files {
+			dates[f.Name] = nameDate(f.Name)
+		}
 		slices.SortFunc(files, func(a, b library.File) int {
-			return cmp.Or(cmp.Compare(nameDate(b.Name), nameDate(a.Name)), cmp.Compare(b.Name, a.Name))
+			return cmp.Or(cmp.Compare(dates[b.Name], dates[a.Name]), cmp.Compare(b.Name, a.Name))
 		})
-		return files, nil
+		return files, folderErr(t)
 	})
+}
+
+// folderErr keeps an account without a folder out of the cache. Cache keys ignore case but Linux folders do not, so a
+// request that spells the name in another case would otherwise cache an empty view for the real account.
+func folderErr(t library.Target) error {
+	_, err := os.Stat(t.Dir())
+	return err
 }
 
 func (x *Index) open(platform, username string) (*snapshot, error) {
@@ -105,7 +117,7 @@ func (x *Index) open(platform, username string) (*snapshot, error) {
 		if err != nil {
 			slog.Warn("Failed to list posts from store", "platform", platform, "user", username, "error", err)
 		}
-		return newSnapshot(t, x.listFiles(t), rows), err
+		return newSnapshot(t, x.listFiles(t), rows), cmp.Or(err, folderErr(t))
 	}), nil
 }
 
@@ -141,17 +153,20 @@ func newSnapshot(t library.Target, files []library.File, rows []store.Post) *sna
 	}
 
 	captions := make([]string, len(rows))
+	tags := make([][]string, len(rows))
+	names := make([][]string, len(rows))
 	for i, row := range rows {
 		captions[i] = strings.TrimSpace(tcoRe.ReplaceAllString(row.Text, ""))
-		tags := hashtags(row.Text)
-		for _, name := range postFiles(row) {
+		tags[i] = hashtags(row.Text)
+		names[i] = postFiles(row)
+		for _, name := range names[i] {
 			f := byName[name]
 			if f == nil {
 				continue
 			}
 			f.Caption = strings.TrimSpace(f.Caption + " " + captions[i])
 			f.SourceURL = platform.PostURL(t.Username, row.ExternalID)
-			f.tags = append(f.tags, tags...)
+			f.tags = append(f.tags, tags[i]...)
 		}
 	}
 	for i := range s.files {
@@ -165,12 +180,12 @@ func newSnapshot(t library.Target, files []library.File, rows []store.Post) *sna
 			SourceURL: platform.PostURL(t.Username, row.ExternalID),
 			raw:       row.Text,
 			postedAt:  row.PostedAt,
-			tags:      hashtags(row.Text),
+			tags:      tags[i],
 		}
 		if !row.PostedAt.IsZero() {
 			p.Date = row.PostedAt.Format(time.DateOnly)
 		}
-		for _, name := range postFiles(row) {
+		for _, name := range names[i] {
 			if f := byName[name]; f != nil {
 				p.Files = append(p.Files, *f)
 			}
@@ -208,7 +223,8 @@ func nameDate(name string) string {
 	return date
 }
 
-var hashtagRe = regexp.MustCompile(`#\w+`)
+// hashtagRe includes combining marks, which Thai and Hindi words need.
+var hashtagRe = regexp.MustCompile(`#[\p{L}\p{M}\p{N}_]+`)
 
 func hashtags(text string) []string {
 	return hashtagRe.FindAllString(strings.ToLower(text), -1)
