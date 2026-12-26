@@ -5,11 +5,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+)
+
+const (
+	maxSidecarResponseBytes = 32 << 20
+	maxErrorBodyLen         = 200
 )
 
 // Client calls the sidecar over plain HTTP on the docker network.
@@ -21,7 +27,12 @@ type Client struct {
 func New(base string) *Client {
 	return &Client{
 		base: strings.TrimRight(base, "/"),
-		http: &http.Client{Timeout: 90 * time.Second},
+		http: &http.Client{
+			Timeout: 90 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("redirects are not allowed")
+			},
+		},
 	}
 }
 
@@ -92,12 +103,22 @@ func (c *Client) do(req *http.Request) ([]byte, error) {
 		return nil, fmt.Errorf("camoufox sidecar: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSidecarResponseBytes+1))
 	if err != nil {
 		return nil, err
 	}
+	if len(body) > maxSidecarResponseBytes {
+		return nil, fmt.Errorf("camoufox sidecar response exceeded %d bytes", maxSidecarResponseBytes)
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("camoufox sidecar returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		snippet := strings.TrimSpace(string(body))
+		if r := []rune(snippet); len(r) > maxErrorBodyLen {
+			snippet = string(r[:maxErrorBodyLen]) + "…"
+		}
+		if snippet == "" {
+			return nil, fmt.Errorf("camoufox sidecar returned %d", resp.StatusCode)
+		}
+		return nil, fmt.Errorf("camoufox sidecar returned %d: %s", resp.StatusCode, snippet)
 	}
 	return body, nil
 }

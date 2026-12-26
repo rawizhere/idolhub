@@ -73,8 +73,8 @@ type igFeedPage struct {
 
 func parseInstagramFeedPage(feedBytes []byte) (igFeedPage, error) {
 	var feed struct {
-		Data struct {
-			Feed igFeedPage `json:"xdt_api__v1__feed__user_timeline_graphql_connection"`
+		Data *struct {
+			Feed *igFeedPage `json:"xdt_api__v1__feed__user_timeline_graphql_connection"`
 		} `json:"data"`
 		Errors []struct {
 			Message string `json:"message"`
@@ -84,11 +84,15 @@ func parseInstagramFeedPage(feedBytes []byte) (igFeedPage, error) {
 	if err := json.Unmarshal(feedBytes, &feed); err != nil {
 		return igFeedPage{}, fmt.Errorf("parse: %w", err)
 	}
-	if len(feed.Errors) > 0 && len(feed.Data.Feed.Edges) == 0 {
+	hasEdges := feed.Data != nil && feed.Data.Feed != nil && len(feed.Data.Feed.Edges) > 0
+	if len(feed.Errors) > 0 && !hasEdges {
 		e := feed.Errors[0]
 		return igFeedPage{}, fmt.Errorf("graphql error %d: %s", e.Code, e.Message)
 	}
-	return feed.Data.Feed, nil
+	if feed.Data == nil || feed.Data.Feed == nil {
+		return igFeedPage{}, fmt.Errorf("missing timeline feed in response")
+	}
+	return *feed.Data.Feed, nil
 }
 
 // bestURL picks the highest-resolution rendition.
@@ -126,10 +130,14 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 	opts.OnProgress(35)
 
 	fileIdx := newIgFileIndex(files)
-	cdnClient := &http.Client{Timeout: 5 * time.Minute}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 45 * time.Second
+	cdnClient := &http.Client{Transport: transport, Timeout: 5 * time.Minute}
+	defer cdnClient.CloseIdleConnections()
 
 	jobs := make(chan igDirectItem, 1000)
 	postsSaved := 0
+	saveErrors := 0
 
 	pool := download.Start(ctx, jobs, numWorkers, func(ctx context.Context, item igDirectItem) download.Result {
 		return downloadInstagramDirectMedia(ctx, item, fileIdx, cdnClient)
@@ -144,7 +152,7 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 	var nextMaxID string
 	page := 0
 	reachedOldPosts := false
-	consecutiveExistingPosts := 0
+	consecutiveOldPosts := 0
 	taken := 0
 	for {
 		if ctx.Err() != nil {
@@ -183,22 +191,8 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 				caption = item.Caption.Text
 			}
 			allEntries := igPostEntries(item)
-			postEntries := slices.DeleteFunc(slices.Clone(allEntries), func(e igDirectItem) bool { return !t.wants(e.IsVideo) })
-			nothingWanted := len(allEntries) > 0 && len(postEntries) == 0
 
-			// Check if this post is older than lastSync or already exists on disk
 			isOlderThanLastSync := !lastSync.IsZero() && itemTime.Before(lastSync)
-
-			allExisting := false
-			if !opts.ForceFull {
-				allExisting = len(postEntries) > 0
-				for _, pe := range postEntries {
-					if _, ok := fileIdx.find(pe); !ok {
-						allExisting = false
-						break
-					}
-				}
-			}
 
 			if maxPosts > 0 && taken >= maxPosts {
 				log.Info("Reached the post limit for this sync, stopping pagination", "max_posts", maxPosts)
@@ -206,20 +200,16 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 				break
 			}
 
-			if isOlderThanLastSync || allExisting {
-				consecutiveExistingPosts++
-				// Require 3 consecutive existing/older posts to safely bypass pinned posts
-				if consecutiveExistingPosts >= 3 {
+			if isOlderThanLastSync {
+				consecutiveOldPosts++
+				// Require 3 consecutive older posts to bypass up to 3 pinned posts at the top of the grid.
+				if consecutiveOldPosts >= 3 {
 					reachedOldPosts = true
 					break
 				}
-			} else if !nothingWanted {
-				consecutiveExistingPosts = 0
-			}
-			// posts past the cutoff only count towards the pinned-post allowance above; they are never fetched
-			if isOlderThanLastSync {
 				continue
 			}
+			consecutiveOldPosts = 0
 			taken++
 
 			var media []store.PostMedia
@@ -251,6 +241,7 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 					Media:      uniqueMedia(media),
 				}); err != nil {
 					log.Warn("Failed to save post to store", "media_id", item.ID, "error", err)
+					saveErrors++
 				} else {
 					postsSaved++
 				}
@@ -258,7 +249,7 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 		}
 
 		if reachedOldPosts {
-			log.Info("Reached previously scraped Instagram posts (older than last sync date or existing on disk), stopping pagination")
+			log.Info("Reached previously scraped Instagram posts older than last sync date, stopping pagination")
 			break
 		}
 
@@ -281,8 +272,8 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if counts.Failed > 0 {
-		return fmt.Errorf("instagram: %d media downloads failed, keeping the sync watermark so they are retried", counts.Failed)
+	if counts.Failed > 0 || saveErrors > 0 {
+		return fmt.Errorf("instagram: %d media downloads failed, %d posts failed to save; keeping watermark for retry", counts.Failed, saveErrors)
 	}
 
 	log.Info("Instagram direct sync progress summary", "downloaded", counts.Downloaded, "skipped_existing", counts.Skipped, "posts_saved", postsSaved)
@@ -489,6 +480,6 @@ func downloadInstagramDirectMedia(ctx context.Context, item igDirectItem, fileId
 	}
 	log.Info("Instagram file downloaded", "filename", filename, "type", label)
 
-	go fileIdx.target.RefreshThumbnail(filename)
+	_ = fileIdx.target.RefreshThumbnail(filename)
 	return download.Downloaded
 }

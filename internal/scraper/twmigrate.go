@@ -55,6 +55,7 @@ func MigrateTwitterOrigPhotos(ctx context.Context, settings *store.SettingsStore
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 45 * time.Second
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Minute}
+	defer client.CloseIdleConnections()
 
 	allDone := true
 	for _, t := range library.Accounts("twitter", thumbsDir) {
@@ -96,10 +97,11 @@ func MigrateTwitterOrigPhotos(ctx context.Context, settings *store.SettingsStore
 			if !downloaded {
 				return download.Skipped
 			}
-			t.RefreshThumbnail(j.name)
+			_ = t.RefreshThumbnail(j.name)
 			return download.Downloaded
 		}
 		var counts download.Counts
+		aborted := false
 		for batch := range slices.Chunk(jobs, twOrigBatch) {
 			err := guard(t.Platform, username, func() error {
 				ch := make(chan twOrigJob, len(batch))
@@ -114,6 +116,7 @@ func MigrateTwitterOrigPhotos(ctx context.Context, settings *store.SettingsStore
 				return nil
 			})
 			if err != nil {
+				aborted = true
 				break
 			}
 		}
@@ -122,7 +125,7 @@ func MigrateTwitterOrigPhotos(ctx context.Context, settings *store.SettingsStore
 		if counts.Downloaded > 0 && onAccountDone != nil {
 			onAccountDone("twitter", username)
 		}
-		if counts.Failed == 0 && ctx.Err() == nil {
+		if !aborted && counts.Failed == 0 && ctx.Err() == nil {
 			doneAccounts[username] = true
 			saveTwitterOrigProgress(ctx, settings, doneAccounts)
 		} else {

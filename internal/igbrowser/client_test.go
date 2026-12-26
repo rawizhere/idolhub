@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -80,5 +81,43 @@ func TestSidecarErrorSurfaces(t *testing.T) {
 
 	if _, err := New(srv.URL).Fetch(context.Background(), "https://www.instagram.com/x", "GET", "", ""); err == nil {
 		t.Fatal("want error on sidecar failure")
+	}
+}
+
+func TestImportCookiesRejectsRedirects(t *testing.T) {
+	var leaked bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked = true
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer target.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+
+	err := New(srv.URL).ImportCookies(context.Background(), "# Netscape\n.instagram.com\tTRUE\t/\tTRUE\t1\tsessionid\tsecret\n")
+	if err == nil {
+		t.Fatal("expected redirect error on /session/import")
+	}
+	if leaked {
+		t.Fatal("cookies followed redirect to target host")
+	}
+}
+
+func TestSidecarErrorBodyTruncated(t *testing.T) {
+	big := strings.Repeat("x", 1000)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, big, http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	_, err := New(srv.URL).Status(context.Background())
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if len(err.Error()) > 300 {
+		t.Errorf("error message too long (%d chars): %s", len(err.Error()), err.Error())
 	}
 }

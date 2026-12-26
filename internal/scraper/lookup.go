@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"strings"
 
 	"idolhub/internal/igbrowser"
 	"idolhub/internal/xscraper"
@@ -30,9 +29,12 @@ type Profile struct {
 }
 
 func twitterErr(err error) error {
+	var rle *xscraper.RateLimitError
 	switch {
 	case errors.Is(err, xscraper.ErrNotFound):
 		return ErrProfileNotFound
+	case errors.As(err, &rle):
+		return fmt.Errorf("%w: %w", ErrRateLimited, err)
 	case errors.Is(err, xscraper.ErrAuthExpired):
 		return fmt.Errorf("%w: twitter rejected the session: %w", ErrAuthExpired, err)
 	}
@@ -88,15 +90,18 @@ func checkInstagram(ctx context.Context, sess Session) (string, error) {
 	if sess.Cookies == "" {
 		return "", errors.New("no instagram.com cookies saved")
 	}
-	c := getIGClient(sess.Cookies)
-	if err := c.bootstrap(ctx); err != nil {
+	c, err := getIGClient(sess.Cookies)
+	if err != nil {
 		return "", err
 	}
-	return "user id " + c.userID, nil
+	uid, err := c.ownUserID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return "user id " + uid, nil
 }
 
-// instagramFetcher picks the sidecar when one is configured, else the shared direct client. A nil fetcher is a
-// hard failure; a fetcher with an error is a direct client whose bootstrap failed, which may still work.
+// instagramFetcher picks the sidecar when one is configured, else the shared direct client.
 func instagramFetcher(ctx context.Context, sess Session) (igFetcher, error) {
 	if sess.SidecarURL != "" {
 		bc := newIGBrowserClient(sess.SidecarURL)
@@ -108,49 +113,58 @@ func instagramFetcher(ctx context.Context, sess Session) (igFetcher, error) {
 	if sess.Cookies == "" {
 		return nil, errors.New("instagram session is not configured")
 	}
-	c := getIGClient(sess.Cookies)
-	if c.csrf == "" || c.userID == "" {
-		if err := c.bootstrap(ctx); err != nil {
-			return c, err
-		}
+	c, err := getIGClient(sess.Cookies)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.ensureBootstrapped(ctx); err != nil {
+		return c, err
 	}
 	return c, nil
 }
 
-// lookupInstagram uses topsearch, which is far less throttled than web_profile_info.
+// lookupInstagram fetches profile metadata via web_profile_info (topsearch returns 404 for web clients).
 func lookupInstagram(ctx context.Context, f igFetcher, username string) (Profile, error) {
-	body, err := f.doGet(ctx, "https://www.instagram.com/api/v1/web/search/topsearch/?query="+url.QueryEscape(username), username)
+	body, err := f.doGet(ctx, "https://www.instagram.com/api/v1/users/web_profile_info/?username="+url.QueryEscape(username), username)
 	if err != nil {
 		return Profile{}, err
 	}
-	return parseInstagramSearch(body, username)
+	if isIGStaleBody(body) {
+		return Profile{}, fmt.Errorf("%w: instagram answered the profile request for @%s with a web page", ErrAuthExpired, username)
+	}
+	return parseInstagramWebProfile(body)
 }
 
-func parseInstagramSearch(body []byte, username string) (Profile, error) {
-	var search struct {
-		Users []struct {
-			User struct {
+func parseInstagramWebProfile(body []byte) (Profile, error) {
+	var resp struct {
+		Data *struct {
+			User *struct {
 				Username      string `json:"username"`
 				FullName      string `json:"full_name"`
 				ProfilePicURL string `json:"profile_pic_url"`
 				IsPrivate     bool   `json:"is_private"`
-				FollowerCount int    `json:"follower_count"`
+				FollowedBy    struct {
+					Count int `json:"count"`
+				} `json:"edge_followed_by"`
+				TimelineMedia struct {
+					Count int `json:"count"`
+				} `json:"edge_owner_to_timeline_media"`
 			} `json:"user"`
-		} `json:"users"`
+		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &search); err != nil {
-		return Profile{}, fmt.Errorf("parse instagram search: %w", err)
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return Profile{}, fmt.Errorf("parse instagram profile: %w", err)
 	}
-	for _, u := range search.Users {
-		if strings.EqualFold(u.User.Username, username) {
-			return Profile{
-				Username:  u.User.Username,
-				Name:      u.User.FullName,
-				Avatar:    u.User.ProfilePicURL,
-				Followers: u.User.FollowerCount,
-				Private:   u.User.IsPrivate,
-			}, nil
-		}
+	if resp.Data == nil || resp.Data.User == nil || resp.Data.User.Username == "" {
+		return Profile{}, ErrProfileNotFound
 	}
-	return Profile{}, ErrProfileNotFound
+	u := resp.Data.User
+	return Profile{
+		Username:  u.Username,
+		Name:      u.FullName,
+		Avatar:    u.ProfilePicURL,
+		Posts:     u.TimelineMedia.Count,
+		Followers: u.FollowedBy.Count,
+		Private:   u.IsPrivate,
+	}, nil
 }

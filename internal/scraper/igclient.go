@@ -66,11 +66,12 @@ func (c *igClient) refreshDocID(ctx context.Context, username string) error {
 		}
 		bundles++
 		if dm := igOpDocIDRe.FindStringSubmatch(string(bundle)); dm != nil {
-			c.docID = dm[1]
+			dtsg := ""
 			if tm := igDTSGRe.FindStringSubmatch(string(page)); tm != nil {
-				c.dtsg = tm[1]
+				dtsg = tm[1]
 			}
-			slog.Info("Refreshed Instagram doc_id from js bundle", "doc_id", c.docID, "bundles", bundles)
+			c.setDocID(dm[1], dtsg)
+			slog.Info("Refreshed Instagram doc_id from js bundle", "doc_id", dm[1], "bundles", bundles)
 			return nil
 		}
 	}
@@ -85,8 +86,14 @@ func igPace(ctx context.Context) error {
 	if err := igLimiter.Wait(ctx); err != nil {
 		return err
 	}
-	time.Sleep(time.Duration(300+rand.Int63n(2400)) * time.Millisecond)
-	return nil
+	timer := time.NewTimer(time.Duration(300+rand.Int63n(2400)) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // igPkRe extracts the logged-in user id from the accounts/edit page HTML.
@@ -94,40 +101,122 @@ var igPkRe = regexp.MustCompile(`"pk":"(\d+)"|"id":"(\d{6,})"`)
 
 type igClient struct {
 	client tls_client.HttpClient
-	csrf   string
-	userID string
-	docID  string
-	dtsg   string
 
+	mu             sync.RWMutex
+	csrf           string
+	userID         string
+	docID          string
+	dtsg           string
 	docIDRefreshed bool
-	bootMu         sync.Mutex
 
-	// key identifies the cookie export this client was built from; the shared client is rebuilt only when it changes.
-	key string
+	bootMu sync.Mutex
 }
 
-// igSharedClientMu guards the process-level instagram client. One long-lived client (and cookie jar) is reused across targets and sync windows: a real browser does not grow a fresh device identity every twelve hours.
+func (c *igClient) sessionSnapshot() (csrf, userID, docID, dtsg string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.csrf, c.userID, c.docID, c.dtsg
+}
+
+func (c *igClient) setCSRF(v string) {
+	c.mu.Lock()
+	c.csrf = v
+	c.mu.Unlock()
+}
+
+func (c *igClient) setUserID(v string) {
+	c.mu.Lock()
+	c.userID = v
+	c.mu.Unlock()
+}
+
+func (c *igClient) setDTSG(v string) {
+	c.mu.Lock()
+	c.dtsg = v
+	c.mu.Unlock()
+}
+
+func (c *igClient) setDocID(docID, dtsg string) {
+	c.mu.Lock()
+	c.docID = docID
+	if dtsg != "" {
+		c.dtsg = dtsg
+	}
+	c.mu.Unlock()
+}
+
+func (c *igClient) tryArmDocIDRefresh() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.docIDRefreshed {
+		return false
+	}
+	c.docIDRefreshed = true
+	return true
+}
+
+func (c *igClient) resetDocIDRefresh() {
+	c.mu.Lock()
+	c.docIDRefreshed = false
+	c.mu.Unlock()
+}
+
+func (c *igClient) ensureBootstrapped(ctx context.Context) error {
+	csrf, userID, _, dtsg := c.sessionSnapshot()
+	if csrf != "" && userID != "" && dtsg != "" {
+		return nil
+	}
+	return c.bootstrap(ctx)
+}
+
+func (c *igClient) ownUserID(ctx context.Context) (string, error) {
+	if err := c.ensureBootstrapped(ctx); err != nil {
+		return "", err
+	}
+	_, userID, _, _ := c.sessionSnapshot()
+	return userID, nil
+}
+
+const maxIGClients = 16
+
+// igSharedClientMu guards the bounded cache of process-level instagram clients keyed by cookie hash.
 var (
-	igSharedClientMu sync.Mutex
-	igSharedClient   *igClient
+	igSharedClientMu    sync.Mutex
+	igSharedClients     = map[string]*igClient{}
+	igSharedClientOrder []string
 )
 
-// getIGClient returns the shared instagram client, rebuilding it only when the configured credentials change (e.g. the user pasted a new cookie export).
-func getIGClient(cookieExport string) *igClient {
+// getIGClient returns a cached instagram client for cookieExport, evicting the oldest entry if the cache is full.
+func getIGClient(cookieExport string) (*igClient, error) {
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(cookieExport)))
 	igSharedClientMu.Lock()
 	defer igSharedClientMu.Unlock()
-	if igSharedClient != nil && igSharedClient.key == key {
-		return igSharedClient
+	if c, ok := igSharedClients[key]; ok {
+		for i, k := range igSharedClientOrder {
+			if k == key {
+				igSharedClientOrder = append(igSharedClientOrder[:i], igSharedClientOrder[i+1:]...)
+				break
+			}
+		}
+		igSharedClientOrder = append(igSharedClientOrder, key)
+		return c, nil
 	}
-	c := newIGClient(cookieExport)
-	c.key = key
-	igSharedClient = c
-	return c
+	c, err := newIGClient(cookieExport)
+	if err != nil {
+		return nil, err
+	}
+	if len(igSharedClientOrder) >= maxIGClients {
+		oldest := igSharedClientOrder[0]
+		igSharedClientOrder = igSharedClientOrder[1:]
+		delete(igSharedClients, oldest)
+	}
+	igSharedClients[key] = c
+	igSharedClientOrder = append(igSharedClientOrder, key)
+	return c, nil
 }
 
-// newIGClient builds a client whose cookie jar starts from the browser cookie export (Netscape format). Device cookies (mid, ig_did, datr) are what makes the session look like the browser it was created in.
-func newIGClient(cookieExport string) *igClient {
+// newIGClient builds a client whose cookie jar starts from the browser cookie export (Netscape format).
+func newIGClient(cookieExport string) (*igClient, error) {
 	jar, _ := fcookiejar.New(nil)
 	parsed, err := cookies.ParseNetscape(cookieExport, "instagram.com")
 	if err != nil {
@@ -143,21 +232,21 @@ func newIGClient(cookieExport string) *igClient {
 		tls_client.WithNotFollowRedirects(),
 	)
 	if err != nil {
-		slog.Error("Failed to create tls client, check profiles", "error", err)
+		return nil, fmt.Errorf("create instagram tls client: %w", err)
 	}
 	slog.Info("Instagram client TLS profile", "tls_fingerprint", browser.TLS.GetClientHelloStr())
 	c := &igClient{
 		client: client,
 		docID:  defaultIGGraphQLDocID,
 	}
-	// A full export already carries csrftoken and ds_user_id; seeding them here skips the bootstrap round-trips entirely.
+	// A full export already carries csrftoken and ds_user_id; seeding them here skips those bootstrap round-trips.
 	if ck := jarCookie(jar, "csrftoken"); ck != "" {
 		c.csrf = ck
 	}
 	if ck := jarCookie(jar, "ds_user_id"); ck != "" {
 		c.userID = ck
 	}
-	return c
+	return c, nil
 }
 
 // jarCookie reads a single cookie value from the client jar.
@@ -174,7 +263,7 @@ func jarCookie(jar fhttp.CookieJar, name string) string {
 // csrfFromJar refreshes c.csrf from the cookie jar. resp.Cookies() does not see instagram Set-Cookie headers through the tls-client fork, the jar does.
 func (c *igClient) csrfFromJar() {
 	if v := jarCookie(c.client.GetCookieJar(), "csrftoken"); v != "" {
-		c.csrf = v
+		c.setCSRF(v)
 	}
 }
 
@@ -183,21 +272,22 @@ func sessionRedirectErr(code int) error {
 	return fmt.Errorf("%w: instagram redirected with status %d, the sessionid cookie is invalid or expired", ErrAuthExpired, code)
 }
 
-// bootstrap fetches whatever session metadata is still missing: the csrf token from the home page and the own user id from the edit page. Both are skipped when a full cookie export already provided them. Serialized with bootMu so concurrent targets do not double-bootstrap the shared client.
+// bootstrap fetches missing session metadata (csrf, fb_dtsg, and own user id), serialized with bootMu.
 func (c *igClient) bootstrap(ctx context.Context) error {
 	c.bootMu.Lock()
 	defer c.bootMu.Unlock()
 
-	if c.csrf == "" || c.dtsg == "" {
+	csrf, userID, _, dtsg := c.sessionSnapshot()
+	if csrf == "" || dtsg == "" {
 		home, err := c.fetchPage(ctx, "https://www.instagram.com/")
 		if err != nil {
 			return fmt.Errorf("fetch instagram home: %w", err)
 		}
 		if tm := igDTSGRe.FindStringSubmatch(string(home)); tm != nil {
-			c.dtsg = tm[1]
+			c.setDTSG(tm[1])
 		}
 	}
-	if c.userID == "" {
+	if userID == "" {
 		edit, err := c.fetchPage(ctx, "https://www.instagram.com/accounts/edit/")
 		if err != nil {
 			return fmt.Errorf("fetch instagram edit page: %w", err)
@@ -206,12 +296,12 @@ func (c *igClient) bootstrap(ctx context.Context) error {
 		if m == nil {
 			return fmt.Errorf("could not find own user id in edit page")
 		}
-		if m[1] != "" {
-			c.userID = m[1]
-		} else {
-			c.userID = m[2]
+		uid := m[1]
+		if uid == "" {
+			uid = m[2]
 		}
-		c.setCookie("ds_user_id", c.userID)
+		c.setUserID(uid)
+		c.setCookie("ds_user_id", uid)
 	}
 	return nil
 }
@@ -279,9 +369,35 @@ func (c *igClient) do(req *fhttp.Request) (int, []byte, error) {
 	return resp.StatusCode, body, err
 }
 
-// igStatusErr maps a non-200 API answer to a scraper error.
-func igStatusErr(status int, body []byte) error {
+// isIGStaleBody reports whether an HTTP 200 body is HTML or Instagram's legacy "for (;;);" rejection envelope.
+func isIGStaleBody(body []byte) bool {
+	trimmed := strings.TrimSpace(string(body))
+	return strings.HasPrefix(trimmed, "<") || strings.HasPrefix(trimmed, "for (;;);")
+}
+
+func igErrorReason(body []byte) string {
+	var msg struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &msg) == nil && msg.Message != "" {
+		return ": " + msg.Message
+	}
+	return ""
+}
+
+// classifyIGStatus maps an Instagram HTTP status and body to a scraper error; used by both direct and sidecar paths.
+func classifyIGStatus(status int, body []byte, what string) error {
+	label := "instagram"
+	if what != "" {
+		label = what
+	}
+	reason := igErrorReason(body)
 	switch {
+	case status == fhttp.StatusOK:
+		if isIGStaleBody(body) {
+			return fmt.Errorf("%w: %s returned a non-JSON response (stale request identity or session rejected)", ErrAuthExpired, label)
+		}
+		return nil
 	case status == fhttp.StatusUnauthorized || status == fhttp.StatusForbidden:
 		snippet := strings.TrimSpace(string(body))
 		if len(snippet) > 300 {
@@ -290,17 +406,25 @@ func igStatusErr(status int, body []byte) error {
 		// Rate limiting can masquerade as 401/403 with a "please wait" body.
 		if isRateLimitBody(string(body)) {
 			slog.Warn("Instagram auth-style response is actually rate limiting", "status", status, "body", snippet)
-			return fmt.Errorf("%w: instagram returned %d (rate limited)", ErrRateLimited, status)
+			return fmt.Errorf("%w: %s returned %d%s", ErrRateLimited, label, status, reason)
 		}
 		slog.Warn("Instagram rejected the session", "status", status, "body", snippet)
-		return fmt.Errorf("%w: instagram returned %d", ErrAuthExpired, status)
+		return fmt.Errorf("%w: %s returned %d%s", ErrAuthExpired, label, status, reason)
 	case status == fhttp.StatusTooManyRequests:
-		return fmt.Errorf("%w: instagram returned 429", ErrRateLimited)
+		return fmt.Errorf("%w: %s returned 429%s", ErrRateLimited, label, reason)
 	case status >= 300 && status < 400:
 		return sessionRedirectErr(status)
 	default:
+		if what != "" {
+			return fmt.Errorf("instagram %s returned status %d%s", what, status, reason)
+		}
 		return download.StatusError(status)
 	}
+}
+
+// igStatusErr maps a non-200 API answer to a scraper error.
+func igStatusErr(status int, body []byte) error {
+	return classifyIGStatus(status, body, "")
 }
 
 func (c *igClient) doGet(ctx context.Context, apiURL, username string) ([]byte, error) {
@@ -312,8 +436,8 @@ func (c *igClient) doGet(ctx context.Context, apiURL, username string) ([]byte, 
 		return nil, err
 	}
 	c.setXHRHeaders(req, username)
-	if c.csrf != "" {
-		req.Header.Set("X-CSRFToken", c.csrf)
+	if csrf, _, _, _ := c.sessionSnapshot(); csrf != "" {
+		req.Header.Set("X-CSRFToken", csrf)
 	}
 	status, body, err := c.do(req)
 	if err != nil {
@@ -330,9 +454,10 @@ func (c *igClient) doGraphQL(ctx context.Context, username, userID, after string
 	if err := igPace(ctx); err != nil {
 		return nil, err
 	}
-	form := buildGraphQLForm(username, userID, after, count, c.userID, c.docID)
+	csrf, ownUserID, docID, dtsg := c.sessionSnapshot()
+	form := buildGraphQLForm(username, userID, after, count, ownUserID, docID)
 	form.Set("__spin_t", strconv.FormatInt(time.Now().Unix(), 10))
-	form.Set("fb_dtsg", c.dtsg)
+	form.Set("fb_dtsg", dtsg)
 
 	req, err := fhttp.NewRequestWithContext(ctx, fhttp.MethodPost, "https://www.instagram.com/api/graphql", strings.NewReader(form.Encode()))
 	if err != nil {
@@ -340,34 +465,28 @@ func (c *igClient) doGraphQL(ctx context.Context, username, userID, after string
 	}
 	c.setXHRHeaders(req, username)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("X-CSRFToken", c.csrf)
+	req.Header.Set("X-CSRFToken", csrf)
 	req.Header.Set("Origin", "https://www.instagram.com")
 
 	status, body, err := c.do(req)
 	if err != nil {
 		return nil, err
 	}
-	// HTML or the legacy "for (;;);{"__ar":1,...}" envelope on 200, or a logged-in "Page Not Found" on 403, mean an outdated doc_id or a rejected session
+	// HTML or "for (;;);" on 200, or HTML on 401/403, signals an outdated doc_id or rejected session.
 	html := len(body) > 0 && body[0] == '<'
-	stale := status == fhttp.StatusOK && (html || strings.HasPrefix(string(body), "for (;;);")) ||
-		(status == fhttp.StatusUnauthorized || status == fhttp.StatusForbidden) && html && !isRateLimitBody(string(body))
-	if stale && !c.docIDRefreshed {
-		// re-read the doc_id once before giving up
-		c.docIDRefreshed = true
+	stale := (status == fhttp.StatusOK && isIGStaleBody(body)) ||
+		((status == fhttp.StatusUnauthorized || status == fhttp.StatusForbidden) && html && !isRateLimitBody(string(body)))
+	if stale && c.tryArmDocIDRefresh() {
 		if rerr := c.refreshDocID(ctx, username); rerr == nil {
 			return c.doGraphQL(ctx, username, userID, after, count)
 		} else {
 			slog.Warn("Instagram doc_id refresh failed", "error", rerr)
 		}
 	}
-	if status != fhttp.StatusOK {
-		return nil, igStatusErr(status, body)
+	if err := classifyIGStatus(status, body, "graphql"); err != nil {
+		return nil, err
 	}
-	if stale {
-		return nil, fmt.Errorf("%w: instagram returned HTML instead of JSON (session rejected or doc_id outdated)", ErrAuthExpired)
-	}
-	// Successful page: re-arm the one-time doc_id refresh so the long-lived shared client can re-harvest a rotated doc_id later.
-	c.docIDRefreshed = false
+	c.resetDocIDRefresh()
 	return body, nil
 }
 

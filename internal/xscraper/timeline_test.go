@@ -153,3 +153,24 @@ func TestParseTimelineGraphqlErrors(t *testing.T) {
 		t.Fatalf("expected empty result without error, got %v tweets, err %v", tweets, err)
 	}
 }
+
+func TestNoteTweetTextWins(t *testing.T) {
+	note := `"note_tweet":{"note_tweet_results":{"result":{"text":"the whole long post"}}}`
+	legacy := `"legacy":{"id_str":"1","full_text":"the whole lo…"}`
+	for name, raw := range map[string]string{
+		"tweet":      `{` + legacy + `,` + note + `}`,
+		"visibility": `{"__typename":"TweetWithVisibilityResults","tweet":{` + legacy + `,` + note + `}}`,
+	} {
+		var r result
+		if err := json.Unmarshal([]byte(raw), &r); err != nil {
+			t.Fatal(err)
+		}
+		if tw := r.parse(); tw == nil || tw.Text != "the whole long post" {
+			t.Errorf("%s: %+v", name, tw)
+		}
+	}
+	short := result{Legacy: legacyTweet{IDStr: "1", FullText: "short"}}
+	if tw := short.parse(); tw.Text != "short" {
+		t.Errorf("text = %q", tw.Text)
+	}
+}

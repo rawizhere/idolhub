@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -13,20 +14,34 @@ import (
 	"idolhub/internal/library"
 )
 
-// probeVideoCodec returns the video codec name using ffprobe.
-func probeVideoCodec(ctx context.Context, srcPath string) (string, error) {
+const videoCodecMarker = ".video_codecs_v2"
+
+// probeVideoStream returns the first video stream's codec and pixel format using ffprobe.
+func probeVideoStream(ctx context.Context, srcPath string) (codec, pixFmt string, err error) {
 	cmd := exec.CommandContext(ctx, "ffprobe",
 		"-v", "error",
 		"-select_streams", "v:0",
-		"-show_entries", "stream=codec_name",
-		"-of", "default=noprint_wrappers=1:nokey=1",
+		"-show_entries", "stream=codec_name,pix_fmt",
+		"-of", "default=noprint_wrappers=1",
 		srcPath,
 	)
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("ffprobe failed: %w", err)
+		return "", "", fmt.Errorf("ffprobe failed: %w", err)
 	}
-	return strings.ToLower(strings.TrimSpace(string(out))), nil
+	for line := range strings.Lines(string(out)) {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "codec_name":
+			codec = strings.ToLower(strings.TrimSpace(v))
+		case "pix_fmt":
+			pixFmt = strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	return codec, pixFmt, nil
 }
 
 func transcodeToH264(ctx context.Context, t library.Target, name string) error {
@@ -44,6 +59,7 @@ func transcodeToH264(ctx context.Context, t library.Target, name string) error {
 		"-y",
 		"-i", srcPath,
 		"-c:v", "libx264",
+		"-pix_fmt", "yuv420p",
 		"-preset", "fast",
 		"-crf", "20",
 		"-c:a", "copy",
@@ -63,22 +79,33 @@ func transcodeToH264(ctx context.Context, t library.Target, name string) error {
 
 	_ = os.Chtimes(srcPath, modTime, modTime)
 
-	t.RefreshThumbnail(name)
+	_ = t.RefreshThumbnail(name)
 	return nil
 }
 
-// incompatibleCodec lists the codecs that do not play on Windows/Firefox without extra codec packs.
+// incompatibleCodec lists codecs that do not play on Windows/Firefox without extra codec packs.
 func incompatibleCodec(codec string) bool {
 	return codec == "hevc" || codec == "h265" || codec == "bytevc1"
 }
 
-func needsTranscoding(ctx context.Context, t library.Target, name string) (bool, error) {
-	codec, err := probeVideoCodec(ctx, t.Path(name))
-	return incompatibleCodec(codec), err
+// incompatiblePixFmt flags 10-bit or non-4:2:0 pixel formats that fail in browser H.264 decoders.
+func incompatiblePixFmt(pixFmt string) bool {
+	return pixFmt != "" && pixFmt != "yuv420p" && pixFmt != "yuvj420p"
 }
 
-func ensureVideoCodecs(ctx context.Context, t library.Target) {
-	for _, name := range t.Names() {
+func needsTranscoding(ctx context.Context, t library.Target, name string) (bool, error) {
+	codec, pixFmt, err := probeVideoStream(ctx, t.Path(name))
+	if err != nil {
+		return false, err
+	}
+	return incompatibleCodec(codec) || incompatiblePixFmt(pixFmt), nil
+}
+
+func ensureVideoCodecs(ctx context.Context, t library.Target, names []string) {
+	for _, name := range names {
+		if ctx.Err() != nil {
+			return
+		}
 		if !download.IsVideo(name) {
 			continue
 		}
@@ -92,8 +119,12 @@ func ensureVideoCodecs(ctx context.Context, t library.Target) {
 	}
 }
 
-// MigrateVideoCodecs scans the library and transcodes videos that some browsers cannot play to H.264, one file per guard call.
+// MigrateVideoCodecs scans the library once and transcodes browser-incompatible videos to H.264 yuv420p.
 func MigrateVideoCodecs(ctx context.Context, thumbsDir string, guard library.Guard) {
+	marker := filepath.Join(library.Root, videoCodecMarker)
+	if _, err := os.Stat(marker); err == nil {
+		return
+	}
 	for _, tool := range []string{"ffmpeg", "ffprobe"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			slog.Warn("Skipping video codec migration, tool not found in PATH", "tool", tool)
@@ -105,7 +136,7 @@ func MigrateVideoCodecs(ctx context.Context, thumbsDir string, guard library.Gua
 		name   string
 	}
 	var jobs []job
-	checked := 0
+	checked, probeFailed := 0, 0
 	for _, p := range platforms {
 		for _, t := range library.Accounts(p.Name, thumbsDir) {
 			for _, name := range t.Names() {
@@ -118,6 +149,7 @@ func MigrateVideoCodecs(ctx context.Context, thumbsDir string, guard library.Gua
 					return
 				}
 				if err != nil {
+					probeFailed++
 					slog.Warn("Failed to probe video codec", "user", t.Username, "platform", t.Platform, "file", name, "error", err)
 				}
 				if bad {
@@ -128,6 +160,7 @@ func MigrateVideoCodecs(ctx context.Context, thumbsDir string, guard library.Gua
 	}
 	slog.Info("Video codec scan completed", "checked", checked, "to_transcode", len(jobs))
 
+	failed := 0
 	for i, j := range jobs {
 		progress := fmt.Sprintf("%d/%d", i+1, len(jobs))
 		err := guard(j.target.Platform, j.target.Username, func() error {
@@ -139,9 +172,15 @@ func MigrateVideoCodecs(ctx context.Context, thumbsDir string, guard library.Gua
 			return
 		}
 		if err != nil {
+			failed++
 			slog.Warn("Failed to transcode video", "user", j.target.Username, "platform", j.target.Platform, "file", j.name, "progress", progress, "error", err)
 		} else {
 			slog.Info("Transcoded video to H.264", "user", j.target.Username, "platform", j.target.Platform, "file", j.name, "progress", progress)
+		}
+	}
+	if ctx.Err() == nil && probeFailed == 0 && failed == 0 {
+		if err := os.MkdirAll(library.Root, 0755); err == nil {
+			_ = os.WriteFile(marker, []byte("2\n"), 0644)
 		}
 	}
 }
