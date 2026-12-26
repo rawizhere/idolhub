@@ -69,6 +69,11 @@ func (s *AccountStore) ReplaceAll(ctx context.Context, accs []Account) error {
 			return err
 		}
 		for _, k := range drop {
+			for _, query := range []string{"DELETE FROM posts WHERE platform = ? AND username = ?", "DELETE FROM sync_runs WHERE platform = ? AND username = ?"} {
+				if _, err := tx.ExecContext(ctx, query, k[0], k[1]); err != nil {
+					return err
+				}
+			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM accounts WHERE platform = ? AND username = ?`, k[0], k[1]); err != nil {
 				return err
 			}

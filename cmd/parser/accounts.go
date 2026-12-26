@@ -26,17 +26,18 @@ const (
 
 // accountView is an account as the browser sees it: the per-account cookie export is reduced to a status.
 type accountView struct {
-	Username       string        `json:"username"`
-	Platform       string        `json:"platform"`
-	SaveText       bool          `json:"save_text"`
-	SkipRetweets   bool          `json:"skip_retweets"`
-	Filters        []string      `json:"filters"`
-	DownloadPhotos bool          `json:"download_photos"`
-	DownloadVideos bool          `json:"download_videos"`
-	Paused         bool          `json:"paused"`
-	Since          string        `json:"since"`
-	MaxPosts       int           `json:"max_posts"`
-	Cookies        *cookieStatus `json:"cookies,omitempty"`
+	SyncStatus     orchestrator.Admission `json:"sync_status,omitempty"`
+	Username       string                 `json:"username"`
+	Platform       string                 `json:"platform"`
+	SaveText       bool                   `json:"save_text"`
+	SkipRetweets   bool                   `json:"skip_retweets"`
+	Filters        []string               `json:"filters"`
+	DownloadPhotos bool                   `json:"download_photos"`
+	DownloadVideos bool                   `json:"download_videos"`
+	Paused         bool                   `json:"paused"`
+	Since          string                 `json:"since"`
+	MaxPosts       int                    `json:"max_posts"`
+	Cookies        *cookieStatus          `json:"cookies,omitempty"`
 }
 
 func viewAccount(acc config.Account) accountView {
@@ -222,25 +223,34 @@ func (a *App) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, status, err.Error())
 		return
 	}
+	view := viewAccount(acc)
 	if req.SyncNow {
-		a.orch.StartScrape(acc.Platform, acc.Username, false)
+		view.SyncStatus = a.orch.StartScrape(acc.Platform, acc.Username, false)
 	}
-	writeJSON(w, http.StatusCreated, viewAccount(acc))
+	writeJSON(w, http.StatusCreated, view)
 }
 
-func (a *App) createAccount(req createAccountRequest) (config.Account, int, error) {
+func validateAccount(req createAccountRequest) (config.Account, error) {
 	if _, ok := scraper.PlatformByName(req.Platform); !ok {
-		return config.Account{}, http.StatusBadRequest, fmt.Errorf("unknown platform %q", req.Platform)
+		return config.Account{}, fmt.Errorf("unknown platform %q", req.Platform)
 	}
 	if req.Username == nil {
-		return config.Account{}, http.StatusBadRequest, errors.New("username is required")
+		return config.Account{}, errors.New("username is required")
 	}
 	username, err := cleanUsername(*req.Username)
 	if err != nil {
-		return config.Account{}, http.StatusBadRequest, err
+		return config.Account{}, err
 	}
 	acc := config.Account{Account: store.Account{Username: username, Platform: req.Platform, Filters: []string{}}, LastSyncStatus: "idle"}
 	if _, err := req.apply(&acc); err != nil {
+		return config.Account{}, err
+	}
+	return acc, nil
+}
+
+func (a *App) createAccount(req createAccountRequest) (config.Account, int, error) {
+	acc, err := validateAccount(req)
+	if err != nil {
 		return config.Account{}, http.StatusBadRequest, err
 	}
 	status := http.StatusInternalServerError
@@ -306,7 +316,10 @@ func (a *App) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 	}
 	if reset {
 		// filters, media types or the date bound changed: the next sync must revisit posts the old settings skipped
-		a.orch.RequestFullResync(platform, updated.Username)
+		if err := a.orch.RequireFullResync(platform, updated.Username); err != nil {
+			jsonError(w, http.StatusInternalServerError, "Failed to save full sync request")
+			return
+		}
 	}
 	if patch.Cookies != nil {
 		a.orch.ResetSessionBlock(platform, updated.Username)
@@ -392,23 +405,29 @@ func (a *App) renameRows(platform, from, to string) error {
 func (a *App) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 	platform, username := r.PathValue("platform"), r.PathValue("username")
 	status := http.StatusInternalServerError
-	_, err := config.UpdateAccounts(a.st, func(accs []config.Account) ([]config.Account, error) {
-		i := findAccount(accs, platform, username)
-		if i < 0 {
-			status = http.StatusNotFound
-			return nil, errors.New("target not found")
+	err := a.orch.WhileIdle(platform, username, func() error {
+		_, err := config.UpdateAccounts(a.st, func(accs []config.Account) ([]config.Account, error) {
+			i := findAccount(accs, platform, username)
+			if i < 0 {
+				status = http.StatusNotFound
+				return nil, errors.New("target not found")
+			}
+			username = accs[i].Username
+			return slices.Delete(accs, i, i+1), nil
+		})
+		if err == nil {
+			a.orch.SyncTargets()
+			a.orch.ResetSessionBlock(platform, username)
+			a.mediaIndex.Invalidate(platform, username)
 		}
-		username = accs[i].Username
-		return slices.Delete(accs, i, i+1), nil
+		return err
 	})
 	if err != nil {
+		if errors.Is(err, orchestrator.ErrBusy) {
+			status = http.StatusConflict
+		}
 		jsonError(w, status, err.Error())
 		return
-	}
-	a.orch.SyncTargets()
-	a.orch.ResetSessionBlock(platform, username)
-	if err := a.st.Runs.DeleteAccount(r.Context(), platform, username); err != nil {
-		slog.Warn("Failed to drop sync history", "user", username, "platform", platform, "error", err)
 	}
 	slog.Info("Removed target", "user", username, "platform", platform)
 	w.WriteHeader(http.StatusNoContent)
@@ -534,6 +553,7 @@ func (a *App) handleAccountsImport(w http.ResponseWriter, r *http.Request) {
 	}
 	added, skipped := 0, 0
 	var problems []string
+	var valid []config.Account
 	for _, v := range in.Accounts {
 		username := v.Username
 		filters := v.Filters
@@ -541,15 +561,37 @@ func (a *App) handleAccountsImport(w http.ResponseWriter, r *http.Request) {
 			Username: &username, SaveText: &v.SaveText, SkipRetweets: &v.SkipRetweets, Filters: &filters,
 			DownloadPhotos: &v.DownloadPhotos, DownloadVideos: &v.DownloadVideos, Paused: &v.Paused, Since: &v.Since, MaxPosts: &v.MaxPosts,
 		}}
-		_, status, err := a.createAccount(req)
-		switch {
-		case status == http.StatusConflict:
-			skipped++
-		case err != nil:
+		acc, err := validateAccount(req)
+		if err != nil {
 			problems = append(problems, fmt.Sprintf("%s/@%s: %v", v.Platform, v.Username, err))
-		default:
-			added++
+			continue
 		}
+		valid = append(valid, acc)
+	}
+	if len(valid) > 0 {
+		_, err := config.UpdateAccounts(a.st, func(accs []config.Account) ([]config.Account, error) {
+			seen := make(map[string]bool, len(accs)+len(valid))
+			key := func(a config.Account) string { return a.Platform + "/" + strings.ToLower(a.Username) }
+			for _, a := range accs {
+				seen[key(a)] = true
+			}
+			for _, a := range valid {
+				k := key(a)
+				if seen[k] {
+					skipped++
+					continue
+				}
+				seen[k] = true
+				accs = append(accs, a)
+				added++
+			}
+			return accs, nil
+		})
+		if err != nil {
+			jsonError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		a.orch.SyncTargets()
 	}
 	if in.Settings != nil && r.URL.Query().Get("settings") == "1" {
 		if err := a.applySyncSettings(*in.Settings); err != nil {
@@ -560,6 +602,8 @@ func (a *App) handleAccountsImport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) applySyncSettings(s syncSettings) error {
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
 	if err := validateSyncSettings(s); err != nil {
 		return err
 	}

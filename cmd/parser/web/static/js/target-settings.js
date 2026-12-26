@@ -43,10 +43,15 @@ function fillForm(acc) {
   renderChips("ts");
 }
 
+function todayLocal() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 function validate(values) {
   const errors = {};
   if (platformInfo(account.platform)?.media_toggles && !values.download_photos && !values.download_videos) errors.media = "Pick at least photos or videos.";
-  if (values.since && new Date(values.since) > new Date()) errors.since = "The date cannot be in the future.";
+  if (values.since && values.since > todayLocal()) errors.since = "The date cannot be in the future.";
   if (!Number.isInteger(values.max_posts) || values.max_posts < 0 || values.max_posts > 100000) errors.max_posts = "Use a whole number up to 100000, or leave empty.";
   form().querySelectorAll("[data-error]").forEach(el => {
     const msg = errors[el.dataset.error];

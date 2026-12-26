@@ -24,34 +24,42 @@ func openTarget(platform, username string) (library.Target, error) {
 func (a *App) handleMedia(w http.ResponseWriter, r *http.Request) {
 	t, err := openTarget(r.PathValue("platform"), r.PathValue("username"))
 	name := r.PathValue("file")
-	if err != nil || !library.ValidName(name) {
+	if err != nil || !library.VisibleName(name) {
 		http.NotFound(w, r)
 		return
 	}
-	path := t.Path(name)
-	// a directory would be served as a file listing
-	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+	f, err := t.OpenMedia(name)
+	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Cache-Control", "private, max-age=300")
-	http.ServeFile(w, r, path)
+	serveRegular(w, r, f, "private, max-age=300")
+}
+
+func serveRegular(w http.ResponseWriter, r *http.Request, f *os.File, cache string) {
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", cache)
+	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
 func (a *App) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	t, err := openTarget(r.PathValue("platform"), r.PathValue("username"))
 	name := r.PathValue("file")
-	if err != nil || !library.ValidName(name) {
+	if err != nil || !library.VisibleName(name) {
 		http.NotFound(w, r)
 		return
 	}
-	path, ok := t.Thumbnail(name)
-	if !ok {
+	f, err := t.OpenThumbnail(r.Context(), name)
+	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	http.ServeFile(w, r, path)
+	serveRegular(w, r, f, "public, max-age=86400")
 }
 
 func openSelection(platform, username string, names []string) (library.Target, error) {
@@ -59,7 +67,7 @@ func openSelection(platform, username string, names []string) (library.Target, e
 		return library.Target{}, errors.New("select between 1 and " + strconv.Itoa(maxBulkFiles) + " files")
 	}
 	for _, n := range names {
-		if !library.ValidName(n) {
+		if !library.VisibleName(n) {
 			return library.Target{}, errors.New("invalid filename: " + n)
 		}
 	}
@@ -85,19 +93,20 @@ func (a *App) handleMediaZip(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="`+t.Username+"-"+strconv.Itoa(len(names))+`-files.zip"`)
 	zw := zip.NewWriter(w)
 	for _, name := range names {
-		if err := addZipFile(zw, t.Path(name)); err != nil {
+		if err := addZipFile(zw, t, name); err != nil {
 			// headers are gone already; a truncated archive is the only signal left
 			slog.Warn("Zip export aborted", "user", t.Username, "platform", t.Platform, "file", name, "error", err)
-			return
+			panic(http.ErrAbortHandler)
 		}
 	}
 	if err := zw.Close(); err != nil {
 		slog.Warn("Zip export failed to finish", "error", err)
+		panic(http.ErrAbortHandler)
 	}
 }
 
-func addZipFile(zw *zip.Writer, p string) error {
-	f, err := os.Open(p)
+func addZipFile(zw *zip.Writer, t library.Target, name string) error {
+	f, err := t.OpenMedia(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -140,9 +149,9 @@ func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	deleted := 0
+	var result library.DeleteResult
 	err = a.orch.WhileIdle(t.Platform, t.Username, func() (err error) {
-		deleted, err = t.Delete(req.Files)
+		result, err = t.DeleteSelected(req.Files)
 		return err
 	})
 	if errors.Is(err, orchestrator.ErrBusy) {
@@ -152,8 +161,12 @@ func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		slog.Warn("Failed to update the download archive", "user", t.Username, "platform", t.Platform, "error", err)
 	}
-	slog.Info("Deleted selected media", "user", t.Username, "platform", t.Platform, "count", deleted)
+	slog.Info("Deleted selected media", "user", t.Username, "platform", t.Platform, "count", result.Deleted)
 	a.mediaIndex.Invalidate(t.Platform, t.Username)
 
-	writeJSON(w, http.StatusOK, map[string]int{"deleted": deleted})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"deleted": result.Deleted, "absent": result.Absent, "failed": result.Failed, "error": "Failed to update the download archive"})
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }

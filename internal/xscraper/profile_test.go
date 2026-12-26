@@ -31,3 +31,26 @@ func TestParseProfileNotFound(t *testing.T) {
 		}
 	}
 }
+
+func TestParseProfileErrors(t *testing.T) {
+	for _, code := range []string{"32", "89", "239", "326"} {
+		_, err := parseProfile([]byte(`{"data":{},"errors":[{"code":` + code + `,"message":"Could not authenticate you"}]}`))
+		if !errors.Is(err, ErrAuthExpired) {
+			t.Errorf("code %s: err = %v, want ErrAuthExpired", code, err)
+		}
+	}
+	var rle *RateLimitError
+	if _, err := parseProfile([]byte(`{"errors":[{"code":88,"message":"Rate limit exceeded"}]}`)); !errors.As(err, &rle) {
+		t.Errorf("code 88: err = %v, want RateLimitError", err)
+	}
+	if _, err := parseProfile([]byte(`{"errors":[{"code":50,"message":"User not found"}]}`)); !errors.Is(err, ErrNotFound) {
+		t.Errorf("code 50: err = %v, want ErrNotFound", err)
+	}
+	if _, err := parseProfile([]byte(`{"errors":[{"code":131,"message":"Internal error"}]}`)); err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrAuthExpired) {
+		t.Errorf("code 131: err = %v, want a plain error", err)
+	}
+	partial := `{"data":{"user":{"result":{"rest_id":"7","core":{"screen_name":"bob"}}}},"errors":[{"code":131,"message":"Internal error"}]}`
+	if p, err := parseProfile([]byte(partial)); err != nil || p.ID != "7" {
+		t.Errorf("partial answer = %+v, %v; want the profile", p, err)
+	}
+}

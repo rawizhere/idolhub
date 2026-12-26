@@ -2,6 +2,7 @@ package xscraper
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,11 @@ import (
 
 	"idolhub/internal/browser"
 	"idolhub/internal/cookies"
+)
+
+const (
+	maxBodyBytes = 16 << 20
+	maxErrorText = 512
 )
 
 // ErrAuthExpired means X rejected the session (dead auth_token, logged out, bad csrf); a fresh cookie export is needed.
@@ -122,21 +128,42 @@ func (c *xClient) do(ctx context.Context, rawURL string, header fhttp.Header) ([
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	switch {
-	case len(body) == 0:
-		return nil, fmt.Errorf("x.com returned an empty body with status %d", resp.StatusCode)
 	case resp.StatusCode == fhttp.StatusTooManyRequests:
 		return nil, &RateLimitError{RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
-	case resp.StatusCode == fhttp.StatusUnauthorized || resp.StatusCode == fhttp.StatusForbidden:
+	case resp.StatusCode == fhttp.StatusUnauthorized:
 		return nil, fmt.Errorf("%w: response status %s", ErrAuthExpired, resp.Status)
+	case resp.StatusCode == fhttp.StatusForbidden:
+		// a WAF block or a protected account also answers 403; only X's own error codes say the session is dead
+		var parsed struct {
+			Errors gqlErrors `json:"errors"`
+		}
+		if json.Unmarshal(body, &parsed) == nil {
+			if err := parsed.Errors.sessionErr(); err != nil {
+				return nil, err
+			}
+		}
+		return nil, fmt.Errorf("response status %s: %s", resp.Status, truncate(string(body)))
 	case resp.StatusCode != fhttp.StatusOK:
-		return nil, fmt.Errorf("response status %s: %s", resp.Status, body)
+		return nil, fmt.Errorf("response status %s: %s", resp.Status, truncate(string(body)))
+	case len(body) == 0:
+		return nil, errors.New("x.com returned an empty body")
+	case len(body) > maxBodyBytes:
+		return nil, fmt.Errorf("x.com response is larger than %d bytes", maxBodyBytes)
 	}
 	return body, nil
+}
+
+// truncate shortens response text for errors and logs.
+func truncate(s string) string {
+	if len(s) <= maxErrorText {
+		return s
+	}
+	return strings.ToValidUTF8(s[:maxErrorText], "") + "..."
 }
 
 func parseRetryAfter(v string) time.Duration {

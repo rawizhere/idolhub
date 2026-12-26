@@ -3,9 +3,11 @@ package library
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"idolhub/internal/download"
 )
@@ -17,21 +19,51 @@ func QuarantineIncomplete(thumbsDir string, guard Guard) ([]Target, error) {
 	marker := filepath.Join(Root, integrityMarker)
 	if _, err := os.Stat(marker); err == nil {
 		return nil, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if err := os.MkdirAll(Root, 0755); err != nil {
+		return nil, err
 	}
 
 	suspects := map[Target][]string{}
 	checked, flagged := 0, 0
-	for _, t := range allAccounts(thumbsDir) {
-		for _, name := range t.Names() {
-			checked++
-			if err := download.CheckComplete(t.Path(name)); errors.Is(err, download.ErrIncomplete) {
-				flagged++
-				suspects[t] = append(suspects[t], name)
-				if flagged <= 10 {
-					slog.Warn("Incomplete media file", "user", t.Username, "platform", t.Platform, "file", name, "reason", err)
-				}
-			}
+	err := filepath.WalkDir(Root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
+		if path == Root {
+			return nil
+		}
+		parts := strings.Split(strings.TrimPrefix(path, Root+"/"), "/")
+		if d.IsDir() {
+			if len(parts) > 2 || !ValidUsername(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if len(parts) != 3 || !VisibleName(d.Name()) || !d.Type().IsRegular() {
+			return nil
+		}
+		t, err := Open(parts[0], parts[1], thumbsDir)
+		if err != nil {
+			return err
+		}
+		name := d.Name()
+		checked++
+		if err := download.CheckComplete(t.Path(name)); errors.Is(err, download.ErrIncomplete) {
+			flagged++
+			suspects[t] = append(suspects[t], name)
+			if flagged <= 10 {
+				slog.Warn("Incomplete media file", "user", t.Username, "platform", t.Platform, "file", name, "reason", err)
+			}
+		} else if err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if limit := max(50, checked/20); flagged > limit {
 		return nil, fmt.Errorf("integrity check flagged %d of %d files (limit %d); nothing moved, see the first ones in the log", flagged, checked, limit)
@@ -40,10 +72,11 @@ func QuarantineIncomplete(thumbsDir string, guard Guard) ([]Target, error) {
 	var affected []Target
 	for t, names := range suspects {
 		err := guard(t.Platform, t.Username, func() error {
-			if t.quarantine(names) {
+			moved, err := t.quarantine(names)
+			if moved {
 				affected = append(affected, t)
 			}
-			return nil
+			return err
 		})
 		if err != nil {
 			return affected, err
@@ -56,22 +89,27 @@ func QuarantineIncomplete(thumbsDir string, guard Guard) ([]Target, error) {
 	return affected, nil
 }
 
-func (t Target) quarantine(names []string) bool {
-	log := slog.With("user", t.Username, "platform", t.Platform)
-	var moved []string
+func (t Target) quarantine(names []string) (bool, error) {
+	moved := false
+	// Remove archive entries first so an interrupted migration can retry every move.
+	var bad []string
 	for _, name := range names {
-		if !errors.Is(download.CheckComplete(t.Path(name)), download.ErrIncomplete) {
-			continue
+		err := download.CheckComplete(t.Path(name))
+		if errors.Is(err, download.ErrIncomplete) {
+			bad = append(bad, name)
+		} else if err != nil {
+			return false, err
 		}
+	}
+	if err := t.forget(bad); err != nil {
+		return false, err
+	}
+	for _, name := range bad {
 		if err := t.setAside(quarantineDir, name); err != nil {
-			log.Warn("Failed to quarantine incomplete media", "file", name, "error", err)
-			continue
+			return moved, err
 		}
-		log.Warn("Quarantined incomplete media file; it will be downloaded again", "file", name)
-		moved = append(moved, name)
+		moved = true
+		slog.Warn("Quarantined incomplete media file", "user", t.Username, "platform", t.Platform, "file", name)
 	}
-	if err := t.forget(moved); err != nil {
-		log.Warn("Failed to update the download archive", "error", err)
-	}
-	return len(moved) > 0
+	return moved, nil
 }

@@ -18,25 +18,8 @@ type igFetcher interface {
 	resolveUserID(ctx context.Context, username string) (string, error)
 }
 
-// resolveUserIDShared resolves the numeric user id: topsearch first, then web_profile_info. Works over any fetcher.
+// resolveUserIDShared resolves the numeric user id via web_profile_info. Works over any fetcher.
 func resolveUserIDShared(ctx context.Context, f igFetcher, username string) (string, error) {
-	if id, err := f.doGet(ctx, fmt.Sprintf("https://www.instagram.com/api/v1/web/search/topsearch/?query=%s", url.PathEscape(username)), username); err == nil {
-		var search struct {
-			Users []struct {
-				User struct {
-					ID       string `json:"pk"`
-					Username string `json:"username"`
-				} `json:"user"`
-			} `json:"users"`
-		}
-		if json.Unmarshal(id, &search) == nil {
-			for _, u := range search.Users {
-				if strings.EqualFold(u.User.Username, username) {
-					return u.User.ID, nil
-				}
-			}
-		}
-	}
 	profile, err := f.doGet(ctx, fmt.Sprintf("https://www.instagram.com/api/v1/users/web_profile_info/?username=%s", url.PathEscape(username)), username)
 	if err != nil {
 		// transport-level failure (sidecar down, network): report as-is, not as auth expiry
@@ -97,53 +80,35 @@ func (b *igBrowserClient) doGet(ctx context.Context, apiURL, username string) ([
 }
 
 func (b *igBrowserClient) doGraphQL(ctx context.Context, username, userID, after string, count int) ([]byte, error) {
-	send := func() ([]byte, error) {
+	profileURL := "https://www.instagram.com/" + username + "/"
+	send := func(navigate string) ([]byte, error) {
 		form := buildGraphQLForm(username, userID, after, count, b.ownID, defaultIGGraphQLDocID)
 		form.Set("fb_dtsg", "")
-		body := form.Encode()
-		// Navigate to the profile first: the page's own JS fires the same graphql operation, and the sidecar harvests the fresh doc_id / fb_dtsg / asbd-id / www-claim from it before we send ours.
-		res, err := b.sc.Fetch(ctx, "https://www.instagram.com/api/graphql", "POST", body,
-			"https://www.instagram.com/"+username+"/")
+		res, err := b.sc.Fetch(ctx, "https://www.instagram.com/api/graphql", "POST", form.Encode(), navigate)
 		if err != nil {
 			return nil, err
 		}
 		return handleBrowserStatus(res, "graphql")
 	}
-	out, err := send()
+	nav := ""
+	if after == "" {
+		nav = profileURL
+	}
+	out, err := send(nav)
 	if !errors.Is(err, ErrAuthExpired) {
 		return out, err
 	}
-	// Instagram rotates fb_dtsg / doc_id with page loads; the next navigation re-harvests them, so retry once.
-	return send()
+	// Navigate to the profile on stale-identity retry so the sidecar re-harvests fb_dtsg/doc_id.
+	return send(profileURL)
 }
 
 // handleBrowserStatus maps page fetch statuses to scraper errors.
 func handleBrowserStatus(res *igbrowser.FetchResult, what string) ([]byte, error) {
-	// surface instagram's own failure message ("useragent mismatch", "Please wait...") — the bare status hides the cause
-	reason := func() string {
-		var msg struct {
-			Message string `json:"message"`
-		}
-		if json.Unmarshal([]byte(res.Body), &msg) == nil && msg.Message != "" {
-			return ": " + msg.Message
-		}
-		return ""
+	body := []byte(res.Body)
+	if err := classifyIGStatus(res.Status, body, what); err != nil {
+		return nil, err
 	}
-	switch {
-	case res.Status == 200:
-		trimmed := strings.TrimSpace(res.Body)
-		// "for (;;);{"__ar":1,...}" is the legacy envelope instagram serves for stale fb_dtsg/doc_id or a rejected session
-		if strings.HasPrefix(trimmed, "<") || strings.HasPrefix(trimmed, "for (;;);") {
-			return nil, fmt.Errorf("%w: %s returned a non-JSON response (stale request identity or session rejected)", ErrAuthExpired, what)
-		}
-		return []byte(res.Body), nil
-	case res.Status == 429 || (res.Status == 401 || res.Status == 403) && isRateLimitBody(res.Body):
-		return nil, fmt.Errorf("%w: %s returned %d%s", ErrRateLimited, what, res.Status, reason())
-	case res.Status == 401 || res.Status == 403 || (res.Status >= 300 && res.Status < 400):
-		return nil, fmt.Errorf("%w: %s returned %d%s", ErrAuthExpired, what, res.Status, reason())
-	default:
-		return nil, fmt.Errorf("instagram %s returned status %d%s", what, res.Status, reason())
-	}
+	return body, nil
 }
 
 var profilePagePK = regexp.MustCompile(`profilePage_([0-9]+)`)

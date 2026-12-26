@@ -26,8 +26,13 @@ const removals = new Set();
 
 /* ---------- tabs ---------- */
 
-function showTab(tab) {
-  document.querySelectorAll("#settings-tabs [role=tab]").forEach(b => b.setAttribute("aria-selected", b.dataset.tab === tab ? "true" : "false"));
+function showTab(tab, focusTab = false) {
+  document.querySelectorAll("#settings-tabs [role=tab]").forEach(b => {
+    const on = b.dataset.tab === tab;
+    b.setAttribute("aria-selected", on ? "true" : "false");
+    b.tabIndex = on ? 0 : -1;
+    if (on && focusTab) b.focus();
+  });
   dialog().querySelectorAll("[data-panel]").forEach(p => {
     const on = p.dataset.panel === tab;
     p.classList.toggle("hidden", !on);
@@ -379,9 +384,32 @@ onClick({
 });
 
 const form = $("settings-form");
+let validateTimer = 0;
+function scheduleSyncFooter(e) {
+  renderIntervalPresets();
+  if (e?.target?.tagName === "TEXTAREA") {
+    clearTimeout(validateTimer);
+    validateTimer = setTimeout(syncFooter, 150);
+    return;
+  }
+  syncFooter();
+}
 form.addEventListener("submit", saveSettings);
-form.addEventListener("input", () => { renderIntervalPresets(); syncFooter(); });
+form.addEventListener("input", scheduleSyncFooter);
 form.addEventListener("change", () => { renderQuiet(); syncFooter(); });
+$("settings-tabs").addEventListener("keydown", (e) => {
+  const tabs = [...$("settings-tabs").querySelectorAll('[role="tab"]')];
+  const idx = tabs.indexOf(e.target);
+  if (idx < 0) return;
+  let next = -1;
+  if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+  else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+  else if (e.key === "Home") next = 0;
+  else if (e.key === "End") next = tabs.length - 1;
+  if (next < 0) return;
+  e.preventDefault();
+  showTab(tabs[next].dataset.tab, true);
+});
 $("import-file").addEventListener("change", (e) => { if (e.target.files[0]) doImport(e.target.files[0]); });
 
 // Esc, the backdrop and the close button all arrive as "cancel"; hold it while edits are unsaved

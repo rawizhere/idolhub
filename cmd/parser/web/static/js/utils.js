@@ -124,14 +124,16 @@ export function requestClose(d) {
   if (d.dispatchEvent(new Event("cancel", { cancelable: true }))) d.close("cancel");
 }
 
-document.addEventListener("click", (e) => {
-  // a click whose target is the dialog element itself landed on the ::backdrop
-  if (e.target instanceof HTMLDialogElement && e.target.open) {
-    const r = e.target.getBoundingClientRect();
-    const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
-    if (!inside) requestClose(e.target);
-  }
-});
+if (!("closedBy" in HTMLDialogElement.prototype)) {
+  document.addEventListener("click", (e) => {
+    // a click whose target is the dialog element itself landed on the ::backdrop
+    if (e.target instanceof HTMLDialogElement && e.target.open) {
+      const r = e.target.getBoundingClientRect();
+      const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      if (!inside) requestClose(e.target);
+    }
+  });
+}
 
 onClick({ "close-dialog": (el) => requestClose(el.closest("dialog")) });
 

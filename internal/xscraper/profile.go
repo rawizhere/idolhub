@@ -60,11 +60,18 @@ func parseProfile(body []byte) (Profile, error) {
 				} `json:"result"`
 			} `json:"user"`
 		} `json:"data"`
+		Errors gqlErrors `json:"errors"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return Profile{}, fmt.Errorf("parse x profile: %w", err)
 	}
+	if err := resp.Errors.sessionErr(); err != nil {
+		return Profile{}, err
+	}
 	r := resp.Data.User.Result
+	if r.RestID == "" && len(resp.Errors) > 0 && !resp.Errors.userMissing() {
+		return Profile{}, resp.Errors.err()
+	}
 	if r.RestID == "" || r.Typename == "UserUnavailable" {
 		return Profile{}, ErrNotFound
 	}

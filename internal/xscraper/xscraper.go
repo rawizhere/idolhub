@@ -9,11 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	mrand "math/rand"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -37,33 +37,63 @@ var defaultQueryIDs = map[string]string{
 
 // Scraper fetches user timelines from the x.com frontend GraphQL API.
 type Scraper struct {
-	client      *xClient
-	limiter     *rate.Limiter
-	queryIDs    map[string]string
-	features    map[string]any
+	client  *xClient
+	limiter *rate.Limiter
+	// features is the URL-escaped features parameter
+	features string
+
+	// queryIDs points to a map that is never changed after it is stored
+	queryIDs atomic.Pointer[map[string]string]
+	harvest  func(context.Context) (map[string]string, error)
+	// harvestSlot serializes harvests and guards lastHarvest; a channel lets waiters give up on ctx
+	harvestSlot chan struct{}
 	lastHarvest time.Time
 }
 
-// xSharedMu guards the process-level twitter scraper. Like the instagram client, it is reused across targets and sync windows so the account keeps one stable client identity; it is rebuilt only when credentials change.
-var (
-	xSharedMu  sync.Mutex
-	xShared    *Scraper
-	xSharedKey string
-)
+// maxShared bounds the shared scrapers; cookie re-exports leave unused ones behind.
+const maxShared = 16
+
+// shared holds one scraper per cookie export. Targets and sync windows reuse it, so each X account keeps one stable
+// client identity and one rate limiter.
+var shared = scraperCache{entries: map[string]*sharedScraper{}}
+
+type scraperCache struct {
+	mu      sync.Mutex
+	entries map[string]*sharedScraper
+}
+
+type sharedScraper struct {
+	*Scraper
+	used time.Time
+}
 
 // New creates a scraper bound to an x.com cookie export. Repeated calls with the same export return the shared instance.
 func New(cookies string) (*Scraper, error) {
+	return shared.get(cookies)
+}
+
+func (c *scraperCache) get(cookies string) (*Scraper, error) {
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(cookies)))
-	xSharedMu.Lock()
-	defer xSharedMu.Unlock()
-	if xShared != nil && xSharedKey == key {
-		return xShared, nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.entries[key]; e != nil {
+		e.used = time.Now()
+		return e.Scraper, nil
 	}
 	s, err := newScraper(cookies)
 	if err != nil {
 		return nil, err
 	}
-	xShared, xSharedKey = s, key
+	if len(c.entries) >= maxShared {
+		oldest := ""
+		for k, e := range c.entries {
+			if oldest == "" || e.used.Before(c.entries[oldest].used) {
+				oldest = k
+			}
+		}
+		delete(c.entries, oldest)
+	}
+	c.entries[key] = &sharedScraper{Scraper: s, used: time.Now()}
 	return s, nil
 }
 
@@ -80,12 +110,19 @@ func newScraper(cookies string) (*Scraper, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Scraper{
-		client:   client,
-		limiter:  rate.NewLimiter(rate.Every(5*time.Second), 1),
-		queryIDs: maps.Clone(defaultQueryIDs),
-		features: timelineFeatures(),
-	}, nil
+	features, err := json.Marshal(timelineFeatures())
+	if err != nil {
+		return nil, err
+	}
+	s := &Scraper{
+		client:      client,
+		limiter:     rate.NewLimiter(rate.Every(5*time.Second), 1),
+		features:    url.QueryEscape(string(features)),
+		harvest:     harvestQueryIDs,
+		harvestSlot: make(chan struct{}, 1),
+	}
+	s.queryIDs.Store(&defaultQueryIDs)
+	return s, nil
 }
 
 // TweetResult is one item of a timeline channel.
@@ -94,57 +131,46 @@ type TweetResult struct {
 	Error error
 }
 
-func (s *Scraper) timeline(ctx context.Context, op string, vars map[string]any, max int, referer string) <-chan *TweetResult {
-	ch := make(chan *TweetResult)
-	go func() {
-		defer close(ch)
-		cursor := ""
-		sent := 0
-		for sent < max {
-			select {
-			case <-ctx.Done():
-				ch <- &TweetResult{Error: ctx.Err()}
-				return
-			default:
-			}
-			if cursor != "" {
-				vars["cursor"] = cursor
-			}
-			tweets, next, err := s.doTimelinePage(ctx, op, vars, referer)
-			if err != nil {
-				ch <- &TweetResult{Error: err}
-				return
-			}
-			if len(tweets) == 0 {
-				return
-			}
-			for i := range tweets {
-				if sent >= max {
-					return
-				}
-				select {
-				case ch <- &TweetResult{Tweet: *tweets[i]}:
-					sent++
-				case <-ctx.Done():
-					ch <- &TweetResult{Error: ctx.Err()}
-					return
-				}
-			}
-			cursor = next
-			if cursor == "" {
-				return
-			}
+// send delivers r unless ctx ends first, so a reader that cancels and walks away never blocks the sender.
+func send(ctx context.Context, ch chan<- *TweetResult, r *TweetResult) bool {
+	select {
+	case ch <- r:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Scraper) timeline(ctx context.Context, ch chan<- *TweetResult, op string, vars map[string]any, max int, referer string) {
+	for sent := 0; sent < max; {
+		tweets, next, err := s.doTimelinePage(ctx, op, vars, referer)
+		if err != nil {
+			send(ctx, ch, &TweetResult{Error: err})
+			return
 		}
-	}()
-	return ch
+		if len(tweets) == 0 {
+			return
+		}
+		for _, tw := range tweets {
+			if sent >= max || !send(ctx, ch, &TweetResult{Tweet: *tw}) {
+				return
+			}
+			sent++
+		}
+		if next == "" {
+			return
+		}
+		vars["cursor"] = next
+	}
 }
 
 // GetTweets returns own tweets of a user, oldest pagination handled by cursor.
+// When ctx is cancelled the channel can close without an error, so check ctx.Err() before trusting a complete result.
 func (s *Scraper) GetTweets(ctx context.Context, screenName string, max int) <-chan *TweetResult {
 	return s.userTimeline(ctx, opUserTweets, screenName, max)
 }
 
-// GetMediaTweets returns tweets with media attached.
+// GetMediaTweets returns tweets with media attached. It treats cancellation like GetTweets.
 func (s *Scraper) GetMediaTweets(ctx context.Context, screenName string, max int) <-chan *TweetResult {
 	return s.userTimeline(ctx, opUserMedia, screenName, max)
 }
@@ -157,7 +183,7 @@ func (s *Scraper) userTimeline(ctx context.Context, op, screenName string, max i
 		defer close(ch)
 		uid, err := s.userID(ctx, screenName, referer)
 		if err != nil {
-			ch <- &TweetResult{Error: err}
+			send(ctx, ch, &TweetResult{Error: err})
 			return
 		}
 		vars := map[string]any{
@@ -176,12 +202,7 @@ func (s *Scraper) userTimeline(ctx context.Context, op, screenName string, max i
 			vars["withCommunity"] = true
 			vars["withQuickPromoteEligibilityTweetFields"] = false
 		}
-		for r := range s.timeline(ctx, op, vars, max, referer) {
-			ch <- r
-			if r.Error != nil {
-				return
-			}
-		}
+		s.timeline(ctx, ch, op, vars, max, referer)
 	}()
 	return ch
 }
@@ -198,36 +219,53 @@ func (s *Scraper) userID(ctx context.Context, screenName, referer string) (strin
 const maxRateLimitRetries = 5
 
 func (s *Scraper) doGet(ctx context.Context, op string, vars map[string]any, referer string) ([]byte, error) {
-	body, err := s.doGetOnce(ctx, op, vars, referer)
-	// Deploy rotated the hashes: re-harvest once and retry.
-	if err != nil && isUnknownQueryErr(err) && s.harvestDue() {
-		if herr := s.refreshQueryIDs(ctx); herr == nil {
-			body, err = s.doGetOnce(ctx, op, vars, referer)
-		} else {
-			slog.Warn("Twitter queryId harvest failed", "operation", op, "error", herr)
-		}
+	qid := s.queryID(op)
+	body, err := s.doGetOnce(ctx, op, qid, vars, referer)
+	if !isUnknownQueryErr(err) {
+		return body, err
 	}
-	return body, err
+	// Deploy rotated the hashes: re-harvest once and retry.
+	refreshed, herr := s.refreshQueryIDs(ctx, op, qid)
+	if herr != nil {
+		slog.Warn("Twitter queryId harvest failed", "operation", op, "error", herr)
+	}
+	if !refreshed {
+		return nil, err
+	}
+	return s.doGetOnce(ctx, op, s.queryID(op), vars, referer)
 }
 
-func (s *Scraper) doGetOnce(ctx context.Context, op string, vars map[string]any, referer string) ([]byte, error) {
+func (s *Scraper) doGetOnce(ctx context.Context, op, qid string, vars map[string]any, referer string) ([]byte, error) {
+	if qid == "" {
+		return nil, fmt.Errorf("no queryId known for operation %s", op)
+	}
 	if err := s.limiter.Wait(ctx); err != nil {
 		return nil, err
 	}
 	// Random extra pause, heavy-tailed: a thin uniform band reads as automation.
+	pause := time.Duration(mrand.Int63n(2500)) * time.Millisecond
 	if mrand.Intn(10) == 0 {
-		time.Sleep(time.Duration(8+mrand.Int63n(18)) * time.Second)
-	} else {
-		time.Sleep(time.Duration(mrand.Int63n(2500)) * time.Millisecond)
+		pause = time.Duration(8+mrand.Int63n(18)) * time.Second
 	}
-	qid := s.queryIDs[op]
-	if qid == "" {
-		return nil, fmt.Errorf("no queryId known for operation %s", op)
+	if err := sleep(ctx, pause); err != nil {
+		return nil, err
 	}
-	varsJSON, _ := json.Marshal(vars)
-	featsJSON, _ := json.Marshal(s.features)
-	u := gqlURL + "/" + qid + "/" + op + "?variables=" + url.QueryEscape(string(varsJSON)) + "&features=" + url.QueryEscape(string(featsJSON))
+	varsJSON, err := json.Marshal(vars)
+	if err != nil {
+		return nil, err
+	}
+	u := gqlURL + "/" + qid + "/" + op + "?variables=" + url.QueryEscape(string(varsJSON)) + "&features=" + s.features
 	return s.client.get(ctx, u, referer)
+}
+
+// sleep waits for d or returns ctx's error as soon as ctx ends.
+func sleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
 }
 
 // isUnknownQueryErr reports whether X rejected the queryId hash.
@@ -251,7 +289,7 @@ func (s *Scraper) doTimelinePage(ctx context.Context, op string, vars map[string
 			}
 			err = parseErr
 		}
-		if errors.Is(err, ErrAuthExpired) {
+		if errors.Is(err, ErrAuthExpired) || ctx.Err() != nil {
 			return nil, "", err
 		}
 		var rle *RateLimitError
@@ -270,10 +308,8 @@ func (s *Scraper) doTimelinePage(ctx context.Context, op string, vars map[string
 			backoff *= 2
 		}
 		slog.Warn("x.com page fetch failed, backing off", "operation", op, "attempt", attempt+1, "wait", wait, "error", err)
-		select {
-		case <-ctx.Done():
-			return nil, "", ctx.Err()
-		case <-time.After(wait):
+		if err := sleep(ctx, wait); err != nil {
+			return nil, "", err
 		}
 	}
 }

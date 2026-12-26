@@ -71,39 +71,60 @@ func anonGet(ctx context.Context, client tls_client.HttpClient, rawURL string) (
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
 
-// refreshQueryIDs fetches the x.com bundle and updates the queryId table.
-func (s *Scraper) refreshQueryIDs(ctx context.Context) error {
+// harvestQueryIDs reads the current queryId table from the x.com bundle.
+func harvestQueryIDs(ctx context.Context) (map[string]string, error) {
 	client, err := newAnonClient()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	home, err := anonGet(ctx, client, homeURL)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	m := mainBundleRe.FindSubmatch(home)
 	if m == nil {
-		return errNoBundle
+		return nil, errNoBundle
 	}
 	bundle, err := anonGet(ctx, client, string(m[1]))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ops := parseQueryIDs(bundle)
 	if len(ops) == 0 {
-		return errNoBundle
+		return nil, errNoBundle
 	}
-	// Merge: keep the previous hash for ops the bundle does not mention.
-	maps.Copy(s.queryIDs, ops)
-	s.lastHarvest = time.Now()
-	slog.Info("Refreshed Twitter queryIds from x.com bundle", "operations", len(ops))
-	return nil
+	return ops, nil
 }
 
-// harvestDue reports whether a runtime refresh is worth trying now.
-func (s *Scraper) harvestDue() bool {
-	return s.lastHarvest.IsZero() || time.Since(s.lastHarvest) > bundleTTL
+// refreshQueryIDs replaces the queryId table after X rejected the id `rejected` for op. One caller harvests at a time;
+// callers that waited for it reuse the new table. It reports whether op has a new id to retry with.
+func (s *Scraper) refreshQueryIDs(ctx context.Context, op, rejected string) (bool, error) {
+	select {
+	case s.harvestSlot <- struct{}{}:
+		defer func() { <-s.harvestSlot }()
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	if s.queryID(op) != rejected {
+		return true, nil
+	}
+	if !s.lastHarvest.IsZero() && time.Since(s.lastHarvest) <= bundleTTL {
+		return false, nil
+	}
+	ops, err := s.harvest(ctx)
+	if err != nil {
+		return false, err
+	}
+	// Merge: keep the previous hash for ops the bundle does not mention.
+	next := maps.Clone(*s.queryIDs.Load())
+	maps.Copy(next, ops)
+	s.queryIDs.Store(&next)
+	s.lastHarvest = time.Now()
+	slog.Info("Refreshed Twitter queryIds from x.com bundle", "operations", len(ops))
+	return next[op] != rejected, nil
 }
+
+func (s *Scraper) queryID(op string) string { return (*s.queryIDs.Load())[op] }
 
 type statusError int
 

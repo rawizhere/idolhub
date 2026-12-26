@@ -1,6 +1,7 @@
 package download
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -84,6 +86,14 @@ func File(ctx context.Context, client *http.Client, rawURL, dstPath string, o Fi
 		if info, err := tmp.Stat(); err == nil && info.Size() != resp.ContentLength {
 			return false, fmt.Errorf("short body: got %d of %d bytes", info.Size(), resp.ContentLength)
 		}
+	}
+	var head [512]byte
+	n, err := tmp.ReadAt(head[:], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	if n == 0 || strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") || strings.HasPrefix(http.DetectContentType(bytes.TrimPrefix(head[:n], []byte{0xef, 0xbb, 0xbf})), "text/html") {
+		return false, fmt.Errorf("%w: empty or HTML response", ErrIncomplete)
 	}
 	if err := tmp.Close(); err != nil {
 		return false, err

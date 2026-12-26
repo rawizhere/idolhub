@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 )
 
 // sseHub fans dashboard events out to every open EventSource stream.
@@ -26,10 +27,6 @@ func (h *sseHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
-	// the client treats "hello" as the moment the stream is live and reloads the full state
-	_, _ = fmt.Fprint(w, "event: hello\ndata: {}\n\n")
-	flusher.Flush()
-
 	ch := make(chan []byte, 256)
 	h.mu.Lock()
 	if h.closed {
@@ -44,13 +41,27 @@ func (h *sseHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.mu.Unlock()
 	}()
 
+	// the client treats "hello" as the moment the stream is live and reloads the full state
+	_, _ = fmt.Fprint(w, "event: hello\ndata: {}\n\n")
+	flusher.Flush()
+
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-h.done:
 			return
-		case data := <-ch:
+		case <-ticker.C:
+			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case data, ok := <-ch:
+			if !ok {
+				return
+			}
 			if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
 				return
 			}
@@ -59,7 +70,7 @@ func (h *sseHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// publish never blocks: a client too slow to drain its buffer misses events and catches up on its next full reload.
+// publish never blocks: overflow forces EventSource to reconnect and reload on hello.
 func (h *sseHub) publish(data []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -67,6 +78,8 @@ func (h *sseHub) publish(data []byte) {
 		select {
 		case ch <- data:
 		default:
+			delete(h.clients, ch)
+			close(ch)
 		}
 	}
 }

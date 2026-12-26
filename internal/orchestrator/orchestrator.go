@@ -88,6 +88,10 @@ type Orchestrator struct {
 	stop      context.CancelFunc
 	wg        sync.WaitGroup
 
+	writeMu    sync.Mutex
+	writes     []func()
+	wake       chan struct{}
+	nextSync   time.Time
 	mu         sync.RWMutex
 	open       bool
 	renames    int
@@ -122,7 +126,8 @@ func New(mediaIndex *gallery.Index, st *store.Store, scrape ScrapeFunc) *Orchest
 		held:       make(map[string]bool),
 		targets:    make(map[string]*target),
 		running:    make(map[string]*target),
-		blockUntil: make(map[string]time.Time),
+		blockUntil: loadBlocks(st.Settings),
+		wake:       make(chan struct{}, 1),
 		fullResync: loadFullResync(st.Settings),
 		lastSync:   time.Now(),
 	}
@@ -146,7 +151,7 @@ func (o *Orchestrator) Shutdown(ctx context.Context) {
 	for _, t := range o.running {
 		t.cancel()
 	}
-	o.mu.Unlock()
+	o.unlockAndPersist()
 
 	done := make(chan struct{})
 	go func() {
@@ -164,7 +169,7 @@ func (o *Orchestrator) Shutdown(ctx context.Context) {
 // Open lets syncs start. Call it once, after the startup migrations.
 func (o *Orchestrator) Open() {
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	defer o.unlockAndPersist()
 	o.open = true
 	o.syncTargetsLocked()
 }
@@ -172,7 +177,7 @@ func (o *Orchestrator) Open() {
 // SyncTargets makes the configured accounts the known targets. Syncs of removed ones are cancelled.
 func (o *Orchestrator) SyncTargets() {
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	defer o.unlockAndPersist()
 	o.syncTargetsLocked()
 }
 
@@ -187,10 +192,7 @@ func (o *Orchestrator) syncTargetsLocked() {
 		if _, exists := o.targets[key]; exists {
 			continue
 		}
-		info, err := o.accounts.GetSyncInfo(context.Background(), acc.Platform, acc.Username)
-		if err != nil {
-			slog.Warn("Failed to load sync info", "user", acc.Username, "platform", acc.Platform, "error", err)
-		}
+		info := store.SyncInfo{Time: acc.LastSyncTime, Status: acc.LastSyncStatus}
 		t := &target{watermark: info.Time, TaskProgress: TaskProgress{
 			Username: acc.Username, Platform: acc.Platform, Status: info.Status, Logs: []TaskLog{}, UpdatedAt: info.Time,
 		}}
@@ -224,8 +226,29 @@ func (o *Orchestrator) setStatusLocked(t *target, status string, pct int) {
 }
 
 func (o *Orchestrator) persistLocked(t *target) {
-	if err := o.accounts.SetSyncInfo(context.Background(), t.Platform, t.Username, t.Status, t.watermark); err != nil {
-		slog.Warn("Failed to persist sync info", "user", t.Username, "platform", t.Platform, "error", err)
+	platform, user, status, at := t.Platform, t.Username, t.Status, t.watermark
+	o.writes = append(o.writes, func() {
+		if err := o.accounts.SetSyncInfo(context.Background(), platform, user, status, at); err != nil {
+			slog.Warn("Failed to persist sync info", "user", user, "platform", platform, "error", err)
+		}
+	})
+}
+
+// Capture immutable writes under mu and drain them in transition order outside it.
+func (o *Orchestrator) unlockAndPersist() {
+	pending := len(o.writes) > 0
+	o.mu.Unlock()
+	if !pending {
+		return
+	}
+	o.writeMu.Lock()
+	defer o.writeMu.Unlock()
+	o.mu.Lock()
+	writes := o.writes
+	o.writes = nil
+	o.mu.Unlock()
+	for _, write := range writes {
+		write()
 	}
 }
 
@@ -252,7 +275,7 @@ func (o *Orchestrator) WhileIdle(platform, username string, fn func() error) err
 	o.mu.Unlock()
 	defer func() {
 		o.mu.Lock()
-		defer o.mu.Unlock()
+		defer o.unlockAndPersist()
 		delete(o.held, key)
 		o.dispatchLocked()
 	}()
@@ -279,7 +302,7 @@ func (o *Orchestrator) WhenIdle(ctx context.Context, platform, username string, 
 
 func (o *Orchestrator) ResetTarget(platform, username string) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	defer o.unlockAndPersist()
 	if t, ok := o.targets[taskKey(platform, username)]; ok {
 		t.watermark, t.UpdatedAt = time.Time{}, time.Time{}
 		t.NewCount, t.backfilled = 0, false
@@ -301,7 +324,7 @@ func (o *Orchestrator) Rename(platform, from, to string, move func() error) erro
 		err := move()
 
 		o.mu.Lock()
-		defer o.mu.Unlock()
+		defer o.unlockAndPersist()
 		if err == nil {
 			o.renameLocked(platform, from, to)
 		}
@@ -327,6 +350,7 @@ func (o *Orchestrator) renameLocked(platform, from, to string) {
 	if until, ok := o.blockUntil[oldKey]; ok {
 		delete(o.blockUntil, oldKey)
 		o.blockUntil[newKey] = until
+		o.saveBlocksLocked()
 	}
 	if o.fullResync[oldKey] {
 		delete(o.fullResync, oldKey)
@@ -343,6 +367,7 @@ func (o *Orchestrator) GetAllProgress(accounts []config.Account) []TaskProgress 
 		result[i] = TaskProgress{Username: acc.Username, Platform: acc.Platform, Status: statusIdle, Logs: []TaskLog{}, UpdatedAt: acc.LastSyncTime}
 		if t, ok := o.targets[taskKey(acc.Platform, acc.Username)]; ok {
 			result[i] = t.TaskProgress
+			result[i].Logs = slices.Clone(t.Logs[max(0, len(t.Logs)-10):])
 		}
 		result[i].Paused = acc.Paused
 	}
@@ -390,21 +415,32 @@ func loadFullResync(st *store.SettingsStore) map[string]bool {
 	return out
 }
 
-func (o *Orchestrator) saveFullResyncLocked() {
+func (o *Orchestrator) saveFullResyncLocked() *error {
 	b, _ := json.Marshal(slices.Sorted(maps.Keys(o.fullResync)))
-	if err := o.settings.Set(context.Background(), fullResyncSetting, string(b)); err != nil {
-		slog.Warn("Failed to persist pending full resyncs", "error", err)
-	}
+	var result error
+	o.writes = append(o.writes, func() {
+		result = o.settings.Set(context.Background(), fullResyncSetting, string(b))
+		if result != nil {
+			slog.Warn("Failed to persist pending full resyncs", "error", result)
+		}
+	})
+	return &result
 }
 
-// RequestFullResync makes the next sync of a target a full one. The request survives restarts until a full sync succeeds.
+// RequestFullResync is the callback used by legacy file migrations.
 func (o *Orchestrator) RequestFullResync(platform, username string) {
+	_ = o.RequireFullResync(platform, username)
+}
+
+// RequireFullResync returns once the next full sync is durable.
+func (o *Orchestrator) RequireFullResync(platform, username string) error {
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	key := taskKey(platform, username)
 	if t := o.running[key]; t != nil {
 		t.resyncAgain = true
 	}
 	o.fullResync[key] = true
-	o.saveFullResyncLocked()
+	result := o.saveFullResyncLocked()
+	o.unlockAndPersist()
+	return *result
 }

@@ -87,7 +87,7 @@ func (t Target) migrateThumb(name string) thumbOutcome {
 	if !errors.Is(err, fs.ErrNotExist) {
 		log.Warn("Failed to copy a preview, generating it", "error", err)
 	}
-	if err := download.GenerateThumbnail(t.Path(name), dest); err != nil {
+	if err := t.RefreshThumbnail(name); err != nil {
 		log.Warn("Thumbnail generation failed during migration", "error", err)
 		return thumbFailed
 	}
@@ -95,7 +95,7 @@ func (t Target) migrateThumb(name string) thumbOutcome {
 }
 
 func copyFile(from, to string) error {
-	src, err := os.Open(from)
+	src, err := openRegular(from)
 	if err != nil {
 		return err
 	}
@@ -116,8 +116,8 @@ func copyFile(from, to string) error {
 }
 
 func filled(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Size() > 0
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
 
 // pruneMisplacedThumbs removes the empty directories left under <thumbs>/downloads after relocation. It only deletes empty dirs, and never touches the real media root even if thumbsDir points at its parent.

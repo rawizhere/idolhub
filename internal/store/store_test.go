@@ -413,3 +413,43 @@ func TestLegacyTokensMigration(t *testing.T) {
 		}
 	}
 }
+
+func TestPostListLimitsPostsBeforeJoiningMedia(t *testing.T) {
+	st := openTestStore(t)
+	for i, id := range []string{"old", "empty", "album"} {
+		p := Post{Platform: "twitter", Username: "alice", ExternalID: id, PostedAt: time.Unix(int64(i)+1, 0)}
+		if id != "empty" {
+			p.Media = []PostMedia{{URL: "b", Kind: "photo"}, {URL: "a", Kind: "video", File: "a.mp4"}}
+		}
+		if err := st.Posts.UpsertPost(t.Context(), p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	posts, err := st.Posts.ListByAccount(t.Context(), "twitter", "alice", 2)
+	if err != nil || len(posts) != 2 || len(posts[0].Media) != 2 || posts[0].Media[0].File != "a.mp4" || posts[1].ExternalID != "empty" || len(posts[1].Media) != 0 {
+		t.Fatalf("posts %+v, error %v", posts, err)
+	}
+}
+
+func TestAccountRemovalDeletesPostsAndRuns(t *testing.T) {
+	st := openTestStore(t)
+	ctx := t.Context()
+	if err := st.Accounts.ReplaceAll(ctx, []Account{{Platform: "twitter", Username: "alice"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Posts.UpsertPost(ctx, Post{Platform: "twitter", Username: "alice", ExternalID: "1", PostedAt: time.Unix(1, 0), Media: []PostMedia{{URL: "u", Kind: "photo", File: "a.jpg"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Runs.Add(ctx, Run{Platform: "twitter", Username: "alice", StartedAt: time.Unix(1, 0), FinishedAt: time.Unix(2, 0), Status: "completed"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Accounts.ReplaceAll(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := st.Posts.CountByAccount(ctx, "twitter", "alice"); err != nil || count != 0 {
+		t.Fatalf("posts remaining = %d, err = %v", count, err)
+	}
+	if runs, err := st.Runs.List(ctx, "twitter", "alice", 10); err != nil || len(runs) != 0 {
+		t.Fatalf("runs remaining = %d, err = %v", len(runs), err)
+	}
+}

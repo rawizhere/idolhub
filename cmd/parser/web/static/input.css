@@ -32,7 +32,7 @@
     --ui-scale: 1;
     --scrollbar-thumb: light-dark(#64748b, #71717a);
     --scrollbar-track: transparent;
-    font-size: calc(clamp(16px, 16px + (100vw - 1600px) * 0.00357, 24px) * var(--ui-scale));
+    font-size: calc(clamp(100%, 100% + (100vw - 1600px) * 0.00357, 150%) * var(--ui-scale));
 
     &:has(> head > meta[name="color-scheme"][content="dark"]) {
       color-scheme: dark;
@@ -109,7 +109,8 @@
   .modal {
     @apply bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100 border border-slate-200 dark:border-zinc-800 rounded-2xl p-6 w-[calc(100%-2rem)] shadow-2xl m-auto;
   }
-  .modal::backdrop { @apply bg-black/70 backdrop-blur-xs; }
+  .modal:modal { overscroll-behavior: contain; }
+  .modal::backdrop { @apply bg-black/70 backdrop-blur-xs; overflow: hidden; overscroll-behavior: contain; }
   .modal-title { @apply text-sm font-bold uppercase tracking-wider flex items-center gap-2; }
 }
 
@@ -147,13 +148,18 @@
   }
 }
 
-/* Gallery Grid Item */
+/* Gallery Grid Item: defer rendering only below the initial fold */
 .gallery-item {
   width: 100%;
+}
+.gallery-item:nth-child(n+13) {
   content-visibility: auto;
   contain-intrinsic-size: auto 11rem;
 }
-.post-card {
+.density-compact .gallery-item:nth-child(n+13) {
+  contain-intrinsic-size: auto 7rem;
+}
+.post-card:nth-child(n+4) {
   content-visibility: auto;
   contain-intrinsic-size: auto 20rem;
 }

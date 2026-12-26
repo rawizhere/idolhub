@@ -3,10 +3,8 @@ package scraper
 import (
 	"context"
 	"log/slog"
-	"maps"
 	"net/url"
 	"path"
-	"slices"
 	"strings"
 	"time"
 
@@ -16,14 +14,11 @@ import (
 
 var dateLen = len(datePrefix(time.Time{}))
 
-// MigrateInstagramVideoNames moves the Instagram library to media-id video names. For every stored post with a single
-// video, the file its post_media row points at (or, when that url was never downloaded, the newest CDN-token copy of
-// the post) is renamed <date>_<post id>.mp4 and the row follows; then every
-// CDN-token video that no row points at, but that shares its date with one a row does point at, is a re-download of
-// that post and moves to downloads/.duplicates. Carousels with several videos keep their names (unlinked rows are
-// pointed at the post's copies when the counts match) until a sync fetches
-// them under slide ids, after which the next run moves their old copies away. Safe to run on every start.
-// It returns the accounts whose files changed, for the gallery cache.
+func isIGLegacyVideo(rest string) bool {
+	return strings.HasSuffix(rest, ".mp4") && !igIDName.MatchString(rest)
+}
+
+// MigrateInstagramVideoNames moves the Instagram library to media-id video names and returns changed usernames.
 func MigrateInstagramVideoNames(ctx context.Context, posts *store.PostStore, thumbsDir string) []string {
 	var changed []string
 	for _, t := range library.Accounts("instagram", thumbsDir) {
@@ -41,10 +36,15 @@ func MigrateInstagramVideoNames(ctx context.Context, posts *store.PostStore, thu
 
 func migrateIgAccount(ctx context.Context, posts *store.PostStore, t library.Target) (fixed, moved int, err error) {
 	files := map[string]bool{}
+	legacyByPrefix := map[string][]string{}
 	for _, name := range t.Names() {
 		files[name] = true
+		if len(name) > dateLen && isIGLegacyVideo(name[dateLen:]) {
+			prefix := name[:dateLen]
+			legacyByPrefix[prefix] = append(legacyByPrefix[prefix], name)
+		}
 	}
-	rows, err := posts.ListByAccount(ctx, "instagram", t.Username, 100000)
+	rows, err := posts.ListByAccount(ctx, "instagram", t.Username, -1)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -64,10 +64,15 @@ func migrateIgAccount(ctx context.Context, posts *store.PostStore, t library.Tar
 			resolved[i] = igMediaFile(files, prefix, m)
 			allMissing = allMissing && resolved[i] == ""
 		}
-		// Rows whose rotated url was never fetched leave the post's older copies unlinked. Pair them up when nothing
-		// else can be meant: the newest copy for a lone video, one copy per row when the counts match.
-		if allMissing {
-			legacy := igLegacyVideos(t.Dir(), slices.Collect(maps.Keys(files)), prefix)
+		// Pair unlinked rows with legacy copies sharing the post timestamp when unambiguous.
+		if allMissing && len(legacyByPrefix[prefix]) > 0 {
+			var active []string
+			for _, cand := range legacyByPrefix[prefix] {
+				if files[cand] {
+					active = append(active, cand)
+				}
+			}
+			legacy := igLegacyVideos(t.Dir(), active, prefix)
 			switch {
 			case len(videos) == 1 && len(legacy) > 0:
 				resolved[0] = legacy[len(legacy)-1]
@@ -113,7 +118,7 @@ func migrateIgAccount(ctx context.Context, posts *store.PostStore, t library.Tar
 			continue
 		}
 		prefix := name[:dateLen]
-		if !twinDates[prefix] || len(igLegacyVideos(t.Dir(), []string{name}, prefix)) == 0 {
+		if !twinDates[prefix] || !isIGLegacyVideo(name[dateLen:]) {
 			continue
 		}
 		if err := t.SetDuplicateAside(name); err != nil {

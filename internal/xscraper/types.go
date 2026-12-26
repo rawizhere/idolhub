@@ -15,7 +15,6 @@ type Tweet struct {
 type gqlTimeline struct {
 	Timeline struct {
 		Instructions []struct {
-			Type        string  `json:"type"`
 			Entries     []entry `json:"entries"`
 			ModuleItems []item  `json:"moduleItems"`
 		} `json:"instructions"`
@@ -31,10 +30,7 @@ type gqlResponse struct {
 			} `json:"result"`
 		} `json:"user"`
 	} `json:"data"`
-	Errors []struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	} `json:"errors"`
+	Errors gqlErrors `json:"errors"`
 }
 
 type entry struct {
@@ -60,39 +56,24 @@ type item struct {
 	} `json:"item"`
 }
 
+type noteTweet struct {
+	NoteTweetResults struct {
+		Result struct {
+			Text string `json:"text"`
+		} `json:"result"`
+	} `json:"note_tweet_results"`
+}
+
 type result struct {
-	Typename  string      `json:"__typename"`
-	Legacy    legacyTweet `json:"legacy"`
-	NoteTweet struct {
-		NoteTweetResults struct {
-			Result struct {
-				Text string `json:"text"`
-			} `json:"result"`
-		} `json:"note_tweet_results"`
-	} `json:"note_tweet"`
-	Core struct {
-		UserResults struct {
-			Result struct {
-				Legacy struct {
-					ScreenName string `json:"screen_name"`
-				} `json:"legacy"`
-			} `json:"result"`
-		} `json:"user_results"`
-	} `json:"core"`
+	Typename              string      `json:"__typename"`
+	Legacy                legacyTweet `json:"legacy"`
+	NoteTweet             noteTweet   `json:"note_tweet"`
 	RetweetedStatusResult *struct {
 		Result *result `json:"result"`
 	} `json:"retweeted_status_result"`
 	Tweet struct {
-		Legacy legacyTweet `json:"legacy"`
-		Core   struct {
-			UserResults struct {
-				Result struct {
-					Legacy struct {
-						ScreenName string `json:"screen_name"`
-					} `json:"legacy"`
-				} `json:"result"`
-			} `json:"user_results"`
-		} `json:"core"`
+		Legacy    legacyTweet `json:"legacy"`
+		NoteTweet noteTweet   `json:"note_tweet"`
 	} `json:"tweet"`
 }
 

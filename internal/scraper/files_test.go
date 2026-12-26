@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -248,7 +250,7 @@ func TestInstagramUserLookupErrors(t *testing.T) {
 		if !errors.Is(err, c.want) {
 			t.Errorf("%s: err = %v, want %v", c.name, err, c.want)
 		}
-		if c.want != ErrAuthExpired && errors.Is(err, ErrAuthExpired) {
+		if !errors.Is(c.want, ErrAuthExpired) && errors.Is(err, ErrAuthExpired) {
 			t.Errorf("%s: err = %v must not blame the session", c.name, err)
 		}
 	}
@@ -283,5 +285,164 @@ func TestInstagramStatusErrors(t *testing.T) {
 	}
 	if err := igStatusErr(500, nil); errors.Is(err, ErrAuthExpired) || errors.Is(err, ErrRateLimited) {
 		t.Errorf("status 500: err = %v", err)
+	}
+}
+
+func TestInstagramDoesNotStopOnAllExistingAfterFailure(t *testing.T) {
+	var failPost4 atomic.Bool
+	failPost4.Store(true)
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "104_n.jpg") && failPost4.Load() {
+			http.Error(w, "upstream error", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("img-bytes"))
+	}))
+	defer cdn.Close()
+	files := testTarget(t, "instagram")
+
+	node := func(id int, ts int64) string {
+		return fmt.Sprintf(`{"node":{"pk":"%d","taken_at":%d,"media_type":1,"image_versions2":{"candidates":[{"url":"%s/v/%d_n.jpg","width":1,"height":1}]}}}`, id, ts, cdn.URL, id)
+	}
+	feed := `{"data":{"xdt_api__v1__feed__user_timeline_graphql_connection":{"edges":[` +
+		strings.Join([]string{
+			node(101, 1782205204),
+			node(102, 1782205203),
+			node(103, 1782205202),
+			node(104, 1782205201),
+		}, ",") + `]}}}`
+	session := fakeSidecar(t, func(url string) (int, string) {
+		if strings.Contains(url, "graphql") {
+			return 200, feed
+		}
+		return 200, `<html>profilePage_9</html>`
+	})
+
+	target := Target{Username: "u", Platform: "instagram", DownloadPhotos: true}
+	if err := Scrape(context.Background(), target, Options{Session: session, OnProgress: func(int) {}}); err == nil {
+		t.Fatal("first sync should fail when post 104 download fails")
+	}
+	if got := len(dirNames(t, files.Dir())); got != 3 {
+		t.Fatalf("after first sync: %d files on disk, want 3", got)
+	}
+
+	failPost4.Store(false)
+	if err := Scrape(context.Background(), target, Options{Session: session, OnProgress: func(int) {}}); err != nil {
+		t.Fatalf("second sync failed: %v", err)
+	}
+	if got := len(dirNames(t, files.Dir())); got != 4 {
+		t.Fatalf("after second sync: %d files on disk, want 4 (must not stop early on 3 existing posts)", got)
+	}
+}
+
+func TestInstagramUnknownFeedShapeReturnsError(t *testing.T) {
+	testTarget(t, "instagram")
+	session := fakeSidecar(t, func(url string) (int, string) {
+		if strings.Contains(url, "graphql") {
+			return 200, `{"data":{"renamed_feed_field":{"edges":[]}}}`
+		}
+		return 200, `<html>profilePage_9</html>`
+	})
+	err := Scrape(context.Background(), Target{Username: "u", Platform: "instagram", DownloadPhotos: true}, Options{Session: session, OnProgress: func(int) {}})
+	if err == nil {
+		t.Fatal("expected error for missing timeline feed field in HTTP 200 response")
+	}
+}
+
+func TestInstagramSavePostFailureReturnsError(t *testing.T) {
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("bytes")) }))
+	defer cdn.Close()
+	testTarget(t, "instagram")
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	feed := fmt.Sprintf(`{"data":{"xdt_api__v1__feed__user_timeline_graphql_connection":{"edges":[{"node":{"pk":"101","taken_at":1782205201,"media_type":1,"caption":{"text":"hi"},"image_versions2":{"candidates":[{"url":"%s/v/101_n.jpg","width":1,"height":1}]}}}]}}}`, cdn.URL)
+	session := fakeSidecar(t, func(url string) (int, string) {
+		if strings.Contains(url, "graphql") {
+			return 200, feed
+		}
+		return 200, `<html>profilePage_9</html>`
+	})
+
+	err = Scrape(context.Background(), Target{Username: "u", Platform: "instagram", SaveText: true, DownloadPhotos: true}, Options{
+		Session:    session,
+		Posts:      st.Posts,
+		OnProgress: func(int) {},
+	})
+	if err == nil {
+		t.Fatal("expected error when savePost fails so watermark does not advance")
+	}
+}
+
+func TestIGBrowserGraphQLNavigateOnlyPageOneOrRetry(t *testing.T) {
+	var navs []string
+	staleOnce := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Navigate string `json:"navigate"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		navs = append(navs, req.Navigate)
+		if len(navs) == 2 && staleOnce {
+			staleOnce = false
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "body": "for (;;);{}"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "body": `{"data":{}}`})
+	}))
+	defer srv.Close()
+
+	bc := newIGBrowserClient(srv.URL)
+	if _, err := bc.doGraphQL(context.Background(), "alice", "1", "", 12); err != nil {
+		t.Fatalf("page 1: %v", err)
+	}
+	if _, err := bc.doGraphQL(context.Background(), "alice", "1", "cursor1", 12); err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+	want := []string{
+		"https://www.instagram.com/alice/",
+		"",
+		"https://www.instagram.com/alice/",
+	}
+	if strings.Join(navs, "|") != strings.Join(want, "|") {
+		t.Errorf("navigates = %q, want %q", navs, want)
+	}
+}
+
+func TestIGClientConcurrentAccessAndBoundedCache(t *testing.T) {
+	igSharedClientMu.Lock()
+	igSharedClients = map[string]*igClient{}
+	igSharedClientOrder = nil
+	igSharedClientMu.Unlock()
+
+	var wg sync.WaitGroup
+	for i := range maxIGClients + 6 {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			cookie := fmt.Sprintf(".instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\ttok%d\n.instagram.com\tTRUE\t/\tTRUE\t0\tds_user_id\t%d\n", n, n)
+			c, err := getIGClient(cookie)
+			if err != nil {
+				t.Errorf("getIGClient(%d): %v", n, err)
+				return
+			}
+			c.setCSRF(fmt.Sprintf("csrf-%d", n))
+			c.setDocID(fmt.Sprintf("doc-%d", n), fmt.Sprintf("dtsg-%d", n))
+			_ = c.tryArmDocIDRefresh()
+			_, _, _, _ = c.sessionSnapshot()
+			c.resetDocIDRefresh()
+		}(i)
+	}
+	wg.Wait()
+
+	igSharedClientMu.Lock()
+	cacheLen := len(igSharedClients)
+	igSharedClientMu.Unlock()
+	if cacheLen > maxIGClients {
+		t.Errorf("cache size = %d, exceeds bound %d", cacheLen, maxIGClients)
 	}
 }

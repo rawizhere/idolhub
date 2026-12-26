@@ -34,8 +34,11 @@ func snowflakeToTime(tweetIDStr string) (time.Time, error) {
 	return time.UnixMilli((tweetID >> 22) + epoch).UTC(), nil
 }
 
-// twitterTimelineMax caps tweets read per sync. At ~8s per 50-tweet page this is about an hour, well inside the 2h task timeout; X itself stops serving user timelines after a few thousand tweets.
+// twitterTimelineMax caps tweets read per sync.
 const twitterTimelineMax = 20000
+
+// twitterOldStopThreshold is how many consecutive old tweets stop pagination so pinned tweets and reply threads are not cut short.
+const twitterOldStopThreshold = 5
 
 func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 	username := t.Username
@@ -67,6 +70,7 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 45 * time.Second
 	client := &http.Client{Transport: transport, Timeout: 20 * time.Minute}
+	defer client.CloseIdleConnections()
 	pool := download.Start(ctx, jobs, numWorkers, func(ctx context.Context, item twitterItem) download.Result {
 		return downloadTwitterMedia(ctx, item, files, client)
 	})
@@ -97,7 +101,9 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 
 	queued := make(map[string]string)
 	postsSaved := 0
+	saveErrors := 0
 	taken := 0
+	consecutiveOld := 0
 
 	for result := range ch {
 		if result.Error != nil {
@@ -116,10 +122,15 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 		tweetTime, terr := snowflakeToTime(tw.ID)
 		if terr == nil {
 			if !lastSync.IsZero() && tweetTime.Before(lastSync) {
-				log.Info("Reached tweets older than last sync, stopping timeline")
-				stopTimeline()
-				break
+				consecutiveOld++
+				if consecutiveOld >= twitterOldStopThreshold {
+					log.Info("Reached tweets older than last sync, stopping timeline")
+					stopTimeline()
+					break
+				}
+				continue
 			}
+			consecutiveOld = 0
 			dateStr = tweetTime.Format("2006-01-02_15-04-05")
 		}
 
@@ -168,6 +179,7 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 				Media:      uniqueMedia(media),
 			}); err != nil {
 				log.Warn("Failed to save tweet to store", "tweet_id", tw.ID, "error", err)
+				saveErrors++
 			} else {
 				postsSaved++
 			}
@@ -184,8 +196,8 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if counts.Failed > 0 {
-		return fmt.Errorf("twitter: %d media downloads failed, keeping the sync watermark so they are retried", counts.Failed)
+	if counts.Failed > 0 || saveErrors > 0 {
+		return fmt.Errorf("twitter: %d media downloads failed, %d posts failed to save; keeping watermark for retry", counts.Failed, saveErrors)
 	}
 
 	log.Info("Twitter sync completed successfully", "downloaded", counts.Downloaded, "skipped_existing", counts.Skipped, "posts_saved", postsSaved)
@@ -260,6 +272,6 @@ func downloadTwitterMedia(ctx context.Context, item twitterItem, files library.T
 		return download.Skipped
 	}
 	log.Info("Twitter media downloaded successfully")
-	go files.RefreshThumbnail(item.File)
+	_ = files.RefreshThumbnail(item.File)
 	return download.Downloaded
 }

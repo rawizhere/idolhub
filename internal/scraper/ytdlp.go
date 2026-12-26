@@ -9,22 +9,29 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"idolhub/internal/download"
 	"idolhub/internal/library"
 	"idolhub/internal/store"
 
 	ytdlp "github.com/lrstanley/go-ytdlp"
 )
 
-// ytExecutable is the resolved yt-dlp binary; empty until EnsureYTDLP finds or installs one.
-var ytExecutable string
+// ytMu serializes yt-dlp self-updates (write lock) against concurrent scrapes (read lock) and guards ytExecutable.
+var (
+	ytMu         sync.RWMutex
+	ytExecutable string
+)
 
 // EnsureYTDLP resolves the yt-dlp binary, falling back to go-ytdlp install if missing from PATH.
 func EnsureYTDLP(ctx context.Context) {
 	if path, err := exec.LookPath("yt-dlp"); err == nil {
+		ytMu.Lock()
 		ytExecutable = path
-		slog.Info("yt-dlp binary resolved from PATH", "path", ytExecutable)
+		ytMu.Unlock()
+		slog.Info("yt-dlp binary resolved from PATH", "path", path)
 		return
 	}
 	slog.Info("yt-dlp not found in PATH, attempting auto-install...")
@@ -33,13 +40,18 @@ func EnsureYTDLP(ctx context.Context) {
 		slog.Warn("yt-dlp not found and auto-install failed; video sources will fail until yt-dlp is installed", "error", err)
 		return
 	}
+	ytMu.Lock()
 	ytExecutable = resolved.Executable
-	slog.Info("yt-dlp binary auto-installed successfully", "path", ytExecutable)
+	ytMu.Unlock()
+	slog.Info("yt-dlp binary auto-installed successfully", "path", resolved.Executable)
 }
 
 // StartYTDLPUpdateLoop self-updates yt-dlp at startup and then once per day via `--update-to nightly`.
 func StartYTDLPUpdateLoop(ctx context.Context) {
 	go func() {
+		if ctx.Err() != nil {
+			return
+		}
 		ticker := time.NewTicker(24 * time.Hour)
 		defer ticker.Stop()
 		updateYTDLP(ctx)
@@ -55,6 +67,11 @@ func StartYTDLPUpdateLoop(ctx context.Context) {
 }
 
 func updateYTDLP(parent context.Context) {
+	if parent.Err() != nil {
+		return
+	}
+	ytMu.Lock()
+	defer ytMu.Unlock()
 	if ytExecutable == "" {
 		return
 	}
@@ -78,7 +95,11 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 	platform := t.Platform
 	username := t.Username
 	lastSync := opts.LastSync
-	if ytExecutable == "" {
+
+	ytMu.RLock()
+	hasBin := ytExecutable != ""
+	ytMu.RUnlock()
+	if !hasBin {
 		return fmt.Errorf("yt-dlp is not available; install yt-dlp or restart the server")
 	}
 
@@ -90,6 +111,12 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 	}
 	if err := files.SyncArchive(opts.ForceFull); err != nil {
 		return fmt.Errorf("update download archive: %w", err)
+	}
+
+	// Snapshot existing filenames before yt-dlp runs so only newly downloaded videos are probed.
+	before := make(map[string]bool)
+	for _, name := range files.Names() {
+		before[name] = true
 	}
 
 	// YouTube: only the /shorts tab of the channel, H.264/AAC first for browser playback (gemfactory's shorts selector).
@@ -110,8 +137,6 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		ExtractorRetries("1").
 		Paths(files.Dir()).
 		Output(ytdlpOutput).
-		// skip by id: reported timestamps drift between requests, so name-based skipping re-downloads the whole
-		// archive on a force sync
 		DownloadArchive(files.ArchivePath()).
 		ProgressFunc(3*time.Second, func(u ytdlp.ProgressUpdate) {
 			slog.Info("Downloading video stream", "platform", platform, "user", username, "filename", filepath.Base(u.Filename), "percent", u.PercentString(), "status", u.Status)
@@ -129,12 +154,12 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 	}
 
 	if !lastSync.IsZero() {
-		cmd = cmd.BreakOnExisting().PlaylistItems(":50")
+		cmd = cmd.PlaylistItems(":50")
 	} else if opts.MaxPosts > 0 {
 		cmd = cmd.PlaylistItems(fmt.Sprintf(":%d", opts.MaxPosts))
 	}
 	if cutoff := opts.cutoff(); !cutoff.IsZero() {
-		cmd = cmd.DateAfter(cutoff.Format("20060102"))
+		cmd = cmd.DateAfter(ytdlpDateAfter(cutoff))
 	}
 
 	if cookies := opts.Session.Cookies; cookies != "" {
@@ -149,22 +174,11 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		}
 	}
 
-	result, err := cmd.Run(ctx, targetURL)
-	if err != nil {
-		if result != nil && result.ExitCode == 101 {
-			slog.Info("yt-dlp reached previously downloaded or older videos, stopped early", "platform", platform, "user", username)
-		} else {
-			if result == nil {
-				slog.Error("yt-dlp run failed", "platform", platform, "user", username, "error", err)
-				return fmt.Errorf("yt-dlp run failed: %w", err)
-			}
-			// err and result.Stderr carry the whole yt-dlp output, progress lines with the session cookies included
-			reason := ytdlpFailure(result.Stderr)
-			slog.Error("yt-dlp run failed", "platform", platform, "user", username, "code", result.ExitCode, "reason", reason)
-			return fmt.Errorf("yt-dlp exited with code %d: %s", result.ExitCode, reason)
-		}
-	}
+	ytMu.RLock()
+	result, runErr := cmd.Run(ctx, targetURL)
+	ytMu.RUnlock()
 
+	// Always process downloaded files, archive, metadata, thumbnails, and codecs even on partial failure.
 	if platform == "tiktok" {
 		if n := NormalizeTikTokNames(files); n > 0 {
 			slog.Info("Normalized TikTok file names after sync", "platform", platform, "user", username, "renamed", n)
@@ -174,28 +188,106 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		slog.Warn("Failed to update the download archive", "platform", platform, "user", username, "error", err)
 	}
 
-	if t.SaveText {
+	saveErrors := 0
+	if t.SaveText && result != nil && ctx.Err() == nil {
 		infos, perr := result.GetExtractedInfo()
 		if perr != nil {
 			slog.Warn("failed to parse yt-dlp JSON output", "platform", platform, "user", username, "error", perr)
 		} else if posts := collectYTDLPPosts(infos, videoFiles(files)); len(posts) > 0 {
+			saved := 0
 			for _, p := range posts {
 				if err := opts.savePost(ctx, t, p); err != nil {
 					slog.Warn("Failed to save post to store", "platform", platform, "user", username, "external_id", p.ExternalID, "error", err)
+					saveErrors++
+				} else {
+					saved++
 				}
 			}
-			slog.Info("Saved video posts metadata", "platform", platform, "user", username, "count", len(posts))
+			slog.Info("Saved video posts metadata", "platform", platform, "user", username, "count", saved)
 		}
 	}
 
 	files.EnsureVideoThumbnails()
 
-	// Ensure video codecs are browser-compatible (H.264)
-	ensureVideoCodecs(ctx, files)
+	if ctx.Err() == nil {
+		ensureVideoCodecs(ctx, files, newVideoFiles(before, files.Names()))
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if runErr != nil {
+		if result != nil && result.ExitCode == 101 {
+			slog.Info("yt-dlp reached previously downloaded or older videos, stopped early", "platform", platform, "user", username)
+		} else if result == nil {
+			reason := ytdlpFailure(runErr.Error())
+			slog.Error("yt-dlp run failed", "platform", platform, "user", username, "reason", reason)
+			return fmt.Errorf("yt-dlp run failed: %s", reason)
+		} else if ytdlpErrorsAllGone(result.Stderr) {
+			slog.Warn("yt-dlp skipped unavailable videos", "platform", platform, "user", username, "reason", ytdlpFailure(result.Stderr))
+		} else {
+			reason := ytdlpFailure(result.Stderr)
+			slog.Error("yt-dlp run failed", "platform", platform, "user", username, "code", result.ExitCode, "reason", reason)
+			return fmt.Errorf("yt-dlp exited with code %d: %s", result.ExitCode, reason)
+		}
+	}
+	if saveErrors > 0 {
+		return fmt.Errorf("yt-dlp: %d posts failed to save, keeping watermark for retry", saveErrors)
+	}
 
 	slog.Info("yt-dlp video scraping completed successfully", "platform", platform, "user", username)
 	opts.OnProgress(90)
 	return nil
+}
+
+// ytdlpDateAfter formats cutoff as UTC minus 1 day to avoid timezone edge misses; the archive deduplicates overlap.
+func ytdlpDateAfter(cutoff time.Time) string {
+	return cutoff.UTC().AddDate(0, 0, -1).Format("20060102")
+}
+
+// newVideoFiles returns video filenames in after that were not present in before.
+func newVideoFiles(before map[string]bool, after []string) []string {
+	var out []string
+	for _, name := range after {
+		if !before[name] && download.IsVideo(name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// ytdlpErrorsAllGone reports whether every ERROR line in stderr is a permanently unavailable/deleted video.
+func ytdlpErrorsAllGone(stderr string) bool {
+	goneMarkers := []string{
+		"video unavailable",
+		"private video",
+		"this video has been removed",
+		"this video is no longer available",
+		"status code 404",
+		"status code 410",
+		"http error 404",
+		"http error 410",
+	}
+	errCount := 0
+	for line := range strings.Lines(stderr) {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "ERROR:") {
+			continue
+		}
+		errCount++
+		lower := strings.ToLower(line)
+		matched := false
+		for _, m := range goneMarkers {
+			if strings.Contains(lower, m) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return errCount > 0
 }
 
 // youtubeShortsURL points yt-dlp at the channel's shorts tab only. Accepts @handles and /channel/UC… links; a bare

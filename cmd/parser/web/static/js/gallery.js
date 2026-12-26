@@ -142,9 +142,9 @@ export async function renderGallery() {
 
 const dayLabel = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
 
-// labelDays heads each run of same-day tiles with its date, which tiles no longer carry. Idempotent, so it runs after
-// every page and every delete; a page that continues the previous day gets no second header.
-function labelDays(grid) {
+// labelDays heads each run of same-day tiles with its date. When startFrom is passed (infinite scroll append),
+// only newly inserted items are walked.
+function labelDays(grid, startFrom = null) {
   if (!state.groupByDay) {
     grid.querySelectorAll(".day-header").forEach(h => h.remove());
     return;
@@ -153,7 +153,16 @@ function labelDays(grid) {
     if (!h.nextElementSibling?.classList.contains("gallery-item")) h.remove();
   });
   let prev = null;
-  grid.querySelectorAll(".gallery-item").forEach(item => {
+  let item = startFrom;
+  if (item) {
+    let cursor = item.previousElementSibling;
+    while (cursor && !cursor.classList.contains("gallery-item")) cursor = cursor.previousElementSibling;
+    if (cursor) prev = cursor.dataset.date || "";
+  } else {
+    item = grid.firstElementChild;
+  }
+  for (; item; item = item.nextElementSibling) {
+    if (!item.classList.contains("gallery-item")) continue;
     const date = item.dataset.date || "";
     if (date !== prev && !item.previousElementSibling?.classList.contains("day-header")) {
       const d = new Date(`${date}T00:00:00Z`);
@@ -163,11 +172,11 @@ function labelDays(grid) {
       item.before(h);
     }
     prev = date;
-  });
+  }
 }
 
-function afterInsert(container) {
-  if (container.id === "lg-container") labelDays(container);
+function afterInsert(container, startFrom = null) {
+  if (container.id === "lg-container") labelDays(container, startFrom);
   container.querySelectorAll("[data-next-url]").forEach(s => scrollObserver.observe(s));
   initVideoHoverPreviews(container);
   if (state.selecting) markSelected(container);
@@ -190,8 +199,9 @@ async function loadNext(sentinel) {
     const parent = sentinel.parentElement;
     const tpl = document.createElement("template");
     tpl.innerHTML = html;
+    const firstNew = tpl.content.firstElementChild;
     sentinel.replaceWith(tpl.content);
-    afterInsert(parent);
+    afterInsert(parent, firstNew);
   } catch (err) {
     delete sentinel.dataset.loading;
     toast(`Failed to load more: ${err.message}`, "error");

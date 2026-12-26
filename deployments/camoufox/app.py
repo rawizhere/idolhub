@@ -3,7 +3,9 @@
 Endpoints:
   POST /fetch            run fetch() inside an instagram.com page context
   POST /session/import   replace cookies from a Netscape cookie file
+  POST /session/clear    wipe the browser profile, cookies included
   GET  /session/status   cookie health, last error, captured request identity
+  GET  /healthz          container health check, never waits for the browser
 
 One browser, one persistent profile on /data/profile. No CDP port.
 Request identity (x-asbd-id, graphql doc_id, fb_dtsg, www-claim) is captured
@@ -15,7 +17,9 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse
 
@@ -26,9 +30,12 @@ from pydantic import BaseModel
 PROFILE_DIR = "/data/profile"
 PAGE_TIMEOUT_MS = 45000
 HARVEST_TIMEOUT_S = 8
+CLOSE_TIMEOUT_S = 20
+# firefox silently drops cookies that expire more than 400 days ahead
+MAX_COOKIE_AGE_S = 399 * 24 * 3600
 
-app = FastAPI()
 state = {
+    "manager": None,
     "context": None,
     "page": None,
     "lock": asyncio.Lock(),
@@ -39,9 +46,20 @@ state = {
     "www_claim": None,
     "fb_dtsg": None,
     "relay_vars": {},
+    "capture_error": None,
 }
 
 _REQUEST_SPECIFIC_VARS = frozenset({"username", "after", "before", "first", "last", "data"})
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await launch_browser()
+    yield
+    await close_browser()
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 class FetchReq(BaseModel):
@@ -60,8 +78,13 @@ def parse_netscape(raw: str) -> list[dict]:
         elif line.startswith("#") or not line.strip():
             continue
         parts = line.split("\t")
-        if len(parts) < 7 or "instagram.com" not in parts[0]:
+        if len(parts) < 7 or not is_instagram_host(parts[0].removeprefix(".")):
             continue
+        try:
+            expires = int(float(parts[4]))
+        except (ValueError, OverflowError):
+            # the message must not quote the cookie line
+            raise ValueError("an instagram.com cookie has a bad expiry") from None
         cookies.append({
             "name": parts[5],
             "value": "".join(parts[6:]),
@@ -69,16 +92,25 @@ def parse_netscape(raw: str) -> list[dict]:
             "path": parts[2],
             "secure": parts[3] == "TRUE",
             "httpOnly": http_only,
-            "expires": int(parts[4]),
+            # 0 marks a session cookie in the file, playwright wants -1
+            "expires": min(expires, int(time.time()) + MAX_COOKIE_AGE_S) if expires > 0 else -1,
         })
     if not cookies:
         raise ValueError("no instagram.com cookies in the file")
     return cookies
 
 
-def is_instagram(url: str) -> bool:
-    host = urlparse(url).hostname or ""
+def is_instagram_host(host: str) -> bool:
+    host = host.lower()
     return host == "instagram.com" or host.endswith(".instagram.com")
+
+
+def is_instagram(url: str) -> bool:
+    return is_instagram_host(urlparse(url).hostname or "")
+
+
+def clear_identity() -> None:
+    state.update(doc_id=None, fb_dtsg=None, relay_vars={}, www_claim=None, capture_error=None)
 
 
 async def capture_request(req) -> None:
@@ -134,6 +166,11 @@ def merge_relay_vars(body: str, relay_vars: dict) -> str:
 
 async def capture_response(resp) -> None:
     try:
+        sc = resp.headers.get("set-cookie", "")
+        if sc and ("sessionid=" in sc or "ds_user_id=" in sc):
+            names = [p.split("=", 1)[0].strip() for p in re.findall(r"(?:^|,\s*|[\r\n]+)(sessionid|ds_user_id|csrftoken)=[^;]*", sc)]
+            deleted = "max-age=0" in sc.lower() or '=""' in sc or "1970" in sc
+            print(f"ig set-cookie status={resp.status} names={names} cleared={deleted}", flush=True)
         if "/api/graphql" not in resp.url and "/graphql/query" not in resp.url:
             return
         claim = resp.headers.get("x-ig-set-www-claim")
@@ -146,8 +183,6 @@ async def capture_response(resp) -> None:
 async def harvest() -> None:
     """Wait until instagram's own page JS fires the profile-posts graphql
     request, then take the request identity from it."""
-    if state["page"] is None:
-        return
     deadline = time.time() + HARVEST_TIMEOUT_S
     while time.time() < deadline:
         if state["doc_id"] and state["fb_dtsg"]:
@@ -157,6 +192,21 @@ async def harvest() -> None:
 
 async def navigate(url: str) -> None:
     await state["page"].goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+
+
+async def refresh_identity(url: str) -> None:
+    """Load a page and capture a new request identity from it. The old one comes
+    back only if the page did not send the request that carries it."""
+    old = {k: state[k] for k in ("doc_id", "fb_dtsg", "relay_vars", "www_claim")}
+    clear_identity()
+    try:
+        await navigate(url)
+        await harvest()
+    finally:
+        if not (state["doc_id"] and state["fb_dtsg"]):
+            state.update(doc_id=old["doc_id"], fb_dtsg=old["fb_dtsg"], relay_vars=old["relay_vars"])
+        if not state["www_claim"]:
+            state["www_claim"] = old["www_claim"]
 
 
 # UA must equal the one the instagram sessionid was minted with, else instagram returns "useragent mismatch"
@@ -188,23 +238,39 @@ async def launch_browser() -> None:
         # camoufox derives the rest of the fingerprint (os, screen, fonts) from a custom UA
         opts["config"] = {"navigator.userAgent": IG_USER_AGENT,
                           "headers.User-Agent": IG_USER_AGENT}
-    launch = AsyncCamoufox(**opts)
-    state["context"] = await launch.__aenter__()
-    page = await state["context"].new_page()
-    page.on("request", lambda r: asyncio.ensure_future(capture_request(r)))
-    page.on("response", lambda r: asyncio.ensure_future(capture_response(r)))
-    await page.goto("https://www.instagram.com/", wait_until="domcontentloaded",
-                    timeout=PAGE_TIMEOUT_MS)
+    manager = AsyncCamoufox(**opts)
+    context = await manager.__aenter__()
+    state["manager"], state["context"] = manager, context
+    try:
+        page = await context.new_page()
+        page.on("request", lambda r: asyncio.ensure_future(capture_request(r)))
+        page.on("response", lambda r: asyncio.ensure_future(capture_response(r)))
+        await page.goto("https://www.instagram.com/", wait_until="domcontentloaded",
+                        timeout=PAGE_TIMEOUT_MS)
+    except BaseException:
+        await close_browser()
+        raise
     state["page"] = page
     state["last_error"] = None
     state["ready"] = True
 
 
+async def close_browser() -> None:
+    """Close the browser through its manager, which also stops Xvfb and the playwright driver."""
+    manager = state["manager"]
+    state.update(manager=None, context=None, page=None, ready=False)
+    if manager is None:
+        return
+    try:
+        await asyncio.wait_for(manager.__aexit__(None, None, None), timeout=CLOSE_TIMEOUT_S)
+    except Exception as e:  # noqa: BLE001 - a crashed browser fails to close; the relaunch goes on
+        print(f"browser close failed: {e!r}", flush=True)
+
+
 async def ensure_browser() -> None:
     """Relaunch the browser if it died (oom kill, crash); the container keeps serving."""
     page = state["page"]
-    context = state["context"]
-    if page is not None and not page.is_closed() and context is not None:
+    if page is not None and not page.is_closed():
         try:
             # bounded probe: a wedged page must fail here and trigger relaunch, never hang the caller
             await asyncio.wait_for(page.evaluate("() => 1"), timeout=10)
@@ -213,36 +279,35 @@ async def ensure_browser() -> None:
             pass
     # caller already holds state["lock"]; re-acquiring it here deadlocked every /fetch forever
     state["last_error"] = "browser died; relaunching"
+    await close_browser()
     try:
-        if context is not None:
-            await context.close()
-    except Exception:
-        pass
-    state["page"] = None
-    state["context"] = None
-    state["ready"] = False
-    await launch_browser()
+        await launch_browser()
+    except Exception as e:  # noqa: BLE001 - report everything to the caller, the next request tries again
+        state["last_error"] = f"browser relaunch failed: {e}"
+        raise HTTPException(503, state["last_error"])
 
 
-@app.on_event("startup")
-async def startup() -> None:
-    await launch_browser()
+@app.get("/healthz")
+async def healthz() -> dict:
+    if not state["ready"]:
+        raise HTTPException(503, "browser not ready")
+    return {"status": "ok"}
 
 
 @app.get("/session/status")
 async def status() -> dict:
-    ctx = state["context"]
+    async with state["lock"]:
+        # a sync checks the status first, so a dead browser has to come back here too
+        await ensure_browser()
+        cookies = {c["name"]: c for c in await state["context"].cookies()}
     out = {"ready": state["ready"], "last_error": state["last_error"],
            "doc_id": state["doc_id"], "asbd_id": state["asbd_id"],
            "www_claim": state["www_claim"], "fb_dtsg": state["fb_dtsg"],
            "relay_vars": len(state["relay_vars"]),
-           "capture_error": state.get("capture_error")}
-    if ctx is None:
-        out["session"] = "no-context"
-        return out
-    cookies = {c["name"]: c for c in await ctx.cookies()}
+           "capture_error": state["capture_error"]}
     sid = cookies.get("sessionid")
     if not sid:
+        print(f"session status expired cookies={len(cookies)} names={sorted(cookies)}", flush=True)
         out["session"] = "expired"
     else:
         out["session"] = "ok"
@@ -264,25 +329,42 @@ async def session_import(request: Request) -> dict:
         await ensure_browser()
         await state["context"].clear_cookies()
         await state["context"].add_cookies(cookies)
+        clear_identity()
         await navigate("https://www.instagram.com/")
+        after = {c["name"]: c for c in await state["context"].cookies()}
+    print(f"session import sent={len(cookies)} stored={len(after)} has_sessionid={'sessionid' in after}", flush=True)
     return {"imported": len(cookies), "status": "ok"}
+
+
+@app.post("/session/clear")
+async def session_clear() -> dict:
+    async with state["lock"]:
+        await close_browser()
+        clear_identity()
+        await asyncio.to_thread(shutil.rmtree, PROFILE_DIR, ignore_errors=True)
+        if Path(PROFILE_DIR).exists():
+            state["last_error"] = "could not delete the browser profile"
+            raise HTTPException(500, state["last_error"])
+        await ensure_browser()
+    return {"status": "ok"}
 
 
 @app.post("/fetch")
 async def fetch(req: FetchReq) -> dict:
     if not is_instagram(req.url):
         raise HTTPException(400, "only instagram.com urls are allowed")
-    page = state["page"]
-    if page is None:
-        raise HTTPException(503, "browser not ready")
+    if req.navigate and not is_instagram(req.navigate):
+        raise HTTPException(400, "only instagram.com urls are allowed")
     async with state["lock"]:
         await ensure_browser()
+        page = state["page"]
         try:
             if req.navigate:
-                if not is_instagram(req.navigate):
-                    raise HTTPException(400, "only instagram.com urls are allowed")
-                await navigate(req.navigate)
-                await harvest()
+                if req.body:
+                    await refresh_identity(req.navigate)
+                else:
+                    # only a graphql body uses the identity, so a GET does not wait for one
+                    await navigate(req.navigate)
             # the body was built before the navigation that harvested the fresh identity; substitute it
             body = req.body
             if body:
@@ -321,8 +403,6 @@ async def fetch(req: FetchReq) -> dict:
             if result.get("www_claim"):
                 state["www_claim"] = result["www_claim"]
             state["last_error"] = None
-        except HTTPException:
-            raise
         except Exception as e:  # noqa: BLE001 - report everything to the caller
             state["last_error"] = str(e)
             raise HTTPException(502, f"page fetch failed: {e}")

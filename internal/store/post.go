@@ -80,66 +80,37 @@ func (s *PostStore) ListByAccount(ctx context.Context, platform, username string
 	return s.list(ctx, `
 SELECT id, platform, username, external_id, posted_at, text
 FROM posts WHERE platform = ? AND username = ?
-ORDER BY posted_at DESC LIMIT ?`, platform, username, limit)
+ORDER BY posted_at DESC, id DESC LIMIT ?`, platform, username, limit)
 }
 
 func (s *PostStore) list(ctx context.Context, query string, args ...any) ([]Post, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	// Limit the posts before joining so a page never splits a post's media.
+	rows, err := s.db.QueryContext(ctx, `
+ SELECT p.id,p.platform,p.username,p.external_id,p.posted_at,p.text,m.url,m.kind,m.file
+ FROM (`+query+`) p LEFT JOIN post_media m ON m.post_id=p.id
+ ORDER BY p.posted_at DESC,p.id DESC,m.url`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: post list: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	var out []Post
 	for rows.Next() {
-		var (
-			p        Post
-			postedAt sql.NullTime
-		)
-		if err := rows.Scan(&p.ID, &p.Platform, &p.Username, &p.ExternalID, &postedAt, &p.Text); err != nil {
+		var p Post
+		var at sql.NullTime
+		var url, kind, file sql.NullString
+		if err := rows.Scan(&p.ID, &p.Platform, &p.Username, &p.ExternalID, &at, &p.Text, &url, &kind, &file); err != nil {
 			return nil, fmt.Errorf("store: post scan: %w", err)
 		}
-		p.PostedAt = postedAt.Time
-		out = append(out, p)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: post list: %w", err)
-	}
-	if err := s.attachMedia(ctx, out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (s *PostStore) attachMedia(ctx context.Context, posts []Post) error {
-	if len(posts) == 0 {
-		return nil
-	}
-	stmt, err := s.db.PrepareContext(ctx,
-		`SELECT url, kind, file FROM post_media WHERE post_id = ? ORDER BY url`)
-	if err != nil {
-		return fmt.Errorf("store: media load: %w", err)
-	}
-	defer func() { _ = stmt.Close() }()
-	for i := range posts {
-		rows, err := stmt.QueryContext(ctx, posts[i].ID)
-		if err != nil {
-			return fmt.Errorf("store: media load: %w", err)
+		if len(out) == 0 || out[len(out)-1].ID != p.ID {
+			p.PostedAt = at.Time
+			out = append(out, p)
 		}
-		for rows.Next() {
-			var m PostMedia
-			if err := rows.Scan(&m.URL, &m.Kind, &m.File); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("store: media scan: %w", err)
-			}
-			posts[i].Media = append(posts[i].Media, m)
+		if url.Valid {
+			last := &out[len(out)-1]
+			last.Media = append(last.Media, PostMedia{URL: url.String, Kind: kind.String, File: file.String})
 		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("store: media load: %w", err)
-		}
-		_ = rows.Close()
 	}
-	return nil
+	return out, rows.Err()
 }
 
 func (s *PostStore) RenameMedia(ctx context.Context, postID int64, oldURL, newURL, file string) error {

@@ -3,8 +3,8 @@ package download
 import (
 	"context"
 	"fmt"
-	"io"
-	"log/slog"
+	"time"
+
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,43 +85,29 @@ func GenerateThumbnail(srcPath, dstPath string) error {
 		return fmt.Errorf("failed to create thumbnail directory: %w", err)
 	}
 
-	if IsVideo(srcPath) {
-		if _, err := exec.LookPath("ffmpeg"); err != nil {
-			slog.Warn("ffmpeg not found in PATH, skipping video thumbnail generation", "src", srcPath)
-			return nil
-		}
-
-		cmd := exec.Command("ffmpeg", "-y", "-ss", "00:00:00.100", "-i", srcPath, "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "3", "-update", "1", dstPath)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			slog.Warn("ffmpeg failed to extract video thumbnail", "src", srcPath, "error", err, "output", string(out))
-			return err
-		}
-		slog.Debug("Video thumbnail generated successfully", "src", srcPath, "dst", dstPath)
-		return nil
-	}
-
-	srcImg, err := imaging.Open(srcPath, imaging.AutoOrientation(true))
+	src, err := os.Open(srcPath)
 	if err != nil {
-		slog.Warn("Failed to decode image, falling back to copying original", "src", srcPath, "error", err)
-		in, oerr := os.Open(srcPath)
-		if oerr != nil {
-			return oerr
-		}
-		defer func() { _ = in.Close() }()
-		out, oerr := os.Create(dstPath)
-		if oerr != nil {
-			return oerr
-		}
-		defer func() { _ = out.Close() }()
-		_, oerr = io.Copy(out, in)
-		return oerr
+		return err
 	}
+	defer func() { _ = src.Close() }()
+	return RenderThumbnail(context.Background(), src, dstPath)
+}
 
-	thumb := imaging.Fit(srcImg, 480, 480, imaging.Lanczos)
-	if err := imaging.Save(thumb, dstPath, imaging.JPEGQuality(80)); err != nil {
-		return fmt.Errorf("failed to encode thumbnail as jpeg: %w", err)
+// RenderThumbnail reads an already opened media file. The caller owns the destination.
+func RenderThumbnail(ctx context.Context, src *os.File, dstPath string) error {
+	if IsVideo(src.Name()) {
+		ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "ffmpeg", "-y", "-ss", "00:00:00.100", "-i", "/dev/fd/3", "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "3", "-update", "1", dstPath)
+		cmd.ExtraFiles = []*os.File{src}
+		return cmd.Run()
 	}
-
-	slog.Debug("Image thumbnail generated successfully", "src", srcPath, "dst", dstPath)
-	return nil
+	img, err := imaging.Decode(src, imaging.AutoOrientation(true))
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return imaging.Save(imaging.Fit(img, 480, 480, imaging.Lanczos), dstPath, imaging.JPEGQuality(80))
 }

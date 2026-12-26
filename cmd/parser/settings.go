@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
+	"idolhub/internal/library"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -88,6 +89,15 @@ var errInvalidSettings = errors.New("invalid settings")
 
 func (d configDTO) applyTo(cur *config.Settings) error {
 	next := d.Settings
+	if raw := next.InstagramSidecarURL; raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "?#") {
+			return fmt.Errorf("%w: invalid Instagram sidecar URL", errInvalidSettings)
+		}
+	}
+	if !library.ValidThumbsDir(next.ThumbnailsDir) {
+		return fmt.Errorf("%w: invalid thumbnails directory", errInvalidSettings)
+	}
 	if err := validateSyncSettings(syncSettings{AutoSyncInterval: next.AutoSyncInterval, QuietHours: next.QuietHours, MaxConcurrent: next.MaxConcurrent}); err != nil {
 		return fmt.Errorf("%w: %w", errInvalidSettings, err)
 	}
@@ -121,6 +131,31 @@ func (a *App) handleConfigPost(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
+	next := config.GetConfig().Settings
+	oldURL := next.InstagramSidecarURL
+	if err := req.applyTo(&next); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.InstagramCookies != nil {
+		endpoint, raw := next.InstagramSidecarURL, next.InstagramCookies
+		if raw == "" {
+			// The sidecar replaces its entire jar but rejects empty imports.
+			// An expired session cookie clears the previous profile.
+			endpoint = oldURL
+			raw = ".instagram.com\tTRUE\t/\tTRUE\t1\tsessionid\tcleared\n"
+		}
+		if endpoint != "" {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+			defer cancel()
+			if err := igbrowser.New(endpoint).ImportCookies(ctx, raw); err != nil {
+				http.Error(w, "Instagram sidecar rejected the session update", http.StatusBadGateway)
+				return
+			}
+		}
+	}
 	before, after, err := config.UpdateSettings(a.st, req.applyTo)
 	if err != nil {
 		status := http.StatusInternalServerError
@@ -136,19 +171,6 @@ func (a *App) handleConfigPost(w http.ResponseWriter, r *http.Request) {
 			a.orch.ResetSessionBlock(p.Name, "")
 		}
 	}
-	if after.InstagramSidecarURL != "" && after.InstagramCookies != "" {
-		go importSidecarCookies(after.InstagramSidecarURL, after.InstagramCookies)
-	}
 	a.orch.ConcurrencyChanged()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
-func importSidecarCookies(sidecarURL, netscape string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	if err := igbrowser.New(sidecarURL).ImportCookies(ctx, netscape); err != nil {
-		slog.Warn("Failed to import instagram cookies into sidecar", "error", err)
-		return
-	}
-	slog.Info("Imported instagram cookies into camoufox sidecar")
 }

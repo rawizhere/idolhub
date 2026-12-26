@@ -73,23 +73,25 @@ func upLegacyTokens(ctx context.Context, tx *sql.Tx) error {
 	}
 
 	// a per-account token swapped the auth_token inside the platform export; give the account that export as its own
-	rows, err := tx.QueryContext(ctx, `SELECT platform, username, twitter_auth_token FROM accounts
-WHERE platform = 'twitter' AND COALESCE(twitter_auth_token, '') <> '' AND COALESCE(cookies, '') = ''`)
-	if err != nil {
-		return err
-	}
 	type acct struct{ platform, username, token string }
-	var accs []acct
-	for rows.Next() {
-		var a acct
-		if err := rows.Scan(&a.platform, &a.username, &a.token); err != nil {
-			_ = rows.Close()
-			return err
+	accs, err := func() ([]acct, error) {
+		rows, err := tx.QueryContext(ctx, `SELECT platform, username, twitter_auth_token FROM accounts
+WHERE platform = 'twitter' AND COALESCE(twitter_auth_token, '') <> '' AND COALESCE(cookies, '') = ''`)
+		if err != nil {
+			return nil, err
 		}
-		accs = append(accs, a)
-	}
-	_ = rows.Close()
-	if err := rows.Err(); err != nil {
+		defer func() { _ = rows.Close() }()
+		var out []acct
+		for rows.Next() {
+			var a acct
+			if err := rows.Scan(&a.platform, &a.username, &a.token); err != nil {
+				return nil, err
+			}
+			out = append(out, a)
+		}
+		return out, rows.Err()
+	}()
+	if err != nil {
 		return err
 	}
 	for _, a := range accs {

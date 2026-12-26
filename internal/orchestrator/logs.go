@@ -21,11 +21,16 @@ type logEvent struct {
 }
 
 func (o *Orchestrator) captureLogs() {
-	go func() {
-		for evt := range o.logEvents {
-			o.appendLog(evt)
+	o.wg.Go(func() {
+		for {
+			select {
+			case <-o.ctx.Done():
+				return
+			case evt := <-o.logEvents:
+				o.appendLog(evt)
+			}
 		}
-	}()
+	})
 	slog.SetDefault(slog.New(&taskLogHandler{Handler: slog.NewJSONHandler(os.Stderr, nil), events: o.logEvents}))
 }
 
@@ -128,5 +133,5 @@ func (o *Orchestrator) logTargetsLocked(platform, username string) []*target {
 func (o *Orchestrator) GetGlobalLogs() []TaskLog {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
-	return slices.Clone(o.globalLogs)
+	return slices.Clone(o.globalLogs[max(0, len(o.globalLogs)-200):])
 }

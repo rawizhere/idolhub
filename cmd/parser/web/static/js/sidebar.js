@@ -56,13 +56,13 @@ function cardHTML(target) {
 
   const progress = prog
     ? `<div class="flex items-center gap-1.5 mt-1">
-         <div class="flex-1 h-1 rounded-full bg-slate-200 dark:bg-zinc-800 overflow-hidden"><div class="h-full bg-[#ff9900] transition-all duration-300" style="width:${prog.queued ? 0 : prog.pct}%"></div></div>
-         <span class="text-xs font-mono text-slate-500 dark:text-zinc-400 whitespace-nowrap">${prog.queued ? "queued" : `${prog.pct}%`}</span>
+         <div class="flex-1 h-1 rounded-full bg-slate-200 dark:bg-zinc-800 overflow-hidden"><div data-progress-bar class="h-full bg-[#ff9900] transition-all duration-300" style="width:${prog.queued ? 0 : prog.pct}%"></div></div>
+         <span data-progress-label class="text-xs font-mono text-slate-500 dark:text-zinc-400 whitespace-nowrap">${prog.queued ? "queued" : `${prog.pct}%`}</span>
        </div>`
     : "";
 
   return `
-    <div data-target-key="${escapeHtml(targetKey(target))}" class="group relative p-2.5 rounded-xl border transition-colors duration-150 ${cardClass} ${target.paused && !active ? "opacity-70" : ""}">
+    <div data-target-key="${escapeHtml(targetKey(target))}" data-status="${escapeHtml(target.status || "")}" class="group relative p-2.5 rounded-xl border transition-colors duration-150 ${cardClass} ${target.paused && !active ? "opacity-70" : ""}">
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-2.5 min-w-0 flex-1">
           <span class="w-2 h-2 rounded-full ${dot} flex-shrink-0"></span>
@@ -109,7 +109,17 @@ export function updateTargetCard(target) {
     pendingCards.forEach(key => {
       const t = state.cachedProgress.find(x => targetKey(x) === key);
       const el = document.querySelector(`[data-target-key="${CSS.escape(key)}"]`);
-      if (t && el) el.outerHTML = cardHTML(t);
+      if (!t || !el) return;
+      const bar = el.querySelector("[data-progress-bar]");
+      const label = el.querySelector("[data-progress-label]");
+      const prog = progressInfo(t);
+      // patch progress in place so running ticks do not drop focus or hover inside the card
+      if (prog && bar && label && el.dataset.status === t.status) {
+        bar.style.width = `${prog.queued ? 0 : prog.pct}%`;
+        label.textContent = prog.queued ? "queued" : `${prog.pct}%`;
+        return;
+      }
+      el.outerHTML = cardHTML(t);
     });
     pendingCards.clear();
   });

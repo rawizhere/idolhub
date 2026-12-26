@@ -3,7 +3,6 @@ package xscraper
 import (
 	"cmp"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 )
@@ -15,21 +14,8 @@ func parseTimeline(body []byte) ([]*Tweet, string, error) {
 		return nil, "", err
 	}
 
-	if len(resp.Errors) > 0 {
-		for _, e := range resp.Errors {
-			switch e.Code {
-			case 88:
-				return nil, "", &RateLimitError{}
-			// 32 not logged in, 89 bad/expired auth token, 239 bad guest token: all mean the session is dead
-			case 32, 89, 239:
-				return nil, "", fmt.Errorf("%w: graphql code %d: %s", ErrAuthExpired, e.Code, e.Message)
-			}
-		}
-		msgs := make([]string, 0, len(resp.Errors))
-		for _, e := range resp.Errors {
-			msgs = append(msgs, fmt.Sprintf("code %d: %s", e.Code, e.Message))
-		}
-		return nil, "", fmt.Errorf("graphql errors: %s", strings.Join(msgs, "; "))
+	if err := resp.Errors.err(); err != nil {
+		return nil, "", err
 	}
 
 	instructions := resp.Data.User.Result.Timeline.Timeline.Instructions
@@ -72,10 +58,8 @@ func (r *result) parse() *Tweet {
 		return nil
 	}
 
-	text := legacy.FullText
-	if text == "" && r.NoteTweet.NoteTweetResults.Result.Text != "" {
-		text = r.NoteTweet.NoteTweetResults.Result.Text
-	}
+	// full_text of a long post is cut off; the note holds all of it
+	text := cmp.Or(r.Tweet.NoteTweet.NoteTweetResults.Result.Text, r.NoteTweet.NoteTweetResults.Result.Text, legacy.FullText)
 
 	tw := &Tweet{ID: legacy.IDStr, Text: text}
 
@@ -88,7 +72,7 @@ func (r *result) parse() *Tweet {
 			tw.GIFs = inner.GIFs
 		}
 	}
-	tw.IsRetweet = retweeted || strings.HasPrefix(text, "RT @")
+	tw.IsRetweet = retweeted || strings.HasPrefix(cmp.Or(legacy.FullText, text), "RT @")
 
 	for _, m := range legacy.ExtendedEntities.Media {
 		switch m.Type {

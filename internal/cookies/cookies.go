@@ -12,8 +12,9 @@ import (
 
 // ParseNetscape parses a Netscape HTTP Cookie File (the format produced by the Cookie-Editor browser extension) into
 // fhttp cookies. Lines look like:  #HttpOnly_.instagram.com\tTRUE\t/\tTRUE\t1801259143\tig_did\t9C49...
-// Only cookies whose domain contains domainSuffix are returned; everything else is ignored.
+// Only cookies for domainSuffix or its subdomains are returned; everything else is ignored.
 func ParseNetscape(raw, domainSuffix string) ([]*fhttp.Cookie, error) {
+	domainSuffix = strings.TrimPrefix(strings.ToLower(domainSuffix), ".")
 	var cookies []*fhttp.Cookie
 	for i, line := range strings.Split(raw, "\n") {
 		line = strings.TrimRight(line, "\r")
@@ -41,12 +42,17 @@ func ParseNetscape(raw, domainSuffix string) ([]*fhttp.Cookie, error) {
 		if value == `""` {
 			value = ""
 		}
-		if !strings.Contains(domain, domainSuffix) {
+		host := strings.TrimPrefix(strings.ToLower(domain), ".")
+		if domainSuffix != "" && host != domainSuffix && !strings.HasSuffix(host, "."+domainSuffix) {
 			continue
 		}
 		exp, err := strconv.ParseInt(expires, 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("line %d has a bad cookie expiry", i+1)
+		}
+		var expiry time.Time
+		if exp != 0 {
+			expiry = time.Unix(exp, 0)
 		}
 		cookies = append(cookies, &fhttp.Cookie{
 			Name:     name,
@@ -55,7 +61,7 @@ func ParseNetscape(raw, domainSuffix string) ([]*fhttp.Cookie, error) {
 			Path:     path,
 			Secure:   secure == "TRUE",
 			HttpOnly: httpOnly,
-			Expires:  time.Unix(exp, 0),
+			Expires:  expiry,
 		})
 	}
 	if len(cookies) == 0 {
