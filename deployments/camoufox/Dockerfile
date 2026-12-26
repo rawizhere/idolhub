@@ -13,11 +13,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN pip install --no-cache-dir camoufox[geoip] fastapi uvicorn
 
-# Download the browser binary at build time, not on first start.
-RUN python -m camoufox fetch
+# Xvfb creates its socket folder only as root, so make it here.
+RUN useradd --create-home camoufox \
+    && mkdir -p /data && chown camoufox:camoufox /data \
+    && mkdir -m 1777 /tmp/.X11-unix
+
+# Download the browser binary at build time, not on first start. Only root can write the fingerprint model that comes
+# with it; the browser itself goes to the home folder of the runtime user.
+ENV HOME=/home/camoufox
+RUN python -m camoufox fetch && chown -R camoufox:camoufox /home/camoufox
 
 WORKDIR /app
 COPY app.py .
+COPY --chmod=755 entrypoint.sh .
 
 EXPOSE 9100
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "9100"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9100/healthz', timeout=4)"]
+
+# The entrypoint takes over /data from older images that ran as root, then drops to the camoufox user.
+ENTRYPOINT ["/app/entrypoint.sh"]
+# The short grace period leaves time to close the browser before docker kills the container.
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "9100", "--timeout-graceful-shutdown", "3"]

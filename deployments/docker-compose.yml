@@ -4,7 +4,8 @@ services:
     container_name: idolhub
     restart: unless-stopped
     ports:
-      - "${PORT:-8080}:8080"
+      # IdolHub has no login, so only this machine can reach it. Drop 127.0.0.1 to open it to the network.
+      - "127.0.0.1:${PORT:-8080}:8080"
     volumes:
       - ../configs:/app/configs
       - ../downloads:/app/downloads

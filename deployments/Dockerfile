@@ -29,8 +29,10 @@ RUN apk upgrade --no-cache \
     curl \
     su-exec \
     && pip install --break-system-packages curl_cffi \
-    && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}/yt-dlp -o /usr/local/bin/yt-dlp \
-    && chmod a+rx /usr/local/bin/yt-dlp \
+    && mkdir -p /opt/yt-dlp \
+    && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}/yt-dlp -o /opt/yt-dlp/yt-dlp \
+    && chmod a+rx /opt/yt-dlp/yt-dlp \
+    && ln -s /opt/yt-dlp/yt-dlp /usr/local/bin/yt-dlp \
     && rm -rf /var/cache/apk/*
 
 # bgutil PO-token plugin for YouTube. The version must match the bgutil-pot image in the compose files.
@@ -39,8 +41,9 @@ RUN mkdir -p /etc/yt-dlp/plugins \
     && curl -fsSL -o /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip \
       "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/download/${BGUTIL_POT_VERSION}/bgutil-ytdlp-pot-provider.zip"
 
+# The app updates yt-dlp daily and needs write access to its folder; the rest of PATH stays root-owned.
 RUN adduser -D -h /home/idolhub idolhub \
-    && chown -R idolhub:idolhub /usr/local/bin
+    && chown -R idolhub:idolhub /opt/yt-dlp
 
 WORKDIR /app
 
