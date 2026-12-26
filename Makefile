@@ -9,7 +9,7 @@ templ:
 	$(GO) tool templ generate -path ./cmd/parser/web/templates/
 
 css:
-	cd cmd/parser/web && npm ci --silent && npx @tailwindcss/cli -i static/input.css -o static/app.css --minify
+	cd cmd/parser/web && (test -d node_modules || npm ci --silent) && npx @tailwindcss/cli -i static/input.css -o static/app.css --minify
 
 build: templ css
 	CGO_ENABLED=0 $(GO) build -ldflags="-s -w" -o $(BIN) ./cmd/parser

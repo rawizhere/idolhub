@@ -364,15 +364,15 @@
 </div>
 
 <div class="fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md border-t border-slate-200 dark:border-zinc-800 shadow-xl flex flex-col" id="bottom-dock-console">
-  <div class="px-4 py-2 flex justify-between items-center gap-3 text-xs font-medium text-slate-600 dark:text-zinc-400 cursor-pointer select-none" data-action="toggle-dock">
-    <div class="flex items-center gap-3 min-w-0">
+  <div class="px-4 py-2 flex justify-between items-center gap-3 text-xs font-medium text-slate-600 dark:text-zinc-400 select-none">
+    <button type="button" class="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer bg-transparent border-0 p-0" data-action="toggle-dock" aria-expanded="false" aria-controls="terminal-body">
       <div class="flex items-center gap-1.5 flex-shrink-0">
         <span class="w-2 h-2 rounded-full bg-emerald-500" id="dock-status-dot"></span>
         <span class="font-bold text-slate-900 dark:text-zinc-200 text-xs uppercase tracking-wider">Activity</span>
       </div>
       <span class="hidden sm:inline text-slate-300 dark:text-zinc-700">|</span>
       <span class="hidden sm:inline font-mono text-xs text-slate-500 dark:text-zinc-400 truncate" id="dock-latest-log">Dashboard initialized.</span>
-    </div>
+    </button>
 
     <div class="flex items-center gap-2 flex-shrink-0">
       <div class="hidden seg p-0.5" id="dock-terminal-level-filters">
@@ -383,9 +383,9 @@
       <button data-action="copy-logs" class="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 rounded" title="Copy logs" aria-label="Copy logs">
         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect height="13" rx="2" ry="2" width="13" x="9" y="9"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
       </button>
-      <span id="dock-toggle-chevron" class="p-1 text-slate-400 transition-transform" title="Toggle console (⌘J)">
+      <button type="button" id="dock-toggle-chevron" data-action="toggle-dock" class="p-1 text-slate-400 transition-transform cursor-pointer" title="Toggle console (⌘J)" aria-label="Toggle activity console">
         <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"></polyline></svg>
-      </span>
+      </button>
     </div>
   </div>
 
@@ -393,7 +393,7 @@
 </div>
 
 <!-- Command palette -->
-<dialog id="palette-dialog" class="modal max-w-lg p-0 mt-[12vh] mb-auto overflow-hidden" aria-label="Command palette">
+<dialog id="palette-dialog" closedby="any" class="modal max-w-lg p-0 mt-[12vh] mb-auto overflow-hidden" aria-label="Command palette">
   <div class="flex items-center gap-2 px-4 border-b border-slate-200 dark:border-zinc-800">
     <svg class="w-4 h-4 text-slate-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><line x1="21" x2="16.65" y1="21" y2="16.65"></line></svg>
     <input id="palette-input" type="text" autocomplete="off" placeholder="Jump to a target, run a command, or paste a profile link…" class="flex-1 bg-transparent py-3.5 text-sm outline-none placeholder-slate-400 dark:placeholder-zinc-500" role="combobox" aria-controls="palette-list" aria-expanded="true"/>
@@ -403,7 +403,7 @@
 </dialog>
 
 <!-- Keyboard shortcuts -->
-<dialog id="shortcuts-dialog" class="modal max-w-sm" aria-labelledby="shortcuts-title">
+<dialog id="shortcuts-dialog" closedby="any" class="modal max-w-sm" aria-labelledby="shortcuts-title">
   <div class="flex justify-between items-center border-b border-slate-200 dark:border-zinc-800/80 pb-3 mb-3">
     <h3 id="shortcuts-title" class="modal-title">Keyboard shortcuts</h3>
     <button class="btn-icon p-1" data-action="close-dialog" aria-label="Close">✕</button>
@@ -422,7 +422,7 @@
 </dialog>
 
 <!-- Add targets -->
-<dialog id="add-dialog" class="modal max-w-xl max-h-[92vh] overflow-y-auto" aria-labelledby="add-title">
+<dialog id="add-dialog" closedby="any" class="modal max-w-xl max-h-[92vh] overflow-y-auto" aria-labelledby="add-title">
   <div class="flex justify-between items-center border-b border-slate-200 dark:border-zinc-800/80 pb-3 mb-4">
     <h3 id="add-title" class="modal-title">
       <svg class="w-4 h-4 text-[#ff9900]" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><line x1="12" x2="12" y1="5" y2="19"></line><line x1="5" x2="19" y1="12" y2="12"></line></svg>
@@ -493,25 +493,25 @@
 </dialog>
 
 <!-- Settings -->
-<dialog id="settings-dialog" class="modal max-w-3xl p-0 max-h-[92vh] overflow-hidden" aria-labelledby="settings-title">
+<dialog id="settings-dialog" closedby="any" class="modal max-w-3xl p-0 max-h-[92vh] overflow-hidden" aria-labelledby="settings-title">
   <form id="settings-form" class="flex flex-col max-h-[92vh]" novalidate>
     <div class="flex justify-between items-center px-6 pt-5 pb-3">
       <h3 id="settings-title" class="modal-title text-base">Settings</h3>
       <button type="button" class="btn-icon p-1" data-action="close-dialog" aria-label="Close">✕</button>
     </div>
     <div class="px-6 border-b border-slate-200 dark:border-zinc-800 overflow-x-auto">
-      <div role="tablist" class="flex gap-1 text-xs font-semibold" id="settings-tabs">
-        <button type="button" role="tab" data-action="settings-tab" data-tab="sessions" aria-selected="true">Sessions</button>
-        <button type="button" role="tab" data-action="settings-tab" data-tab="sync" aria-selected="false">Sync</button>
-        <button type="button" role="tab" data-action="settings-tab" data-tab="storage" aria-selected="false">Storage</button>
-        <button type="button" role="tab" data-action="settings-tab" data-tab="backup" aria-selected="false">Backup</button>
-        <button type="button" role="tab" data-action="settings-tab" data-tab="interface" aria-selected="false">Interface</button>
+      <div role="tablist" aria-label="Settings sections" class="flex gap-1 text-xs font-semibold" id="settings-tabs">
+        <button type="button" role="tab" id="tab-sessions" data-action="settings-tab" data-tab="sessions" aria-selected="true" tabindex="0">Sessions</button>
+        <button type="button" role="tab" id="tab-sync" data-action="settings-tab" data-tab="sync" aria-selected="false" tabindex="-1">Sync</button>
+        <button type="button" role="tab" id="tab-storage" data-action="settings-tab" data-tab="storage" aria-selected="false" tabindex="-1">Storage</button>
+        <button type="button" role="tab" id="tab-backup" data-action="settings-tab" data-tab="backup" aria-selected="false" tabindex="-1">Backup</button>
+        <button type="button" role="tab" id="tab-interface" data-action="settings-tab" data-tab="interface" aria-selected="false" tabindex="-1">Interface</button>
       </div>
     </div>
 
     <div class="flex-1 overflow-y-auto px-6 py-5">
       <!-- Sessions -->
-      <section role="tabpanel" data-panel="sessions" class="flex flex-col gap-5">
+      <section role="tabpanel" aria-labelledby="tab-sessions" data-panel="sessions" class="flex flex-col gap-5">
         <p class="text-xs text-slate-500 dark:text-zinc-400">Shared sessions used for every target without its own. Saved cookies never leave the server — paste a new export to replace them.</p>
         <template id="cookie-field-template">
           <div class="flex flex-col gap-1.5 cookie-field">
@@ -538,7 +538,7 @@
       </section>
 
       <!-- Sync -->
-      <section role="tabpanel" data-panel="sync" class="hidden flex-col gap-6">
+      <section role="tabpanel" aria-labelledby="tab-sync" data-panel="sync" class="hidden flex-col gap-6">
         <div class="flex flex-col gap-2">
           <span class="text-xs font-bold">Automatic sync</span>
           <div class="seg self-start flex-wrap" id="interval-presets">
@@ -591,7 +591,7 @@
       </section>
 
       <!-- Storage -->
-      <section role="tabpanel" data-panel="storage" class="hidden flex-col gap-5">
+      <section role="tabpanel" aria-labelledby="tab-storage" data-panel="storage" class="hidden flex-col gap-5">
         <div class="grid grid-cols-2 sm:grid-cols-3 gap-3" id="storage-summary"></div>
         <div class="overflow-x-auto">
           <table class="min-w-full text-left text-xs">
@@ -622,7 +622,7 @@
       </section>
 
       <!-- Backup -->
-      <section role="tabpanel" data-panel="backup" class="hidden flex-col gap-5">
+      <section role="tabpanel" aria-labelledby="tab-backup" data-panel="backup" class="hidden flex-col gap-5">
         <div class="flex items-center justify-between gap-4">
           <div>
             <span class="text-xs font-bold">Export targets</span>
@@ -642,7 +642,7 @@
       </section>
 
       <!-- Interface -->
-      <section role="tabpanel" data-panel="interface" class="hidden flex-col gap-5">
+      <section role="tabpanel" aria-labelledby="tab-interface" data-panel="interface" class="hidden flex-col gap-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <span class="text-xs font-bold">Interface size</span>
@@ -677,7 +677,7 @@
 </dialog>
 
 <!-- Confirm -->
-<dialog id="confirm-dialog" class="modal max-w-sm" aria-labelledby="confirm-title">
+<dialog id="confirm-dialog" closedby="any" class="modal max-w-sm" aria-labelledby="confirm-title">
   <form method="dialog" class="flex flex-col gap-4">
     <div class="flex items-start gap-3">
       <div class="p-2 rounded-xl flex-shrink-0" data-slot="icon"></div>

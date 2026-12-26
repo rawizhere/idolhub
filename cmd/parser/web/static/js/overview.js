@@ -172,9 +172,13 @@ function sessionPills() {
   return `<div class="flex items-center gap-2 flex-wrap"><span class="text-xs font-semibold text-slate-500 dark:text-zinc-400">Sessions</span>${pills}</div>`;
 }
 
+let lastRecentSig = "";
+
 async function loadRecentStrip() {
   const grid = document.getElementById("recent-grid");
   if (!grid) return;
+  const sig = state.cachedProgress.map(t => `${t.platform}/${t.username}:${t.media_count || 0}`).join("|");
+  if (sig === lastRecentSig && grid.querySelector(".gallery-item")) return;
   if (recentAbort) recentAbort.abort();
   recentAbort = new AbortController();
   try {
@@ -182,9 +186,11 @@ async function loadRecentStrip() {
     if (!grid.isConnected) return;
     const section = document.getElementById("recent-section");
     if (!files.length) {
+      lastRecentSig = sig;
       section?.classList.add("hidden");
       return;
     }
+    lastRecentSig = sig;
     grid.innerHTML = files.map(f => mediaCard(f, { showCaption: false })).join("");
     // two full rows, never a ragged third: the column count follows the window width
     const cols = getComputedStyle(grid).gridTemplateColumns.split(" ").length;

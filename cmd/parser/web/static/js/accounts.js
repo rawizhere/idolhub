@@ -171,6 +171,11 @@ function setDefaultPlatform(p) {
   renderRows();
 }
 
+function todayLocal() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 function depthError() {
   if (depth === "last") {
     const n = Number($("add-max-posts").value);
@@ -179,7 +184,7 @@ function depthError() {
   if (depth === "since") {
     const v = $("add-since").value;
     if (!v) return "Pick a date.";
-    if (new Date(v) > new Date()) return "The date cannot be in the future.";
+    if (v > todayLocal()) return "The date cannot be in the future.";
   }
   return "";
 }

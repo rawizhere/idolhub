@@ -4,12 +4,15 @@ run:
 linters:
   default: standard
   enable:
+    - bodyclose
     - errcheck
+    - errorlint
     - govet
     - ineffassign
+    - misspell
+    - sqlclosecheck
     - staticcheck
     - unused
-    - misspell
 formatters:
   enable:
     - gofmt

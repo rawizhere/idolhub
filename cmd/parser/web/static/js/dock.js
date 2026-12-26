@@ -13,6 +13,7 @@ export function toggleBottomConsole(forceState) {
   filters.classList.toggle("hidden", !open);
   filters.classList.toggle("flex", open);
   document.getElementById("dock-toggle-chevron").style.transform = open ? "rotate(180deg)" : "";
+  document.querySelectorAll('[data-action="toggle-dock"][aria-expanded]').forEach(b => b.setAttribute("aria-expanded", open ? "true" : "false"));
   if (open) updateTerminal();
 }
 
