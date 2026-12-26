@@ -24,25 +24,34 @@ func account(platform, username string) (config.Account, bool) {
 	return config.Account{Account: store.Account{Platform: platform, Username: username}}, false
 }
 
+type Admission string
+
+const (
+	Accepted      Admission = "accepted"
+	AlreadyActive Admission = "already_active"
+	Blocked       Admission = "blocked"
+	Unavailable   Admission = "unavailable"
+)
+
 // StartScrape queues a sync and returns at once. It leaves active targets and paused sessions alone.
-func (o *Orchestrator) StartScrape(platform, username string, forceFull bool) {
+func (o *Orchestrator) StartScrape(platform, username string, forceFull bool) Admission {
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	defer o.unlockAndPersist()
 	log := slog.With("user", username, "platform", platform)
 	t, ok := o.targets[taskKey(platform, username)]
 	switch {
 	case o.ctx.Err() != nil:
-		return
+		return Unavailable
 	case !ok:
 		log.Warn("Skipping sync, the target is not ready yet")
-		return
+		return Unavailable
 	case t.active():
 		log.Warn("Scraping task already running or queued")
-		return
+		return AlreadyActive
 	}
 	if until, blocked := o.blockedLocked(platform, username); blocked {
 		log.Warn("Skipping sync, the session was rejected; save a new session to resume", "resume_after", until.Format(time.RFC3339))
-		return
+		return Blocked
 	}
 	t.forceFull = forceFull
 	t.Logs = []TaskLog{}
@@ -51,6 +60,7 @@ func (o *Orchestrator) StartScrape(platform, username string, forceFull bool) {
 	o.setStatusLocked(t, statusQueued, 0)
 	o.pending = append(o.pending, t)
 	o.dispatchLocked()
+	return Accepted
 }
 
 func (o *Orchestrator) dispatchLocked() {
@@ -185,7 +195,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 
 	key := taskKey(platform, username)
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	defer o.unlockAndPersist()
 	delete(o.running, key)
 	t.cancel = nil
 	if !cancelled && errors.Is(err, scraper.ErrAuthExpired) {
@@ -212,7 +222,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 			}
 			o.setStatusLocked(t, statusCompleted, 100)
 		}
-		o.recordRun(platform, username, started, full, newFiles, err, cancelled)
+		o.writes = append(o.writes, func() { o.recordRun(platform, username, started, full, newFiles, err, cancelled) })
 	}
 	o.dispatchLocked()
 }
@@ -232,8 +242,12 @@ func (o *Orchestrator) recordRun(platform, username string, started time.Time, f
 }
 
 func (o *Orchestrator) ConcurrencyChanged() {
+	select {
+	case o.wake <- struct{}{}:
+	default:
+	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	defer o.unlockAndPersist()
 	o.dispatchLocked()
 }
 
@@ -248,7 +262,7 @@ func (o *Orchestrator) IsActive(platform, username string) bool {
 // CancelScrape cancels the running or queued sync of a target. An empty platform cancels every target with that username.
 func (o *Orchestrator) CancelScrape(platform, username string) bool {
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	defer o.unlockAndPersist()
 	found := false
 	for _, t := range o.targets {
 		if !t.active() || !strings.EqualFold(t.Username, username) || (platform != "" && t.Platform != platform) {

@@ -493,3 +493,45 @@ func TestTaskLogKeepsLoggerAttrs(t *testing.T) {
 		t.Error("record did not reach the task logs")
 	}
 }
+
+func TestAdmissionAndPersistedPause(t *testing.T) {
+	f := newFixture(t, acc("twitter", "u"))
+	if got := f.StartScrape("twitter", "other", false); got != Unavailable {
+		t.Fatal(got)
+	}
+	if got := f.StartScrape("twitter", "u", false); got != Accepted {
+		t.Fatal(got)
+	}
+	if got := f.StartScrape("twitter", "u", false); got != AlreadyActive {
+		t.Fatal(got)
+	}
+	f.next().result <- scraper.ErrAuthExpired
+	f.waitStatus("twitter", "u", statusFailed)
+	f.wg.Wait()
+	if got := f.StartScrape("twitter", "u", false); got != Blocked {
+		t.Fatal(got)
+	}
+	again := New(f.mediaIndex, f.st, f.scrape)
+	again.Open()
+	defer again.Shutdown(t.Context())
+	if got := again.StartScrape("twitter", "u", false); got != Blocked {
+		t.Fatal(got)
+	}
+}
+
+func TestOverflowDisconnectsEventStream(t *testing.T) {
+	hub := newSSEHub()
+	ch := make(chan []byte, 1)
+	hub.clients[ch] = struct{}{}
+	hub.publish([]byte("first"))
+	hub.publish([]byte("terminal"))
+	<-ch
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatal("expected disconnect")
+		}
+	default:
+		t.Fatal("stream still connected")
+	}
+}

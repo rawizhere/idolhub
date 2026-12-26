@@ -1,7 +1,10 @@
 package orchestrator
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"idolhub/internal/store"
 	"log/slog"
 	"strings"
 	"time"
@@ -49,6 +52,7 @@ func (o *Orchestrator) blockLocked(platform, username string, rejected scraper.S
 	}
 	until := time.Now().Add(sessionPause)
 	o.blockUntil[sessionKey(platform, username)] = until
+	o.saveBlocksLocked()
 	slog.Warn("Session rejected; pausing the syncs that use it", "user", username, "platform", platform, "resume_after", until.Format(time.RFC3339))
 }
 
@@ -59,8 +63,9 @@ func (o *Orchestrator) ResetSessionBlock(platform, username string) {
 		key = taskKey(platform, username)
 	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	defer o.unlockAndPersist()
 	delete(o.blockUntil, key)
+	o.saveBlocksLocked()
 }
 
 func hintSessionRefresh(log *slog.Logger, err error) {
@@ -72,4 +77,28 @@ func hintSessionRefresh(log *slog.Logger, err error) {
 	case strings.Contains(err.Error(), "Cannot find query with id"):
 		log.Warn("Twitter changed its internal API and the new query id was not found; IdolHub needs an update")
 	}
+}
+
+const sessionBlocksSetting = "session_blocks"
+
+func loadBlocks(st *store.SettingsStore) map[string]time.Time {
+	var blocks map[string]time.Time
+	if raw, err := st.Get(context.Background(), sessionBlocksSetting); err == nil && json.Unmarshal([]byte(raw), &blocks) == nil && blocks != nil {
+		for k, v := range blocks {
+			if !time.Now().Before(v) {
+				delete(blocks, k)
+			}
+		}
+		return blocks
+	}
+	return make(map[string]time.Time)
+}
+
+func (o *Orchestrator) saveBlocksLocked() {
+	b, _ := json.Marshal(o.blockUntil)
+	o.writes = append(o.writes, func() {
+		if err := o.settings.Set(context.Background(), sessionBlocksSetting, string(b)); err != nil {
+			slog.Warn("Failed to save session pauses", "error", err)
+		}
+	})
 }
