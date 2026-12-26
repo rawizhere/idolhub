@@ -150,3 +150,46 @@ func TestVideoID(t *testing.T) {
 		}
 	}
 }
+
+func TestEnsureThumbnailM4V(t *testing.T) {
+	t.Chdir(t.TempDir())
+	target, _ := Open("instagram", "u", "")
+	write(t, target.Path("clip.m4v"), "video")
+	dest := target.thumbPaths("clip.m4v")[0]
+	write(t, dest, "")
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ffmpeg"), []byte("#!/bin/sh\nfor path do :; done\ncase \"$path\" in */.preview-*.jpg) printf image > \"$path\";; *) exit 1;; esac\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	path, ok := target.Thumbnail("clip.jpg")
+	if !ok || path != dest || !filled(path) {
+		t.Fatalf("preview %q, ok %v", path, ok)
+	}
+	if err := os.RemoveAll(target.Dir()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.EnsureThumbnail(t.Context(), "clip.m4v"); err == nil || exists(target.Dir()) {
+		t.Fatal("recreated removed account")
+	}
+}
+
+func TestVisibilityAndDeleteCounts(t *testing.T) {
+	target, video, _ := tiktokTarget(t)
+	write(t, target.Path(".hidden.jpg"), "x")
+	if err := os.Symlink(video, target.Path("link.jpg")); err != nil {
+		t.Fatal(err)
+	}
+	if names := target.Names(); len(names) != 1 || names[0] != video {
+		t.Fatalf("names %v", names)
+	}
+	result, err := target.DeleteSelected([]string{video, video, "missing.jpg", "link.jpg"})
+	if err != nil || result != (DeleteResult{Deleted: 1, Absent: 1, Failed: 1}) {
+		t.Fatalf("result %+v, error %v", result, err)
+	}
+	keep := filepath.Join(target.fastDir(), "unrelated")
+	write(t, keep, "data")
+	if err := target.Clear(); err != nil || !exists(keep) {
+		t.Fatalf("clear removed unrelated file or failed: %v", err)
+	}
+}

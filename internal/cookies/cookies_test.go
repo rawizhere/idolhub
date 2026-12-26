@@ -84,3 +84,14 @@ func TestParseErrorsHideCookieValues(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionExpiryAndDomainBoundary(t *testing.T) {
+	var raw string
+	for _, domain := range []string{"x.com", ".sub.X.com", "notx.com", "x.com.invalid"} {
+		raw += domain + "\tTRUE\t/\tTRUE\t0\ta\tb\n"
+	}
+	parsed, err := ParseNetscape(raw, "x.com")
+	if err != nil || len(parsed) != 2 || !parsed[0].Expires.IsZero() || parsed[1].Domain != ".sub.X.com" {
+		t.Fatalf("cookies %v, error %v", parsed, err)
+	}
+}

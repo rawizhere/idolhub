@@ -1,6 +1,9 @@
 package library
 
 import (
+	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -45,51 +48,139 @@ func (t Target) removeThumbs(name string) {
 
 func (t Target) findThumb(name string) (string, bool) {
 	for _, p := range t.thumbPaths(name) {
-		if _, err := os.Stat(p); err == nil {
+		base := Root
+		if p != filepath.Join(t.Dir(), thumbsName, stem(name)+".jpg") {
+			base = t.thumbsDir
+		}
+		if t.checkDirs(base, true) == nil && filled(p) {
 			return p, true
 		}
 	}
 	return "", false
 }
 
-func (t Target) RefreshThumbnail(name string) {
-	_ = download.GenerateThumbnail(t.Path(name), t.thumbPaths(name)[0])
+func (t Target) RefreshThumbnail(name string) error {
+	_, err := t.ensureThumbnail(context.Background(), name, true)
+	return err
 }
 
-// Thumbnail returns the preview file called thumbName, generating it when only the media file exists.
-func (t Target) Thumbnail(thumbName string) (string, bool) {
-	if p, ok := t.findThumb(thumbName); ok {
-		return p, true
+func (t Target) EnsureThumbnail(ctx context.Context, name string) (string, error) {
+	return t.ensureThumbnail(ctx, name, false)
+}
+
+func (t Target) ensureThumbnail(ctx context.Context, name string, refresh bool) (string, error) {
+	if !VisibleName(name) || !hasPreview(name) {
+		return "", ErrInvalidName
 	}
-	src := ""
-	for _, ext := range []string{".mp4", ".mov", ".webm", ".jpg", ".jpeg", ".png", ".webp"} {
-		name := stem(thumbName) + ext
-		if _, err := os.Stat(t.Path(name)); err == nil {
-			src = name
-			break
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	dst := t.thumbPaths(name)[0]
+	result := thumbFlight.DoChan(dst, func() (any, error) {
+		if !refresh {
+			if path, ok := t.findThumb(name); ok {
+				return path, nil
+			}
 		}
-	}
-	if src == "" {
-		return "", false
-	}
-	_, _, _ = thumbFlight.Do(t.thumbPaths(thumbName)[0], func() (any, error) {
-		thumbSlots <- struct{}{}
-		defer func() { <-thumbSlots }()
-		if _, ok := t.findThumb(thumbName); !ok {
-			t.RefreshThumbnail(src)
+		select {
+		case thumbSlots <- struct{}{}:
+			defer func() { <-thumbSlots }()
+		case <-ctx.Done():
+			return "", ctx.Err()
 		}
-		return nil, nil
+		src, err := t.OpenMedia(name)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = src.Close() }()
+		dir := filepath.Dir(dst)
+		if t.thumbsDir != "" {
+			if err := t.checkDirs(t.thumbsDir, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return "", err
+			}
+			if err := os.MkdirAll(t.fastDir(), 0755); err != nil {
+				return "", err
+			}
+		}
+		// Mkdir cannot recreate the account if it was cleared or renamed.
+		if err := os.Mkdir(dir, 0755); err != nil && !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			return "", ErrInvalidName
+		}
+		tmp, err := os.CreateTemp(dir, ".preview-*.jpg")
+		if err != nil {
+			return "", err
+		}
+		path := tmp.Name()
+		defer func() { _ = os.Remove(path) }()
+		if err := tmp.Close(); err != nil {
+			return "", err
+		}
+		if err := download.RenderThumbnail(ctx, src, path); err != nil {
+			return "", err
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if !filled(path) {
+			return "", errors.New("empty thumbnail")
+		}
+		before, err := src.Stat()
+		if err != nil {
+			return "", err
+		}
+		after, err := os.Lstat(t.Path(name))
+		if err != nil || !os.SameFile(before, after) {
+			return "", fs.ErrNotExist
+		}
+		return dst, os.Rename(path, dst)
 	})
-	return t.findThumb(thumbName)
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case r := <-result:
+		if r.Err != nil {
+			return "", r.Err
+		}
+		return r.Val.(string), nil
+	}
+}
+
+func (t Target) thumbnail(ctx context.Context, thumbName string) (string, error) {
+	if !VisibleName(thumbName) || filepath.Ext(thumbName) != ".jpg" {
+		return "", ErrInvalidName
+	}
+	if p, ok := t.findThumb(thumbName); ok {
+		return p, nil
+	}
+	for _, ext := range []string{".mp4", ".m4v", ".mov", ".webm", ".jpg", ".jpeg", ".png", ".webp"} {
+		name := stem(thumbName) + ext
+		if info, err := os.Lstat(t.Path(name)); err == nil && info.Mode().IsRegular() {
+			return t.EnsureThumbnail(ctx, name)
+		}
+	}
+	return "", fs.ErrNotExist
+}
+
+func (t Target) Thumbnail(name string) (string, bool) {
+	path, err := t.thumbnail(context.Background(), name)
+	return path, err == nil
+}
+
+func (t Target) OpenThumbnail(ctx context.Context, name string) (*os.File, error) {
+	path, err := t.thumbnail(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return openRegular(path)
 }
 
 func (t Target) EnsureVideoThumbnails() {
 	for _, name := range t.Names() {
-		if !download.IsVideo(name) {
-			continue
-		}
-		if _, ok := t.findThumb(name); !ok {
-			t.RefreshThumbnail(name)
+		if download.IsVideo(name) {
+			_, _ = t.EnsureThumbnail(context.Background(), name)
 		}
 	}
 }

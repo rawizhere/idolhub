@@ -11,9 +11,11 @@ import (
 	"io/fs"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -34,6 +36,7 @@ var staticAssets embed.FS
 const maxBodyBytes = 1 << 20
 
 type App struct {
+	settingsMu sync.Mutex
 	orch       *orchestrator.Orchestrator
 	mediaIndex *gallery.Index
 	st         *store.Store
@@ -60,8 +63,8 @@ var gzipPool = sync.Pool{
 
 type gzipResponseWriter struct {
 	http.ResponseWriter
-	gz          *gzip.Writer
-	compress    bool
+	gz *gzip.Writer
+
 	wroteHeader bool
 }
 
@@ -71,11 +74,11 @@ func (g *gzipResponseWriter) WriteHeader(code int) {
 	}
 	g.wroteHeader = true
 	h := g.Header()
-	if h.Get("Content-Encoding") == "" && compressibleType(h.Get("Content-Type")) {
+	if code >= 200 && code != 204 && code != 304 && code != 206 && h.Get("Content-Encoding") == "" && compressibleType(h.Get("Content-Type")) {
 		h.Del("Content-Length")
 		h.Set("Content-Encoding", "gzip")
-		h.Add("Vary", "Accept-Encoding")
-		g.compress = true
+		g.gz = gzipPool.Get().(*gzip.Writer)
+		g.gz.Reset(g.ResponseWriter)
 	}
 	g.ResponseWriter.WriteHeader(code)
 }
@@ -84,14 +87,14 @@ func (g *gzipResponseWriter) Write(b []byte) (int, error) {
 	if !g.wroteHeader {
 		g.WriteHeader(http.StatusOK)
 	}
-	if g.compress {
+	if g.gz != nil {
 		return g.gz.Write(b)
 	}
 	return g.ResponseWriter.Write(b)
 }
 
 func (g *gzipResponseWriter) Flush() {
-	if g.compress {
+	if g.gz != nil {
 		_ = g.gz.Flush()
 	}
 	if f, ok := g.ResponseWriter.(http.Flusher); ok {
@@ -112,23 +115,72 @@ func compressibleType(ct string) bool {
 		base == "image/svg+xml"
 }
 
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
+
+func acceptsGzip(h http.Header) bool {
+	for _, line := range h.Values("Accept-Encoding") {
+		for token := range strings.SplitSeq(line, ",") {
+			enc, params, err := mime.ParseMediaType(token)
+			if err != nil || enc != "gzip" {
+				continue
+			}
+			q, ok := params["q"]
+			if !ok {
+				return true
+			}
+			quality, err := strconv.ParseFloat(q, 64)
+			return err == nil && quality > 0 && quality <= 1
+		}
+	}
+	return false
+}
+
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Header().Add("Vary", "Accept-Encoding")
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" || r.URL.Path == "/api/events" || strings.HasPrefix(r.URL.Path, "/media/") || !acceptsGzip(r.Header) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		gz := gzipPool.Get().(*gzip.Writer)
+		g := &gzipResponseWriter{ResponseWriter: w}
 		defer func() {
-			_ = gz.Close()
-			gzipPool.Put(gz)
+			if g.gz != nil {
+				_ = g.gz.Close()
+				g.gz.Reset(nil)
+				gzipPool.Put(g.gz)
+			}
 		}()
-		gz.Reset(w)
-		next.ServeHTTP(&gzipResponseWriter{ResponseWriter: w, gz: gz}, r)
+		next.ServeHTTP(g, r)
+	})
+}
+
+func protectHost(next http.Handler) http.Handler {
+	allowed := map[string]bool{"localhost": true}
+	addr, _, _ := net.SplitHostPort(os.Getenv("ADDR"))
+	for _, host := range strings.Split(os.Getenv("ALLOWED_HOSTS")+","+addr, ",") {
+		if host = strings.TrimSpace(host); host != "" {
+			allowed[strings.ToLower(host)] = true
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+		// Literal IPs need no DNS lookup and support LAN and Docker clients.
+		if !allowed[host] && net.ParseIP(strings.Trim(host, "[]")) == nil {
+			http.Error(w, "Host not allowed", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	if typ, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || typ != "application/json" {
+		return errors.New("expected application/json")
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	return json.NewDecoder(r.Body).Decode(v)
 }
@@ -168,12 +220,14 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /gallery/{platform}/{username}/posts/page/{page}", a.handleGalleryPosts)
 	mux.HandleFunc("GET /media/{platform}/{username}/{file}", a.handleMedia)
 	mux.HandleFunc("GET /media/{platform}/{username}/thumbnails/{file}", a.handleThumbnail)
-	return securityHeaders(gzipMiddleware(mux))
+	return securityHeaders(protectHost(http.NewCrossOriginProtection().Handler(gzipMiddleware(mux))))
 }
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 
+	migCtx, migCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer migCancel()
 	st, err := store.Open("configs/idolhub.db")
 	if err != nil {
 		slog.Error("Failed to open store", "error", err)
@@ -204,15 +258,15 @@ func main() {
 		port = ":" + port
 	}
 
+	if addr := os.Getenv("ADDR"); addr != "" {
+		port = addr
+	}
 	srv := &http.Server{
 		Addr:              port,
 		Handler:           app.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
 		slog.Info("Starting IdolHub dashboard server", "addr", port)
@@ -223,7 +277,7 @@ func main() {
 	}()
 
 	// Before any sync: a scrape of an unmigrated account would adopt and rename the same files concurrently.
-	migCtx, migCancel := context.WithCancel(context.Background())
+
 	thumbsDir := cfg.ThumbnailsDir
 	for _, u := range scraper.MigrateInstagramVideoNames(migCtx, st.Posts, thumbsDir) {
 		mediaIndex.Invalidate("instagram", u)
@@ -235,22 +289,35 @@ func main() {
 	for _, acc := range config.GetConfig().Accounts {
 		mediaIndex.Invalidate(acc.Platform, acc.Username)
 	}
-	orch.Open()
+	integrityFailed := false
+	if migCtx.Err() == nil {
+		affected, err := library.QuarantineIncomplete(thumbsDir, func(platform, user string, fn func() error) error {
+			if err := migCtx.Err(); err != nil {
+				return err
+			}
+			if err := orch.RequireFullResync(platform, user); err != nil {
+				return err
+			}
+			return fn()
+		})
+		for _, t := range affected {
+			mediaIndex.Invalidate(t.Platform, t.Username)
+		}
+		if err != nil {
+			slog.Error("Media integrity check failed", "error", err)
+			integrityFailed = true
+			migCancel()
+		}
+	}
+	if migCtx.Err() == nil {
+		orch.Open()
+	}
 
 	guard := func(platform, username string, fn func() error) error {
 		return orch.WhenIdle(migCtx, platform, username, fn)
 	}
 	var background sync.WaitGroup
 	background.Go(func() {
-		// Integrity first: the thumbnail and codec migrations must not work from truncated files.
-		affected, err := library.QuarantineIncomplete(thumbsDir, guard)
-		if err != nil {
-			slog.Error("Media integrity check failed", "error", err)
-		}
-		for _, t := range affected {
-			mediaIndex.Invalidate(t.Platform, t.Username)
-			orch.RequestFullResync(t.Platform, t.Username)
-		}
 		if migCtx.Err() != nil {
 			return
 		}
@@ -259,9 +326,8 @@ func main() {
 		scraper.MigrateTwitterOrigPhotos(migCtx, st.Settings, thumbsDir, guard, mediaIndex.Invalidate)
 	})
 
-	sig := <-quit
-	migCancel()
-	slog.Info("Received signal, shutting down", "signal", sig)
+	<-migCtx.Done()
+	slog.Info("Shutting down")
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
@@ -286,6 +352,9 @@ func main() {
 	}
 	if err := st.Close(); err != nil {
 		slog.Warn("Failed to close store", "error", err)
+	}
+	if integrityFailed {
+		os.Exit(1)
 	}
 	slog.Info("Server exited gracefully")
 }
@@ -365,6 +434,7 @@ func (a *App) handleIGSessionStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 type ProgressResponse struct {
+	NextAutoSync     *time.Time                  `json:"next_auto_sync"`
 	Targets          []orchestrator.TaskProgress `json:"targets"`
 	GlobalLogs       []orchestrator.TaskLog      `json:"global_logs"`
 	LastSync         string                      `json:"last_sync"`
@@ -374,6 +444,7 @@ type ProgressResponse struct {
 func (a *App) handleProgress(w http.ResponseWriter, r *http.Request) {
 	c := config.GetConfig()
 	writeJSON(w, http.StatusOK, ProgressResponse{
+		NextAutoSync:     a.orch.NextAutoSync(),
 		Targets:          a.orch.GetAllProgress(c.Accounts),
 		GlobalLogs:       a.orch.GetGlobalLogs(),
 		LastSync:         a.orch.LastSyncTime().Format(time.RFC3339),
@@ -407,15 +478,22 @@ func (a *App) handleScrapeStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for _, acc := range targets {
-		slog.Info("Triggered sync for target", "user", acc.Username, "platform", acc.Platform, "force_full", req.ForceFull)
-		a.orch.StartScrape(acc.Platform, acc.Username, req.ForceFull)
+	status := orchestrator.Unavailable
+	results := make(map[string]orchestrator.Admission, len(targets))
+	for i, acc := range targets {
+		result := a.orch.StartScrape(acc.Platform, acc.Username, req.ForceFull)
+		results[acc.Platform+"/"+acc.Username] = result
+		if i == 0 {
+			status = result
+		} else if status != result {
+			status = "mixed"
+		}
 	}
 	target := req.Username
 	if !all {
 		target = targets[0].Username
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "started", "target": target})
+	writeJSON(w, http.StatusOK, map[string]any{"status": status, "target": target, "results": results})
 }
 
 type clearRequest struct {

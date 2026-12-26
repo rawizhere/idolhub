@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
+
 	"os"
 	"path/filepath"
 	"regexp"
@@ -37,6 +37,66 @@ func ValidName(s string) bool {
 	return s != "." && !strings.Contains(s, "..") && nameRe.MatchString(s)
 }
 
+func ValidThumbsDir(dir string) bool {
+	if dir == "" {
+		return true
+	}
+	clean := filepath.Clean(dir)
+	if clean == "." || clean == "/" || strings.ContainsRune(dir, 0) || strings.TrimSpace(dir) != dir || strings.Contains("/"+dir+"/", "/../") {
+		return false
+	}
+	abs, err := filepath.Abs(clean)
+	root, _ := filepath.Abs(Root)
+	return err == nil && abs != root && !strings.HasPrefix(abs, root+"/")
+}
+
+func VisibleName(name string) bool { return ValidName(name) && !inProgressName(name) }
+
+// Reject symlinked account and preview folders as well as symlinked files.
+func (t Target) checkDirs(base string, preview bool) error {
+	parts := []string{t.Platform, t.Username}
+	if preview {
+		parts = append(parts, thumbsName)
+	}
+	for _, part := range parts {
+		base = filepath.Join(base, part)
+		info, err := os.Lstat(base)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return ErrInvalidName
+		}
+	}
+	return nil
+}
+
+func openRegular(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrInvalidName
+	}
+	return f, nil
+}
+
+func (t Target) OpenMedia(name string) (*os.File, error) {
+	if !VisibleName(name) {
+		return nil, ErrInvalidName
+	}
+	if err := t.checkDirs(Root, false); err != nil {
+		return nil, err
+	}
+	return openRegular(t.Path(name))
+}
+
 type Target struct {
 	Platform, Username string
 	thumbsDir          string
@@ -47,7 +107,7 @@ func ValidUsername(s string) bool { return ValidName(s) && !strings.HasPrefix(s,
 
 // Open names a target's files; it touches nothing on disk. thumbsDir is the optional fast preview folder.
 func Open(platform, username, thumbsDir string) (Target, error) {
-	if !ValidUsername(platform) || !ValidUsername(username) {
+	if !ValidUsername(platform) || !ValidUsername(username) || !ValidThumbsDir(thumbsDir) {
 		return Target{}, fmt.Errorf("%w: %q/%q", ErrInvalidName, platform, username)
 	}
 	return Target{Platform: platform, Username: username, thumbsDir: thumbsDir}, nil
@@ -113,19 +173,28 @@ func (t Target) Names() []string {
 }
 
 func (t Target) entries() []fs.DirEntry {
+	if t.checkDirs(Root, false) != nil {
+		return nil
+	}
 	entries, err := os.ReadDir(t.Dir())
 	if err != nil {
 		return nil
 	}
-	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool { return e.IsDir() || inProgressName(e.Name()) })
+	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool { return !e.Type().IsRegular() || !VisibleName(e.Name()) })
 }
 
 func (t Target) Clear() error {
+	if err := t.checkDirs(Root, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	if err := os.RemoveAll(t.Dir()); err != nil {
 		return err
 	}
 	if fast := t.fastDir(); fast != "" {
-		if err := os.RemoveAll(fast); err != nil {
+		if err := t.checkDirs(t.thumbsDir, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err := os.RemoveAll(filepath.Join(fast, thumbsName)); err != nil {
 			return err
 		}
 	}
@@ -179,23 +248,46 @@ func (t Target) RenameFile(from, to string) error {
 	return nil
 }
 
-// Delete removes media files with their previews and returns how many are gone. A full sync can fetch them again.
+type DeleteResult struct {
+	Deleted int `json:"deleted"`
+	Absent  int `json:"absent"`
+	Failed  int `json:"failed"`
+}
+
 func (t Target) Delete(names []string) (int, error) {
-	for _, n := range names {
-		if !ValidName(n) {
-			return 0, fmt.Errorf("%w: %q", ErrInvalidName, n)
+	result, err := t.DeleteSelected(names)
+	return result.Deleted, err
+}
+
+func (t Target) DeleteSelected(names []string) (DeleteResult, error) {
+	var result DeleteResult
+	seen := map[string]bool{}
+	for _, name := range names {
+		if !VisibleName(name) {
+			return result, ErrInvalidName
 		}
+		seen[name] = true
 	}
 	var gone []string
-	for _, n := range names {
-		if err := removeIfExists(t.Path(n)); err != nil {
-			slog.Warn("Failed to delete media file", "user", t.Username, "platform", t.Platform, "file", n, "error", err)
-			continue
+	for name := range seen {
+		f, err := t.OpenMedia(name)
+		if err == nil {
+			_ = f.Close()
+			err = os.Remove(t.Path(name))
 		}
-		t.removeThumbs(n)
-		gone = append(gone, n)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			result.Absent++
+		case err != nil:
+			result.Failed++
+			continue
+		default:
+			result.Deleted++
+		}
+		t.removeThumbs(name)
+		gone = append(gone, name)
 	}
-	return len(gone), t.forget(gone)
+	return result, t.forget(gone)
 }
 
 func (t Target) SetDuplicateAside(name string) error { return t.setAside(duplicatesDir, name) }
