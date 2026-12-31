@@ -7,7 +7,7 @@ const feeds = new Map();
 
 export const feedOf = (grid) => feeds.get(grid);
 
-function fromHTML(html) {
+export function fromHTML(html) {
   const tpl = document.createElement("template");
   tpl.innerHTML = html;
   return tpl.content.firstElementChild;
@@ -120,7 +120,9 @@ export function createFeed(grid, { heading = () => "", loadMore = () => {}, onDr
     get more() { return more; },
     get failed() { return failed; },
     set(list, hasMore) {
-      items = list;
+      // an unchanged tile keeps its element, so a reload does not flicker or lose focus
+      const old = new Map(items.map(i => [i.html, i]));
+      items = list.map(i => old.get(i.html) || i);
       more = hasMore;
       loading = null;
       failed = false;

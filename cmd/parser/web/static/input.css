@@ -103,7 +103,7 @@
   .pill[aria-pressed="true"] { @apply bg-[#ff9900] hover:bg-[#ff9900] text-black dark:text-black hover:text-black border-[#ff9900] font-bold shadow-2xs; }
   .seg { @apply flex items-center gap-0.5 bg-slate-100 dark:bg-zinc-950 p-0.5 rounded-lg border border-slate-200 dark:border-zinc-800; }
   .seg > button {
-    @apply inline-flex flex-1 items-center justify-center gap-1 whitespace-nowrap text-xs font-semibold px-2.5 py-1 rounded-md cursor-pointer transition-colors text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white;
+    @apply [&>svg]:shrink-0 inline-flex flex-1 items-center justify-center gap-1 whitespace-nowrap text-xs font-semibold px-2.5 py-1 rounded-md cursor-pointer transition-colors text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white;
   }
   .seg > button[aria-pressed="true"] { @apply bg-[#ff9900] text-black dark:text-black hover:text-black font-bold shadow-2xs; }
 
@@ -193,17 +193,6 @@
   }
 }
 
-/* Gallery Grid Item: defer rendering only below the initial fold */
-.gallery-item {
-  width: 100%;
-}
-.gallery-item:nth-child(n+13) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 11rem;
-}
-.density-compact .gallery-item:nth-child(n+13) {
-  contain-intrinsic-size: auto 7rem;
-}
 .post-card:nth-child(n+4) {
   content-visibility: auto;
   contain-intrinsic-size: auto 20rem;

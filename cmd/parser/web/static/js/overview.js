@@ -243,6 +243,7 @@ async function renderMediaFeed(container) {
     const { files, more } = await fetchRecent(feedParams(kind, 0));
     if (!grid.isConnected) return;
     feedOf(grid).set(files.map(feedItem), more);
+    openLinkedSlide(grid);
     note.textContent = files.length ? "" : (kind === "new" ? "The last sync added no files." : "Nothing downloaded yet.");
     note.classList.toggle("hidden", files.length > 0);
   } catch (err) {
@@ -256,10 +257,13 @@ const feedParams = (kind, offset) => ({ limit: FEED_PAGE, offset, ...(kind === "
 
 async function loadFeedPage(grid) {
   const { items } = feedOf(grid);
-  const { files, more } = await fetchRecent(feedParams(grid.dataset.feed, items.length));
-  // a sync can shift the pages, so a file may come twice
   const seen = new Set(items.map(i => i.url));
-  return { items: files.filter(f => !seen.has(f.url)).map(feedItem), more };
+  for (let offset = items.length; ; offset += FEED_PAGE) {
+    const { files, more } = await fetchRecent(feedParams(grid.dataset.feed, offset));
+    // a sync can shift the pages, so a file may come twice
+    const fresh = files.filter(f => !seen.has(f.url));
+    if (fresh.length || !more) return { items: fresh.map(feedItem), more };
+  }
 }
 
 export function renderOverviewDashboard() {

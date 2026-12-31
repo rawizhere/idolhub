@@ -72,14 +72,13 @@ export function formatDuration(ms) {
   return `${Math.floor(min / 60)}h ${min % 60}m`;
 }
 
-// An open modal makes the rest of the page inert, so toasts move into it to stay visible and clickable.
-function hostToasts() {
+// An open dialog or viewer takes the focus and clicks, so toasts move into it to stay visible and clickable.
+export function hostToasts(host = [...document.querySelectorAll("dialog[open]")].at(-1) || document.querySelector(".pswp") || document.body) {
   const container = document.getElementById("toast-container");
-  const host = [...document.querySelectorAll("dialog[open]")].at(-1) || document.body;
   if (container && container.parentElement !== host) host.append(container);
   return container;
 }
-document.addEventListener("close", hostToasts, true);
+document.addEventListener("close", () => hostToasts(), true);
 
 // toastError keeps a failure on screen longer and offers the button that solves it.
 export const toastError = (message, label, run) => toast(message, "error", 15000, { label, run });
@@ -88,7 +87,7 @@ export function toast(message, type = "info", timeout = 3500, action = null) {
   const container = hostToasts();
   if (!container) return;
   // a failure that repeats, such as polling a stopped server, replaces its earlier toast
-  if (action) [...container.children].find(t => t.dataset.message === message)?.remove();
+  if (action && type === "error") [...container.children].find(t => t.dataset.message === message)?.remove();
   const svgPaths = {
     success: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
     error: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
@@ -102,9 +101,9 @@ export function toast(message, type = "info", timeout = 3500, action = null) {
   const t = tones[type] || tones.info;
   const el = document.createElement("div");
   el.setAttribute("role", type === "error" ? "alert" : "status");
-  el.className = `pointer-events-auto flex items-start gap-2.5 ${t.bg} border shadow-xl rounded-xl pl-3 pr-3.5 py-2.5 max-w-sm text-xs font-medium translate-y-2 opacity-0 transition-all duration-200 backdrop-blur-md`;
+  el.className = `pointer-events-auto flex items-center gap-2.5 ${t.bg} border shadow-xl rounded-xl pl-3 pr-3.5 py-2.5 max-w-sm text-xs font-medium translate-y-2 opacity-0 transition-all duration-200 backdrop-blur-md`;
   el.innerHTML = `
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4 ${t.iconColor} mt-0.5 flex-shrink-0">${svgPaths[type] || svgPaths.info}</svg>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4 ${t.iconColor} flex-shrink-0">${svgPaths[type] || svgPaths.info}</svg>
     <span class="flex-1 leading-relaxed">${escapeHtml(message)}</span>
     ${action ? `<button data-toast-action class="tap font-bold underline whitespace-nowrap cursor-pointer">${escapeHtml(action.label)}</button>` : ""}
     <button data-toast-close class="tap inline-flex items-center justify-center opacity-80 hover:opacity-100 cursor-pointer flex-shrink-0 -my-1" aria-label="Dismiss">
@@ -120,6 +119,7 @@ export function toast(message, type = "info", timeout = 3500, action = null) {
   el.querySelector("[data-toast-close]").addEventListener("click", close);
   el.querySelector("[data-toast-action]")?.addEventListener("click", () => { close(); action.run(); });
   setTimeout(close, timeout);
+  return close;
 }
 
 // Dialogs are native <dialog>: showModal traps focus, Esc closes, and the backdrop click is handled below.
