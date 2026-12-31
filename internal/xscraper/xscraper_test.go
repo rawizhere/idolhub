@@ -174,7 +174,7 @@ func TestSendGivesUpOnCancel(t *testing.T) {
 func TestTimelineClosesAfterCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	ch := testScraper(t).GetTweets(ctx, "idol", 10)
+	ch := testScraper(t).GetTweets(ctx, "idol", "", 10)
 	timeout := time.After(5 * time.Second)
 	for {
 		select {

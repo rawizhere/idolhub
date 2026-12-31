@@ -129,6 +129,8 @@ func newScraper(cookies string) (*Scraper, error) {
 type TweetResult struct {
 	Tweet
 	Error error
+	// Next is the cursor of the following page, set on the last tweet of a page.
+	Next string
 }
 
 // send delivers r unless ctx ends first, so a reader that cancels and walks away never blocks the sender.
@@ -141,18 +143,29 @@ func send(ctx context.Context, ch chan<- *TweetResult, r *TweetResult) bool {
 	}
 }
 
+// maxEmptyPages: a page can hold only deleted or hidden tweets, so read past one of those before giving up.
+const maxEmptyPages = 1
+
 func (s *Scraper) timeline(ctx context.Context, ch chan<- *TweetResult, op string, vars map[string]any, max int, referer string) {
+	empty := 0
 	for sent := 0; sent < max; {
 		tweets, next, err := s.doTimelinePage(ctx, op, vars, referer)
 		if err != nil {
 			send(ctx, ch, &TweetResult{Error: err})
 			return
 		}
-		if len(tweets) == 0 {
+		if len(tweets) > 0 {
+			empty = 0
+		} else if empty++; empty > maxEmptyPages {
 			return
 		}
-		for _, tw := range tweets {
-			if sent >= max || !send(ctx, ch, &TweetResult{Tweet: *tw}) {
+		// a page is never cut at max, so the last cursor always covers everything that was sent
+		for i, tw := range tweets {
+			r := &TweetResult{Tweet: *tw}
+			if i == len(tweets)-1 {
+				r.Next = next
+			}
+			if !send(ctx, ch, r) {
 				return
 			}
 			sent++
@@ -164,18 +177,18 @@ func (s *Scraper) timeline(ctx context.Context, ch chan<- *TweetResult, op strin
 	}
 }
 
-// GetTweets returns own tweets of a user, oldest pagination handled by cursor.
+// GetTweets returns own tweets of a user, from the given page cursor or from the top when it is empty.
 // When ctx is cancelled the channel can close without an error, so check ctx.Err() before trusting a complete result.
-func (s *Scraper) GetTweets(ctx context.Context, screenName string, max int) <-chan *TweetResult {
-	return s.userTimeline(ctx, opUserTweets, screenName, max)
+func (s *Scraper) GetTweets(ctx context.Context, screenName, cursor string, max int) <-chan *TweetResult {
+	return s.userTimeline(ctx, opUserTweets, screenName, cursor, max)
 }
 
 // GetMediaTweets returns tweets with media attached. It treats cancellation like GetTweets.
-func (s *Scraper) GetMediaTweets(ctx context.Context, screenName string, max int) <-chan *TweetResult {
-	return s.userTimeline(ctx, opUserMedia, screenName, max)
+func (s *Scraper) GetMediaTweets(ctx context.Context, screenName, cursor string, max int) <-chan *TweetResult {
+	return s.userTimeline(ctx, opUserMedia, screenName, cursor, max)
 }
 
-func (s *Scraper) userTimeline(ctx context.Context, op, screenName string, max int) <-chan *TweetResult {
+func (s *Scraper) userTimeline(ctx context.Context, op, screenName, cursor string, max int) <-chan *TweetResult {
 	// The web app always sends its page URL as referer on graphql XHRs.
 	referer := "https://x.com/" + url.PathEscape(screenName) + "/"
 	ch := make(chan *TweetResult)
@@ -201,6 +214,9 @@ func (s *Scraper) userTimeline(ctx context.Context, op, screenName string, max i
 			vars["includePromotedContent"] = true
 			vars["withCommunity"] = true
 			vars["withQuickPromoteEligibilityTweetFields"] = false
+		}
+		if cursor != "" {
+			vars["cursor"] = cursor
 		}
 		s.timeline(ctx, ch, op, vars, max, referer)
 	}()

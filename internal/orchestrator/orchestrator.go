@@ -88,21 +88,22 @@ type Orchestrator struct {
 	stop      context.CancelFunc
 	wg        sync.WaitGroup
 
-	writeMu    sync.Mutex
-	writes     []func()
-	wake       chan struct{}
-	nextSync   time.Time
-	mu         sync.RWMutex
-	open       bool
-	renames    int
-	held       map[string]bool
-	targets    map[string]*target
-	pending    []*target
-	running    map[string]*target
-	blockUntil map[string]time.Time
-	fullResync map[string]bool
-	globalLogs []TaskLog
-	lastSync   time.Time
+	writeMu     sync.Mutex
+	writes      []func()
+	wake        chan struct{}
+	nextSync    time.Time
+	mu          sync.RWMutex
+	open        bool
+	renames     int
+	held        map[string]bool
+	targets     map[string]*target
+	pending     []*target
+	running     map[string]*target
+	blockUntil  map[string]time.Time
+	fullResync  map[string]bool
+	checkpoints map[string]checkpoint
+	globalLogs  []TaskLog
+	lastSync    time.Time
 }
 
 func taskKey(platform, username string) string {
@@ -113,23 +114,24 @@ func taskKey(platform, username string) string {
 func New(mediaIndex *gallery.Index, st *store.Store, scrape ScrapeFunc) *Orchestrator {
 	ctx, stop := context.WithCancel(context.Background())
 	return &Orchestrator{
-		scrape:     scrape,
-		mediaIndex: mediaIndex,
-		accounts:   st.Accounts,
-		posts:      st.Posts,
-		settings:   st.Settings,
-		runs:       st.Runs,
-		events:     newSSEHub(),
-		logEvents:  make(chan logEvent, 4096),
-		ctx:        ctx,
-		stop:       stop,
-		held:       make(map[string]bool),
-		targets:    make(map[string]*target),
-		running:    make(map[string]*target),
-		blockUntil: loadBlocks(st.Settings),
-		wake:       make(chan struct{}, 1),
-		fullResync: loadFullResync(st.Settings),
-		lastSync:   time.Now(),
+		scrape:      scrape,
+		mediaIndex:  mediaIndex,
+		accounts:    st.Accounts,
+		posts:       st.Posts,
+		settings:    st.Settings,
+		runs:        st.Runs,
+		events:      newSSEHub(),
+		logEvents:   make(chan logEvent, 4096),
+		ctx:         ctx,
+		stop:        stop,
+		held:        make(map[string]bool),
+		targets:     make(map[string]*target),
+		running:     make(map[string]*target),
+		blockUntil:  loadBlocks(st.Settings),
+		wake:        make(chan struct{}, 1),
+		fullResync:  loadFullResync(st.Settings),
+		checkpoints: loadCheckpoints(st.Settings),
+		lastSync:    time.Now(),
 	}
 }
 
@@ -212,6 +214,7 @@ func (o *Orchestrator) syncTargetsLocked() {
 		}
 		delete(o.targets, key)
 	}
+	o.pruneCheckpointsLocked(current)
 	known := len(o.fullResync)
 	maps.DeleteFunc(o.fullResync, func(key string, _ bool) bool { return !current[key] })
 	if len(o.fullResync) != known {
@@ -303,7 +306,10 @@ func (o *Orchestrator) WhenIdle(ctx context.Context, platform, username string, 
 func (o *Orchestrator) ResetTarget(platform, username string) {
 	o.mu.Lock()
 	defer o.unlockAndPersist()
-	if t, ok := o.targets[taskKey(platform, username)]; ok {
+	key := taskKey(platform, username)
+	o.dropCheckpointLocked(key)
+	if t, ok := o.targets[key]; ok {
+		t.resyncAgain = t.active()
 		t.watermark, t.UpdatedAt = time.Time{}, time.Time{}
 		t.NewCount, t.backfilled = 0, false
 		if t.active() {
@@ -351,6 +357,11 @@ func (o *Orchestrator) renameLocked(platform, from, to string) {
 		delete(o.blockUntil, oldKey)
 		o.blockUntil[newKey] = until
 		o.saveBlocksLocked()
+	}
+	if cp, ok := o.checkpoints[oldKey]; ok {
+		delete(o.checkpoints, oldKey)
+		o.checkpoints[newKey] = cp
+		o.saveCheckpointsLocked()
 	}
 	if o.fullResync[oldKey] {
 		delete(o.fullResync, oldKey)
@@ -439,6 +450,7 @@ func (o *Orchestrator) RequireFullResync(platform, username string) error {
 	if t := o.running[key]; t != nil {
 		t.resyncAgain = true
 	}
+	o.dropCheckpointLocked(key)
 	o.fullResync[key] = true
 	result := o.saveFullResyncLocked()
 	o.unlockAndPersist()
