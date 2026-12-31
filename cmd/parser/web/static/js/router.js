@@ -40,10 +40,22 @@ function routeFromState() {
   return qs ? `/?${qs}` : "/";
 }
 
+const here = () => location.pathname + location.search;
+
+let shown = here();
+
+// routeMoved tells whether the browser moved to another target, view or filter since the last call, not only to another slide.
+export function routeMoved() {
+  const moved = here() !== shown;
+  shown = here();
+  return moved;
+}
+
 // syncUrl records the current state; push=true creates a history entry so Back returns here.
 export function syncUrl({ push = false } = {}) {
   const url = routeFromState();
-  if (url === location.pathname + location.search) return;
+  shown = url;
+  if (url === here()) return;
   if (push) history.pushState(null, "", url);
   else history.replaceState(null, "", url);
 }
@@ -51,10 +63,24 @@ export function syncUrl({ push = false } = {}) {
 // The open lightbox slide lives in the hash so a link can point at one file.
 export function slideFromHash() {
   const m = location.hash.match(/^#f=(.+)$/);
-  return m ? decodeURIComponent(m[1]) : "";
+  try { return m ? decodeURIComponent(m[1]) : ""; } catch (_) { return m[1]; }
 }
 
+// setSlideHash gives an opened file its own history entry, so Back closes it; paging then updates that entry.
 export function setSlideHash(filename) {
-  const base = location.pathname + location.search;
-  history.replaceState(history.state, "", filename ? `${base}#f=${encodeURIComponent(filename)}` : base);
+  const url = `${here()}#f=${encodeURIComponent(filename)}`;
+  if (slideFromHash()) history.replaceState(history.state, "", url);
+  else history.pushState({ viewer: true }, "", url);
+}
+
+export const ownsSlideEntry = () => Boolean(history.state?.viewer);
+
+// adoptSlideEntry marks an entry that a typed #f= link created on top of the open gallery.
+export const adoptSlideEntry = () => history.replaceState({ viewer: true }, "", location.href);
+
+export const dropSlideHash = () => history.replaceState(null, "", here());
+
+export function leaveSlide() {
+  if (ownsSlideEntry()) history.back();
+  else dropSlideHash();
 }

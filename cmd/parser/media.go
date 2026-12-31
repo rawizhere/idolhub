@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"idolhub/internal/config"
@@ -17,7 +18,7 @@ import (
 	"idolhub/internal/orchestrator"
 )
 
-const maxBulkFiles = 2000
+const maxBulkFiles = 100_000
 
 func openTarget(platform, username string) (library.Target, error) {
 	return library.Open(platform, username, config.GetConfig().ThumbnailsDir)
@@ -77,17 +78,25 @@ func openSelection(platform, username string, names []string) (library.Target, e
 }
 
 // handleMediaZip streams the selected files as an uncompressed zip; media is already compressed.
-// It takes a regular form post so the browser handles the download natively.
+// It takes a regular form post so the browser handles the download natively. With check=1 it only validates the request.
 func (a *App) handleMediaZip(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBulkBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	names := r.PostForm["file"]
+	// one field for all names: Go rejects forms with more than 10000 fields
+	if list := r.PostForm.Get("files"); list != "" {
+		names = strings.Split(list, ",")
+	}
 	t, err := openSelection(r.PostForm.Get("platform"), r.PostForm.Get("username"), names)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if r.PostForm.Get("check") != "" {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
@@ -145,7 +154,7 @@ const undoWindow = 15 * time.Second
 // handleMediaDelete hides the selected files at once and deletes them for good after undoWindow. A later full resync may fetch them again.
 func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 	var req mediaDeleteRequest
-	if err := decodeJSON(w, r, &req); err != nil {
+	if err := decodeJSONUpTo(maxBulkBodyBytes, w, r, &req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

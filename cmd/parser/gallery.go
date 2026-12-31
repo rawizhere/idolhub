@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -64,13 +65,41 @@ func nextPageURL(r *http.Request, section string, page int, more bool) string {
 	if !more {
 		return ""
 	}
+	q := r.URL.Query()
+	q.Del("file")
 	return "/gallery/" + url.PathEscape(r.PathValue("platform")) + "/" + url.PathEscape(r.PathValue("username")) + section +
-		"/page/" + strconv.Itoa(page+1) + "?" + r.URL.Query().Encode()
+		"/page/" + strconv.Itoa(page+1) + "?" + q.Encode()
+}
+
+// loadPages returns the requested page. If ?file= names a file on a later page, it returns every page up to that one.
+func loadPages[T any](r *http.Request, load func(page int) (gallery.Page[T], error), has func(item T, file string) bool) (gallery.Page[T], int, error) {
+	page := pageParam(r)
+	first, err := load(page)
+	file := r.URL.Query().Get("file")
+	if err != nil || !library.VisibleName(file) {
+		return first, page, err
+	}
+	all, next := first, first
+	for last := page; ; {
+		if slices.ContainsFunc(next.Items, func(item T) bool { return has(item, file) }) {
+			return all, last, nil
+		}
+		if !next.More {
+			return first, page, nil
+		}
+		last++
+		if next, err = load(last); err != nil {
+			return first, page, err
+		}
+		all.Items = slices.Concat(all.Items, next.Items)
+		all.More = next.More
+	}
 }
 
 func (a *App) handleGalleryFiles(w http.ResponseWriter, r *http.Request) {
-	page := pageParam(r)
-	res, err := a.mediaIndex.Files(r.PathValue("platform"), r.PathValue("username"), galleryFilter(r.URL.Query()), page)
+	res, page, err := loadPages(r, func(page int) (gallery.Page[gallery.File], error) {
+		return a.mediaIndex.Files(r.PathValue("platform"), r.PathValue("username"), galleryFilter(r.URL.Query()), page)
+	}, func(f gallery.File, name string) bool { return f.Filename == name })
 	if err != nil {
 		galleryError(w, err)
 		return
@@ -86,9 +115,31 @@ func (a *App) handleGalleryFiles(w http.ResponseWriter, r *http.Request) {
 	templ.Handler(templates.GalleryGridPage(files, nextPageURL(r, "", page, res.More))).ServeHTTP(w, r)
 }
 
+// handleGalleryNames lists every file that matches the filters, for "Select all".
+func (a *App) handleGalleryNames(w http.ResponseWriter, r *http.Request) {
+	names := []string{}
+	// shortcut: every page filters the whole account again, add an unpaged query to internal/gallery if this gets slow
+	for page, more := 1, true; more; page++ {
+		res, err := a.mediaIndex.Files(r.PathValue("platform"), r.PathValue("username"), galleryFilter(r.URL.Query()), page)
+		if err != nil {
+			galleryError(w, err)
+			return
+		}
+		for _, f := range res.Items {
+			names = append(names, f.Filename)
+		}
+		more = res.More
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"files": names})
+}
+
 func (a *App) handleGalleryPosts(w http.ResponseWriter, r *http.Request) {
-	page := pageParam(r)
-	res, err := a.mediaIndex.Posts(r.PathValue("platform"), r.PathValue("username"), galleryFilter(r.URL.Query()), page)
+	res, page, err := loadPages(r, func(page int) (gallery.Page[gallery.Post], error) {
+		return a.mediaIndex.Posts(r.PathValue("platform"), r.PathValue("username"), galleryFilter(r.URL.Query()), page)
+	}, func(p gallery.Post, name string) bool {
+		return slices.ContainsFunc(p.Files, func(f gallery.File) bool { return f.Filename == name })
+	})
 	if err != nil {
 		galleryError(w, err)
 		return

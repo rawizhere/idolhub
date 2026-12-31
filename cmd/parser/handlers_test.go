@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -251,5 +253,64 @@ func TestPlatformsDescribeEveryCapability(t *testing.T) {
 		if !strings.Contains(p["profile"].(string), "{user}") {
 			t.Errorf("profile link %v has no {user}", p["profile"])
 		}
+	}
+}
+
+func TestSelectAllCoversEveryPageOfTheFilter(t *testing.T) {
+	h, _, _ := newServer(t)
+	for i := range 130 {
+		writeFile(t, fmt.Sprintf("%s/2023-05-06_07-08-09_%03d.jpg", aliceDir, i))
+	}
+	writeFile(t, filepath.Join(aliceDir, "2023-05-06_07-08-09_clip.mp4"))
+	for query, want := range map[string]int{"": 132, "?filter=image&year=2023": 130, "?filter=video": 1, "?q=nothing": 0} {
+		var got struct{ Files []string }
+		w := do(h, "GET", "/gallery/twitter/alice/names"+query, "")
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.Files == nil || len(got.Files) != want {
+			t.Errorf("names%s: %d files, want %d (status %d, %v)", query, len(got.Files), want, w.Code, err)
+		}
+	}
+}
+
+func TestGalleryLoadsUpToTheLinkedFile(t *testing.T) {
+	h, _, _ := newServer(t)
+	for i := range 199 {
+		writeFile(t, fmt.Sprintf("%s/2023-05-06_07-08-09_%03d.jpg", aliceDir, i))
+	}
+	tiles := func(target string) (int, string) {
+		body := do(h, "GET", target, "").Body.String()
+		_, next, _ := strings.Cut(body, `data-next-url="`)
+		next, _, _ = strings.Cut(next, `"`)
+		return strings.Count(body, "data-filename="), next
+	}
+	first, firstNext := tiles("/gallery/twitter/alice?sort=desc")
+	// newest first, so _100 is on page 3 of 5
+	got, next := tiles("/gallery/twitter/alice?sort=desc&file=2023-05-06_07-08-09_100.jpg")
+	if got != 3*first || !strings.Contains(next, "/page/4?") || strings.Contains(next, "file=") {
+		t.Errorf("linked file: %d tiles, next %q, want %d tiles and page 4", got, next, 3*first)
+	}
+	if got, next := tiles("/gallery/twitter/alice?sort=desc&file=gone.jpg"); got != first || next != firstNext {
+		t.Errorf("missing file: %d tiles, next %q, want page one", got, next)
+	}
+}
+
+func TestBulkRequestsTakeThousandsOfFiles(t *testing.T) {
+	h, _, _ := newServer(t)
+	names := []string{aliceFile}
+	for i := range 12_000 {
+		names = append(names, fmt.Sprintf("2023-05-06_07-08-09_a-rather-long-file-name-that-fills-the-request-body-up-to-the-old-limit-%05d.jpg", i))
+	}
+	form := url.Values{"platform": {"twitter"}, "username": {"alice"}, "files": {strings.Join(names, ",")}}
+	r := httptest.NewRequest("POST", "/api/media/zip", strings.NewReader(form.Encode()))
+	r.Host = "localhost"
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/zip" {
+		t.Errorf("zip: %d %.200s", w.Code, w.Body)
+	}
+
+	body, _ := json.Marshal(mediaDeleteRequest{Platform: "twitter", Username: "alice", Files: names})
+	if w := do(h, "POST", "/api/media/delete", string(body)); w.Code != http.StatusOK || exists(filepath.Join(aliceDir, aliceFile)) {
+		t.Errorf("delete: %d %.200s", w.Code, w.Body)
 	}
 }

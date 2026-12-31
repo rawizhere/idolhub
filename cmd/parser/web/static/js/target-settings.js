@@ -149,24 +149,20 @@ export function renderPauseState() {
 export async function renderTargetSettings() {
   const t = state.target;
   if (!t) return;
-  try {
-    const [accounts, runs] = await Promise.all([listAccounts(), fetchRuns(t.platform, t.username)]);
-    account = accounts.find(a => a.platform === t.platform && a.username.toLowerCase() === t.username.toLowerCase()) || null;
-    if (!account) return;
-    fillForm(account);
-    baseline = JSON.stringify(readForm());
-    showPlatformFields($("target-settings"), [account.platform]);
-    $("ts-username").value = account.username;
-    $("ts-rename-btn").disabled = true;
-    $("ts-rename-error").classList.add("hidden");
-    renderSession();
-    renderPauseState();
-    renderRuns(runs);
-    syncSaveBar();
-    refreshPreview();
-  } catch (err) {
-    toast(`Failed to load target settings: ${err.message}`, "error");
-  }
+  const [accounts, runs] = await Promise.all([listAccounts(), fetchRuns(t.platform, t.username)]);
+  account = accounts.find(a => a.platform === t.platform && a.username.toLowerCase() === t.username.toLowerCase()) || null;
+  if (!account) return;
+  fillForm(account);
+  baseline = JSON.stringify(readForm());
+  showPlatformFields($("target-settings"), [account.platform]);
+  $("ts-username").value = account.username;
+  $("ts-rename-btn").disabled = true;
+  $("ts-rename-error").classList.add("hidden");
+  renderSession();
+  renderPauseState();
+  renderRuns(runs);
+  syncSaveBar();
+  refreshPreview();
 }
 
 // confirmLeave asks before navigation drops unsaved edits; it resolves true when leaving is fine.

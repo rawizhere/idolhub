@@ -1,6 +1,6 @@
 import { state } from "./state.js";
 import { onClick } from "./actions.js";
-import { openDialog, toast } from "./utils.js";
+import { openDialog, toastError } from "./utils.js";
 import { initSSE, pollProgress, whenReady } from "./sse.js";
 import { startCountdownTicker } from "./overview.js";
 import { renderPlatformFilter, visibleTargets } from "./sidebar.js";
@@ -85,7 +85,7 @@ scrollArea.addEventListener("scroll", () => {
 }, { passive: true });
 
 whenReady(applyRoute);
-await loadPlatforms().catch(err => toast(err.message, "error"));
+await loadPlatforms().catch(err => toastError(err.message, "Reload the page", () => location.reload()));
 renderPlatformFilter();
 syncFilterUI();
 setTerminalLevel("all");

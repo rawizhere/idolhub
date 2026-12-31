@@ -1,10 +1,10 @@
 import { state, targetKey, activeTarget, isActiveTarget } from "./state.js";
 import { onClick, onInput } from "./actions.js";
-import { timeAgo, toast, confirmDialog, keepFocus, escapeHtml, platformBadgeClass } from "./utils.js";
+import { timeAgo, toast, toastError, confirmDialog, keepFocus, escapeHtml, platformBadgeClass } from "./utils.js";
 import { startSyncApi, cancelSyncApi, clearFolderApi, deleteAccountApi } from "./api.js";
 import { goTarget, goOverview } from "./nav.js";
 import { showTarget } from "./gallery.js";
-import { openSettings } from "./settings.js";
+import { openSettings, toastSyncError } from "./settings.js";
 import { renderPauseState } from "./target-settings.js";
 import { loadProgress } from "./sse.js";
 import { platforms } from "./platforms.js";
@@ -178,7 +178,7 @@ export async function startSync(username, platform, forceFull = false) {
     await startSyncApi(username, forceFull, platform);
     toast(forceFull ? `Full resync started for @${username}` : `Sync started for @${username}`, "success", 2000);
   } catch (err) {
-    toast(`Failed to start sync: ${err.message}`, "error");
+    toastSyncError(err, () => startSync(username, platform, forceFull));
   }
 }
 
@@ -195,7 +195,7 @@ export async function cancelSync(username, platform) {
     await cancelSyncApi(username, platform);
     toast(`Cancelled sync for @${username}`, "info");
   } catch (err) {
-    toast(`Failed to cancel: ${err.message}`, "error");
+    toastError(`Could not cancel the sync: ${err.message}`, "Retry", () => cancelSync(username, platform));
   }
 }
 
@@ -223,7 +223,7 @@ async function deleteAccount(target) {
     goOverview();
     loadProgress();
   } catch (err) {
-    toast(`Failed to remove @${target.username}: ${err.message}`, "error");
+    toastError(`Could not remove @${target.username}: ${err.message}`, "Retry", () => deleteAccount(target));
   }
 }
 
@@ -242,7 +242,7 @@ async function clearTargetFolder(target) {
     showTarget(target);
     loadProgress();
   } catch (err) {
-    toast(`Failed to erase files: ${err.message}`, "error");
+    toastError(`Could not erase the files: ${err.message}`, "Retry", () => clearTargetFolder(target));
   }
 }
 

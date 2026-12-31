@@ -72,9 +72,23 @@ export function formatDuration(ms) {
   return `${Math.floor(min / 60)}h ${min % 60}m`;
 }
 
-export function toast(message, type = "info", timeout = 3500) {
+// An open modal makes the rest of the page inert, so toasts move into it to stay visible and clickable.
+function hostToasts() {
   const container = document.getElementById("toast-container");
+  const host = [...document.querySelectorAll("dialog[open]")].at(-1) || document.body;
+  if (container && container.parentElement !== host) host.append(container);
+  return container;
+}
+document.addEventListener("close", hostToasts, true);
+
+// toastError keeps a failure on screen longer and offers the button that solves it.
+export const toastError = (message, label, run) => toast(message, "error", 15000, { label, run });
+
+export function toast(message, type = "info", timeout = 3500, action = null) {
+  const container = hostToasts();
   if (!container) return;
+  // a failure that repeats, such as polling a stopped server, replaces its earlier toast
+  if (action) [...container.children].find(t => t.dataset.message === message)?.remove();
   const svgPaths = {
     success: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
     error: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
@@ -92,16 +106,19 @@ export function toast(message, type = "info", timeout = 3500) {
   el.innerHTML = `
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4 ${t.iconColor} mt-0.5 flex-shrink-0">${svgPaths[type] || svgPaths.info}</svg>
     <span class="flex-1 leading-relaxed">${escapeHtml(message)}</span>
-    <button class="tap inline-flex items-center justify-center opacity-80 hover:opacity-100 cursor-pointer flex-shrink-0 -my-1" aria-label="Dismiss">
+    ${action ? `<button data-toast-action class="tap font-bold underline whitespace-nowrap cursor-pointer">${escapeHtml(action.label)}</button>` : ""}
+    <button data-toast-close class="tap inline-flex items-center justify-center opacity-80 hover:opacity-100 cursor-pointer flex-shrink-0 -my-1" aria-label="Dismiss">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="w-3.5 h-3.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
     </button>`;
+  el.dataset.message = message;
   container.appendChild(el);
   requestAnimationFrame(() => el.classList.remove("translate-y-2", "opacity-0"));
   const close = () => {
     el.classList.add("translate-y-2", "opacity-0");
     setTimeout(() => el.remove(), 200);
   };
-  el.querySelector("button").addEventListener("click", close);
+  el.querySelector("[data-toast-close]").addEventListener("click", close);
+  el.querySelector("[data-toast-action]")?.addEventListener("click", () => { close(); action.run(); });
   setTimeout(close, timeout);
 }
 
