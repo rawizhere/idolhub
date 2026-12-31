@@ -19,7 +19,7 @@
     <button aria-label="Open targets list" class="lg:hidden btn-icon p-1" data-action="open-sidebar">
       <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewBox="0 0 24 24"><line x1="3" x2="21" y1="12" y2="12"></line><line x1="3" x2="21" y1="6" y2="6"></line><line x1="3" x2="21" y1="18" y2="18"></line></svg>
     </button>
-    <a href="/" data-action="go-overview" class="flex items-center gap-1.5 hover:opacity-90 transition-opacity select-none">
+    <a href="/" data-action="go-overview" class="flex items-center gap-1.5 pointer-coarse:min-h-11 hover:opacity-90 transition-opacity select-none">
       <span class="text-slate-900 dark:text-white font-bold text-lg tracking-tight">Idol</span>
       <span class="bg-[#ff9900] text-black font-bold text-xs px-1.5 py-0.5 rounded shadow-xs">Hub</span>
     </a>
@@ -31,9 +31,9 @@
   </div>
 
   <div class="flex items-center flex-1 min-w-0 max-w-lg mx-auto relative">
-    <svg class="absolute left-3 w-4 h-4 text-slate-400 dark:text-zinc-500 pointer-events-none" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><line x1="21" x2="16.65" y1="21" y2="16.65"></line></svg>
+    <svg class="absolute left-3 w-4 h-4 text-slate-500 dark:text-zinc-400 pointer-events-none" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><line x1="21" x2="16.65" y1="21" y2="16.65"></line></svg>
     <input id="search-input" type="search" data-input-action="search" placeholder="Search library… (/)" autocomplete="off" class="input rounded-xl pl-9 pr-9 py-2" aria-label="Search"/>
-    <button id="search-clear" data-action="clear-search" aria-label="Clear search" class="hidden absolute right-3 text-slate-400 hover:text-slate-600 dark:hover:text-white text-xs cursor-pointer font-bold">✕</button>
+    <button id="search-clear" data-action="clear-search" aria-label="Clear search" class="hidden absolute right-1 min-w-6 min-h-6 pointer-coarse:right-0 pointer-coarse:min-w-11 pointer-coarse:min-h-11 text-slate-500 dark:text-zinc-400 hover:text-slate-600 dark:hover:text-white text-xs cursor-pointer font-bold">✕</button>
   </div>
 
   <div class="flex items-center gap-1 sm:gap-2 flex-shrink-0">
@@ -70,9 +70,9 @@
       </button>
 
       <div class="relative flex items-center">
-        <svg class="absolute left-2.5 w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 pointer-events-none" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><line x1="21" x2="16.65" y1="21" y2="16.65"></line></svg>
+        <svg class="absolute left-2.5 w-3.5 h-3.5 text-slate-500 dark:text-zinc-400 pointer-events-none" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><line x1="21" x2="16.65" y1="21" y2="16.65"></line></svg>
         <input class="input pl-8 pr-7 py-1.5" id="target-search-input" data-input-action="filter-targets" placeholder="Filter targets..." type="text" aria-label="Filter targets"/>
-        <button id="target-search-clear" data-action="clear-target-filter" aria-label="Clear filter" class="hidden absolute right-2 text-slate-400 hover:text-slate-600 dark:text-zinc-500 dark:hover:text-zinc-300 text-xs">✕</button>
+        <button id="target-search-clear" data-action="clear-target-filter" aria-label="Clear filter" class="hidden absolute right-1 min-w-6 min-h-6 pointer-coarse:right-0 pointer-coarse:min-w-11 pointer-coarse:min-h-11 text-slate-500 hover:text-slate-600 dark:text-zinc-400 dark:hover:text-zinc-300 text-xs">✕</button>
       </div>
 
       <div class="seg text-xs" id="target-platform-chips">
@@ -89,7 +89,7 @@
         <span class="w-2 h-2 rounded-full bg-emerald-500" id="autoupdate-dot"></span>
         <span id="autoupdate-text">Auto-Sync: Ready</span>
       </div>
-      <button data-action="open-shortcuts" class="font-mono text-xs opacity-75 hover:opacity-100 cursor-pointer" title="Keyboard shortcuts (?)"><span id="sidebar-count-label"></span> · <span class="kbd">?</span></button>
+      <button data-action="open-shortcuts" class="tap font-mono text-xs hover:text-slate-900 dark:hover:text-white cursor-pointer" title="Keyboard shortcuts (?)"><span id="sidebar-count-label"></span> · <span class="kbd">?</span></button>
     </div>
   </aside>
 
@@ -211,7 +211,7 @@
             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
           </button>
 
-          <button id="btn-reset-filters" data-action="reset-filters" class="hidden text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline px-1.5 py-1 cursor-pointer">Reset</button>
+          <button id="btn-reset-filters" data-action="reset-filters" class="hidden text-xs font-semibold text-rose-700 dark:text-rose-400 hover:underline px-1.5 py-1 cursor-pointer">Reset</button>
         </div>
       </div>
 
@@ -229,7 +229,7 @@
                   <p class="text-xs text-slate-500 dark:text-zinc-400 mt-0.5" id="ts-pause-help">Included in every auto-sync run.</p>
                 </div>
                 <button type="button" role="switch" aria-checked="true" id="ts-pause" data-action="toggle-pause-active"
-                        class="relative w-10 h-6 rounded-full transition-colors bg-slate-300 dark:bg-zinc-700 aria-checked:bg-[#ff9900] cursor-pointer flex-shrink-0" aria-label="Include in auto-sync">
+                        class="relative w-10 h-6 pointer-coarse:after:absolute pointer-coarse:after:-inset-2.5 rounded-full transition-colors bg-slate-300 dark:bg-zinc-700 aria-checked:bg-[#ff9900] cursor-pointer flex-shrink-0" aria-label="Include in auto-sync">
                   <span class="absolute top-1 left-1 w-4 h-4 rounded-full bg-white shadow transition-transform"></span>
                 </button>
               </div>
@@ -238,12 +238,12 @@
                 <section class="card p-4 flex flex-col gap-3">
                   <h3 class="text-xs font-bold">What to download</h3>
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <label class="flex items-center gap-2 text-xs cursor-pointer"><input class="accent-[#ff9900]" name="save_text" type="checkbox"/><span>Post text &amp; captions <span class="text-slate-400">(enables Posts view and search)</span></span></label>
+                    <label class="flex items-center gap-2 text-xs cursor-pointer"><input class="accent-[#ff9900]" name="save_text" type="checkbox"/><span>Post text &amp; captions <span class="text-slate-500 dark:text-zinc-400">(enables Posts view and search)</span></span></label>
                     <label class="flex items-center gap-2 text-xs cursor-pointer" data-only="text_options"><input class="accent-[#ff9900]" name="skip_retweets" type="checkbox"/><span>Skip retweets</span></label>
                     <label class="flex items-center gap-2 text-xs cursor-pointer" data-only="media_toggles"><input class="accent-[#ff9900]" name="download_photos" type="checkbox"/><span>Photos</span></label>
                     <label class="flex items-center gap-2 text-xs cursor-pointer" data-only="media_toggles"><input class="accent-[#ff9900]" name="download_videos" type="checkbox"/><span>Videos</span></label>
                   </div>
-                  <p class="text-xs text-rose-600 dark:text-rose-400 hidden" data-error="media">Pick at least photos or videos.</p>
+                  <p class="text-xs text-rose-700 dark:text-rose-400 hidden" data-error="media">Pick at least photos or videos.</p>
                 </section>
 
                 <section class="card p-4 flex flex-col gap-2" data-only="text_options">
@@ -262,14 +262,14 @@
                     <label class="flex flex-col gap-1">
                       <span class="label">Oldest post date</span>
                       <input type="date" name="since" class="input px-2.5 py-1.5 font-mono"/>
-                      <span class="text-xs text-slate-400">Nothing older is downloaded. Empty = no limit.</span>
-                      <span class="text-xs text-rose-600 dark:text-rose-400 hidden" data-error="since"></span>
+                      <span class="text-xs text-slate-500 dark:text-zinc-400">Nothing older is downloaded. Empty = no limit.</span>
+                      <span class="text-xs text-rose-700 dark:text-rose-400 hidden" data-error="since"></span>
                     </label>
                     <label class="flex flex-col gap-1">
                       <span class="label">Post limit for a full sync</span>
                       <input type="number" name="max_posts" min="0" max="100000" placeholder="no limit" class="input px-2.5 py-1.5 font-mono"/>
-                      <span class="text-xs text-slate-400">Caps the first sync and forced full resyncs. Regular syncs fetch everything new.</span>
-                      <span class="text-xs text-rose-600 dark:text-rose-400 hidden" data-error="max_posts"></span>
+                      <span class="text-xs text-slate-500 dark:text-zinc-400">Caps the first sync and forced full resyncs. Regular syncs fetch everything new.</span>
+                      <span class="text-xs text-rose-700 dark:text-rose-400 hidden" data-error="max_posts"></span>
                     </label>
                   </div>
                 </section>
@@ -292,12 +292,12 @@
                   <input type="text" id="ts-username" class="input px-2.5 py-1.5 font-mono" autocomplete="off" spellcheck="false" aria-label="Username"/>
                   <button type="button" class="btn btn-secondary" data-action="ts-rename" id="ts-rename-btn" disabled>Rename</button>
                 </div>
-                <span class="text-xs text-rose-600 dark:text-rose-400 hidden" id="ts-rename-error"></span>
+                <span class="text-xs text-rose-700 dark:text-rose-400 hidden" id="ts-rename-error"></span>
               </section>
 
               <section class="card p-4 flex flex-col gap-2">
                 <div class="flex items-center justify-between gap-2">
-                  <h3 class="text-xs font-bold">Own session <span class="font-normal text-slate-400">· optional</span></h3>
+                  <h3 class="text-xs font-bold">Own session <span class="font-normal text-slate-500 dark:text-zinc-400">· optional</span></h3>
                   <span class="text-xs font-mono" id="ts-cookie-status"></span>
                 </div>
                 <p class="text-xs text-slate-500 dark:text-zinc-400">Paste a cookie export of a different logged-in account to scrape this target with it instead of the shared session from Settings. Useful for private accounts that only that login follows, and to spread load across accounts.</p>
@@ -305,16 +305,16 @@
                 <div class="flex flex-wrap gap-2 items-center">
                   <button type="button" class="btn btn-secondary" data-action="ts-cookies-save">Save session</button>
                   <button type="button" class="btn btn-secondary" data-action="ts-cookies-check" id="ts-cookies-check">Check</button>
-                  <button type="button" class="btn-link text-rose-600 dark:text-rose-400 hidden" data-action="ts-cookies-remove" id="ts-cookies-remove">Remove own session</button>
+                  <button type="button" class="btn-link text-rose-700 dark:text-rose-400 hidden" data-action="ts-cookies-remove" id="ts-cookies-remove">Remove own session</button>
                   <span class="text-xs font-mono" id="ts-cookies-result"></span>
                 </div>
               </section>
 
               <section class="card p-4 flex flex-col gap-3 border-rose-200 dark:border-rose-900/60">
-                <h3 class="text-xs font-bold text-rose-600 dark:text-rose-400">Danger zone</h3>
+                <h3 class="text-xs font-bold text-rose-700 dark:text-rose-400">Danger zone</h3>
                 <div class="flex flex-wrap gap-2">
                   <button type="button" class="btn btn-secondary" data-action="full-resync-active">Force full resync</button>
-                  <button type="button" class="btn btn-secondary text-rose-600 dark:text-rose-400" data-action="clear-active">Erase downloaded files…</button>
+                  <button type="button" class="btn btn-secondary text-rose-700 dark:text-rose-400" data-action="clear-active">Erase downloaded files…</button>
                   <button type="button" class="btn btn-danger" data-action="delete-active">Remove target…</button>
                 </div>
               </section>
@@ -324,7 +324,7 @@
 
           <section class="card p-4 flex flex-col gap-2">
             <h3 class="text-xs font-bold">Sync history</h3>
-            <div class="overflow-x-auto">
+            <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Sync history">
               <table class="min-w-full text-left text-xs">
                 <thead class="text-xs font-semibold text-slate-500 dark:text-zinc-400">
                   <tr><th class="py-1.5 pr-4">Started</th><th class="py-1.5 pr-4">Took</th><th class="py-1.5 pr-4">Result</th><th class="py-1.5 pr-4">New</th><th class="py-1.5">Details</th></tr>
@@ -351,7 +351,7 @@
   </section>
 </main>
 
-<div id="selection-bar" class="hidden fixed bottom-14 left-1/2 -translate-x-1/2 z-[70] items-center gap-2 bg-zinc-900 text-zinc-100 border border-zinc-700 rounded-xl shadow-2xl px-3 py-2 text-xs max-w-[calc(100vw-1.5rem)] overflow-x-auto">
+<div id="selection-bar" class="dark hidden fixed bottom-14 left-1/2 -translate-x-1/2 z-[70] items-center gap-2 bg-zinc-900 text-zinc-100 border border-zinc-700 rounded-xl shadow-2xl px-3 py-2 text-xs max-w-[calc(100vw-1.5rem)] overflow-x-auto">
   <span class="font-bold whitespace-nowrap"><span id="selection-count">0</span> selected</span>
   <button class="btn-link whitespace-nowrap" data-action="select-all">Select loaded</button>
   <span class="w-px h-4 bg-zinc-700"></span>
@@ -365,7 +365,7 @@
 
 <div class="fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md border-t border-slate-200 dark:border-zinc-800 shadow-xl flex flex-col" id="bottom-dock-console">
   <div class="px-4 py-2 flex justify-between items-center gap-3 text-xs font-medium text-slate-600 dark:text-zinc-400 select-none">
-    <button type="button" class="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer bg-transparent border-0 p-0" data-action="toggle-dock" aria-expanded="false" aria-controls="terminal-body">
+    <button type="button" class="flex items-center gap-3 min-w-0 flex-1 pointer-coarse:min-h-11 text-left cursor-pointer bg-transparent border-0 p-0" data-action="toggle-dock" aria-expanded="false" aria-controls="terminal-body">
       <div class="flex items-center gap-1.5 flex-shrink-0">
         <span class="w-2 h-2 rounded-full bg-emerald-500" id="dock-status-dot"></span>
         <span class="font-bold text-slate-900 dark:text-zinc-200 text-xs uppercase tracking-wider">Activity</span>
@@ -380,23 +380,23 @@
         <button class="text-xs px-2 py-0.5" aria-pressed="false" data-action="log-level" data-level="info">INFO</button>
         <button class="text-xs px-2 py-0.5" aria-pressed="false" data-action="log-level" data-level="error">ERR</button>
       </div>
-      <button data-action="copy-logs" class="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 rounded" title="Copy logs" aria-label="Copy logs">
+      <button data-action="copy-logs" class="tap p-1 text-slate-500 dark:text-zinc-400 hover:text-slate-700 dark:hover:text-zinc-200 rounded" title="Copy logs" aria-label="Copy logs">
         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect height="13" rx="2" ry="2" width="13" x="9" y="9"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
       </button>
-      <button type="button" id="dock-toggle-chevron" data-action="toggle-dock" class="p-1 text-slate-400 transition-transform cursor-pointer" title="Toggle console (⌘J)" aria-label="Toggle activity console">
+      <button type="button" id="dock-toggle-chevron" data-action="toggle-dock" class="tap p-1 text-slate-500 dark:text-zinc-400 transition-transform cursor-pointer" title="Toggle console (⌘J)" aria-label="Toggle activity console">
         <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"></polyline></svg>
       </button>
     </div>
   </div>
 
-  <div class="bg-slate-950 p-3 font-mono text-xs leading-relaxed text-zinc-300 overflow-y-auto flex-col gap-1 shadow-inner h-60 max-h-[60vh] hidden" id="terminal-body"></div>
+  <div class="bg-slate-950 p-3 font-mono text-xs leading-relaxed text-zinc-300 overflow-y-auto flex-col gap-1 shadow-inner h-60 max-h-[60vh] hidden" id="terminal-body" tabindex="0" role="log" aria-label="Activity log" aria-live="off"></div>
 </div>
 
 <!-- Command palette -->
 <dialog id="palette-dialog" closedby="any" class="modal max-w-lg p-0 mt-[12vh] mb-auto overflow-hidden" aria-label="Command palette">
   <div class="flex items-center gap-2 px-4 border-b border-slate-200 dark:border-zinc-800">
-    <svg class="w-4 h-4 text-slate-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><line x1="21" x2="16.65" y1="21" y2="16.65"></line></svg>
-    <input id="palette-input" type="text" autocomplete="off" placeholder="Jump to a target, run a command, or paste a profile link…" class="flex-1 bg-transparent py-3.5 text-sm outline-none placeholder-slate-400 dark:placeholder-zinc-500" role="combobox" aria-controls="palette-list" aria-expanded="true"/>
+    <svg class="w-4 h-4 text-slate-500 dark:text-zinc-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><line x1="21" x2="16.65" y1="21" y2="16.65"></line></svg>
+    <input id="palette-input" type="text" autocomplete="off" placeholder="Jump to a target, run a command, or paste a profile link…" class="flex-1 bg-transparent py-3.5 text-sm outline-none placeholder-slate-500 dark:placeholder-zinc-400" role="combobox" aria-controls="palette-list" aria-expanded="true"/>
     <span class="kbd">esc</span>
   </div>
   <ul id="palette-list" role="listbox" class="max-h-80 overflow-y-auto p-2 flex flex-col gap-0.5"></ul>
@@ -425,7 +425,7 @@
 <dialog id="add-dialog" closedby="any" class="modal max-w-xl max-h-[92vh] overflow-y-auto" aria-labelledby="add-title">
   <div class="flex justify-between items-center border-b border-slate-200 dark:border-zinc-800/80 pb-3 mb-4">
     <h3 id="add-title" class="modal-title">
-      <svg class="w-4 h-4 text-[#ff9900]" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><line x1="12" x2="12" y1="5" y2="19"></line><line x1="5" x2="19" y1="12" y2="12"></line></svg>
+      <svg class="w-4 h-4 text-brand" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><line x1="12" x2="12" y1="5" y2="19"></line><line x1="5" x2="19" y1="12" y2="12"></line></svg>
       <span>Add Targets</span>
     </h3>
     <button type="button" class="btn-icon p-1" data-action="close-dialog" aria-label="Close">✕</button>
@@ -435,7 +435,7 @@
     <div class="flex flex-col gap-1.5">
       <label class="label" for="add-input">Profile links or @handles</label>
       <textarea id="add-input" rows="2" autocomplete="off" spellcheck="false" class="input px-3.5 py-2.5 font-mono resize-y" placeholder="x.com/name&#10;instagram.com/other&#10;@handle" data-input-action="add-input"></textarea>
-      <p class="text-xs text-slate-400 dark:text-zinc-500">Paste one or many — one per line. Links pick their platform; bare handles use the platform below.</p>
+      <p class="text-xs text-slate-500 dark:text-zinc-400">Paste one or many — one per line. Links pick their platform; bare handles use the platform below.</p>
     </div>
 
     <div class="flex flex-wrap items-center justify-between gap-2">
@@ -459,7 +459,7 @@
           <div class="flex flex-wrap gap-1.5" data-chips="add"></div>
           <input class="input bg-white dark:bg-zinc-950 px-2.5 py-1.5" id="add-filter-input" data-chip-input="add" placeholder="Type a keyword and press Enter…" type="text"/>
         </div>
-        <p class="text-xs text-slate-400 dark:text-zinc-500">Only posts whose text contains at least one keyword are downloaded (case-insensitive). Leave empty to take everything.</p>
+        <p class="text-xs text-slate-500 dark:text-zinc-400">Only posts whose text contains at least one keyword are downloaded (case-insensitive). Leave empty to take everything.</p>
       </div>
     </div>
 
@@ -478,7 +478,7 @@
         <input type="date" id="add-since" class="input w-40 px-2.5 py-1.5 font-mono"/>
         <span class="text-slate-500 dark:text-zinc-400">nothing older is ever downloaded</span>
       </div>
-      <p class="text-xs text-rose-600 dark:text-rose-400 hidden" id="add-depth-error"></p>
+      <p class="text-xs text-rose-700 dark:text-rose-400 hidden" id="add-depth-error"></p>
     </div>
 
     <label class="flex items-center gap-2 text-xs cursor-pointer border-t border-slate-200 dark:border-zinc-800/80 pt-3">
@@ -517,23 +517,23 @@
           <div class="flex flex-col gap-1.5 cookie-field">
             <div class="flex items-center justify-between gap-2">
               <label class="text-xs font-bold text-slate-800 dark:text-zinc-200" data-slot="label"></label>
-              <span class="text-xs text-slate-400 font-mono">Netscape or Cookie-Editor JSON</span>
+              <span class="text-xs text-slate-500 dark:text-zinc-400 font-mono">Netscape or Cookie-Editor JSON</span>
             </div>
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
               <span data-slot="status"></span>
               <span class="flex items-center gap-3">
                 <button type="button" class="btn-link text-xs" data-action="check-session">Check now</button>
-                <button type="button" class="hidden text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer" data-action="remove-cookies">Remove saved</button>
+                <button type="button" class="hidden text-xs font-semibold text-rose-700 dark:text-rose-400 hover:underline cursor-pointer" data-action="remove-cookies">Remove saved</button>
               </span>
             </div>
             <span class="text-xs font-mono" data-slot="check"></span>
             <textarea class="input p-3 font-mono resize-y min-h-24 leading-relaxed" rows="4" spellcheck="false"></textarea>
-            <p class="text-xs text-rose-600 dark:text-rose-400 hidden" data-slot="error"></p>
-            <p class="text-xs text-slate-400 dark:text-zinc-500" data-slot="help"></p>
+            <p class="text-xs text-rose-700 dark:text-rose-400 hidden" data-slot="error"></p>
+            <p class="text-xs text-slate-500 dark:text-zinc-400" data-slot="help"></p>
           </div>
         </template>
         <div id="cookie-fields" class="flex flex-col gap-5"></div>
-        <p class="text-xs font-mono text-slate-400 dark:text-zinc-500 -mt-3" id="ig-session-status"></p>
+        <p class="text-xs font-mono text-slate-500 dark:text-zinc-400 -mt-3" id="ig-session-status"></p>
         <p class="text-xs text-slate-500 dark:text-zinc-400" id="own-session-count"></p>
       </section>
 
@@ -555,21 +555,21 @@
             <input class="input w-24 px-2.5 py-1.5 font-mono" id="auto-sync-interval" min="0" max="168" step="1" type="number"/>
             <span>hours (1–168)</span>
           </label>
-          <p class="text-xs text-rose-600 dark:text-rose-400 hidden" data-error="interval"></p>
-          <p class="text-xs text-slate-400" id="interval-hint"></p>
+          <p class="text-xs text-rose-700 dark:text-rose-400 hidden" data-error="interval"></p>
+          <p class="text-xs text-slate-500 dark:text-zinc-400" id="interval-hint"></p>
         </div>
 
         <div class="flex flex-col gap-2">
           <label class="flex items-center gap-2 text-xs font-bold cursor-pointer"><input type="checkbox" id="quiet-enabled" class="accent-[#ff9900]"/>Quiet hours</label>
           <div class="flex items-center gap-2 text-xs" id="quiet-range">
             <span>No automatic syncs from</span>
-            <select id="quiet-from" class="input w-20 px-2 py-1.5 font-mono"></select>
+            <select id="quiet-from" aria-label="Quiet hours start" class="input w-20 px-2 py-1.5 font-mono"></select>
             <span>to</span>
-            <select id="quiet-to" class="input w-20 px-2 py-1.5 font-mono"></select>
-            <span class="text-slate-400">server time</span>
+            <select id="quiet-to" aria-label="Quiet hours end" class="input w-20 px-2 py-1.5 font-mono"></select>
+            <span class="text-slate-500 dark:text-zinc-400">server time</span>
           </div>
-          <p class="text-xs text-rose-600 dark:text-rose-400 hidden" data-error="quiet"></p>
-          <p class="text-xs text-slate-400">Manual syncs still run. A run that reaches quiet hours leaves the remaining targets for the next one.</p>
+          <p class="text-xs text-rose-700 dark:text-rose-400 hidden" data-error="quiet"></p>
+          <p class="text-xs text-slate-500 dark:text-zinc-400">Manual syncs still run. A run that reaches quiet hours leaves the remaining targets for the next one.</p>
         </div>
 
         <div class="flex flex-col gap-2">
@@ -578,13 +578,13 @@
             <input type="number" id="max-concurrent" min="1" max="8" class="input w-20 px-2.5 py-1.5 font-mono"/>
             <span class="text-slate-500 dark:text-zinc-400">targets at once (1–8). Lower is gentler on the platforms; X targets always run one at a time.</span>
           </div>
-          <p class="text-xs text-rose-600 dark:text-rose-400 hidden" data-error="concurrency"></p>
+          <p class="text-xs text-rose-700 dark:text-rose-400 hidden" data-error="concurrency"></p>
         </div>
 
         <div class="flex items-center justify-between gap-4 border-t border-slate-200 dark:border-zinc-800/80 pt-4">
           <div>
             <span class="text-xs font-bold">Force full resync of all targets</span>
-            <p class="text-xs text-slate-400 dark:text-zinc-500 mt-0.5">Rescans every feed from the start to pick up anything missed. Existing files are kept.</p>
+            <p class="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">Rescans every feed from the start to pick up anything missed. Existing files are kept.</p>
           </div>
           <button class="btn btn-secondary" data-action="full-resync-all" type="button">Full Resync All</button>
         </div>
@@ -593,7 +593,7 @@
       <!-- Storage -->
       <section role="tabpanel" aria-labelledby="tab-storage" data-panel="storage" class="hidden flex-col gap-5">
         <div class="grid grid-cols-2 sm:grid-cols-3 gap-3" id="storage-summary"></div>
-        <div class="overflow-x-auto">
+        <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Storage by target">
           <table class="min-w-full text-left text-xs">
             <thead class="text-xs font-semibold text-slate-500 dark:text-zinc-400">
               <tr><th class="py-1.5 pr-4">Target</th><th class="py-1.5 pr-4 text-right">Files</th><th class="py-1.5 pr-4 text-right">Media</th><th class="py-1.5 text-right">Thumbnails</th></tr>
@@ -604,20 +604,20 @@
         <div class="flex items-center justify-between gap-4 border-t border-slate-200 dark:border-zinc-800/80 pt-4">
           <div>
             <span class="text-xs font-bold">Quarantine</span>
-            <p class="text-xs text-slate-400 dark:text-zinc-500 mt-0.5" id="quarantine-info">Truncated downloads set aside by the integrity check; their targets were already re-queued.</p>
+            <p class="text-xs text-slate-500 dark:text-zinc-400 mt-0.5" id="quarantine-info">Truncated downloads set aside by the integrity check; their targets were already re-queued.</p>
           </div>
-          <button class="btn btn-secondary text-rose-600 dark:text-rose-400" data-action="clear-quarantine" type="button" id="btn-clear-quarantine">Delete</button>
+          <button class="btn btn-secondary text-rose-700 dark:text-rose-400" data-action="clear-quarantine" type="button" id="btn-clear-quarantine">Delete</button>
         </div>
         <label class="flex flex-col gap-1 border-t border-slate-200 dark:border-zinc-800/80 pt-4">
           <span class="text-xs font-bold">Thumbnails folder</span>
           <input type="text" id="thumbnails-dir" spellcheck="false" placeholder="inside downloads/ (default)" class="input px-2.5 py-1.5 font-mono"/>
-          <span class="text-xs text-slate-400">A folder on fast storage (SSD) makes grids load quicker. Missing previews are generated on demand; existing ones are copied over on the next restart.</span>
+          <span class="text-xs text-slate-500 dark:text-zinc-400">A folder on fast storage (SSD) makes grids load quicker. Missing previews are generated on demand; existing ones are copied over on the next restart.</span>
         </label>
         <label class="flex flex-col gap-1">
-          <span class="text-xs font-bold">Instagram browser sidecar URL <span class="font-normal text-slate-400">· advanced</span></span>
+          <span class="text-xs font-bold">Instagram browser sidecar URL <span class="font-normal text-slate-500 dark:text-zinc-400">· advanced</span></span>
           <input type="url" id="sidecar-url" spellcheck="false" placeholder="http://camoufox:8000" class="input px-2.5 py-1.5 font-mono"/>
-          <span class="text-xs text-rose-600 dark:text-rose-400 hidden" data-error="sidecar"></span>
-          <span class="text-xs text-slate-400">When set, Instagram is scraped through the camoufox browser container instead of direct API calls.</span>
+          <span class="text-xs text-rose-700 dark:text-rose-400 hidden" data-error="sidecar"></span>
+          <span class="text-xs text-slate-500 dark:text-zinc-400">When set, Instagram is scraped through the camoufox browser container instead of direct API calls.</span>
         </label>
       </section>
 
@@ -626,16 +626,16 @@
         <div class="flex items-center justify-between gap-4">
           <div>
             <span class="text-xs font-bold">Export targets</span>
-            <p class="text-xs text-slate-400 dark:text-zinc-500 mt-0.5">Downloads every target with its options plus the sync settings as JSON. Cookies and sessions are never included.</p>
+            <p class="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">Downloads every target with its options plus the sync settings as JSON. Cookies and sessions are never included.</p>
           </div>
           <a class="btn btn-secondary" href="/api/accounts/export" download>Export</a>
         </div>
         <div class="flex flex-col gap-2 border-t border-slate-200 dark:border-zinc-800/80 pt-4">
           <span class="text-xs font-bold">Import targets</span>
-          <p class="text-xs text-slate-400 dark:text-zinc-500">Adds targets from an export. Targets that already exist are left as they are.</p>
+          <p class="text-xs text-slate-500 dark:text-zinc-400">Adds targets from an export. Targets that already exist are left as they are.</p>
           <label class="flex items-center gap-2 text-xs cursor-pointer"><input type="checkbox" id="import-settings" class="accent-[#ff9900]"/>Also replace sync settings (interval, quiet hours, parallel syncs)</label>
           <div class="flex items-center gap-2">
-            <input type="file" id="import-file" accept="application/json,.json" class="text-xs file:mr-2 file:px-3 file:py-1.5 file:rounded-lg file:border file:border-slate-200 file:bg-white file:font-semibold file:cursor-pointer dark:file:bg-zinc-900 dark:file:border-zinc-800 dark:file:text-zinc-300"/>
+            <input type="file" id="import-file" aria-label="Export file to import" accept="application/json,.json" class="text-xs file:mr-2 file:px-3 file:py-1.5 file:rounded-lg file:border file:border-slate-200 file:bg-white file:font-semibold file:cursor-pointer dark:file:bg-zinc-900 dark:file:border-zinc-800 dark:file:text-zinc-300"/>
           </div>
           <p class="text-xs font-mono" id="import-result"></p>
         </div>
@@ -646,7 +646,7 @@
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <span class="text-xs font-bold">Interface size</span>
-            <p class="text-xs text-slate-400 dark:text-zinc-500 mt-0.5">On top of automatic scaling for the window width. Saved in this browser.</p>
+            <p class="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">On top of automatic scaling for the window width. Saved in this browser.</p>
           </div>
           <div class="seg" role="group" aria-label="Interface size">
             <button type="button" data-action="ui-scale" data-scale="0.875" aria-pressed="false">S</button>
@@ -695,7 +695,7 @@
 
 <div class="fixed bottom-14 right-4 sm:right-6 z-[200] flex flex-col gap-2 items-end pointer-events-none" id="toast-container" aria-live="polite"></div>
 
-<button aria-label="Back to top" class="fixed bottom-14 right-4 sm:right-6 z-[60] bg-[#ff9900] hover:bg-[#e68a00] text-black font-bold p-2.5 rounded-full shadow-lg transition-all duration-200 scale-0 opacity-0 cursor-pointer flex items-center justify-center" id="btn-back-to-top" data-action="scroll-top">
+<button aria-label="Back to top" class="fixed bottom-14 right-4 sm:right-6 z-[60] bg-[#ff9900] hover:bg-[#e68a00] text-black font-bold p-2.5 rounded-full shadow-lg transition-all duration-200 scale-0 opacity-0 invisible pointer-coarse:p-3.5 cursor-pointer flex items-center justify-center" id="btn-back-to-top" data-action="scroll-top">
   <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><line x1="12" x2="12" y1="5" y2="19"></line><polyline points="5 12 12 5 19 12"></polyline></svg>
 </button>
 

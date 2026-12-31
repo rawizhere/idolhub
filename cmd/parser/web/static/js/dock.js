@@ -47,7 +47,7 @@ export function updateTerminal() {
   if (lines.length === 0) {
     terminal.replaceChildren();
     const empty = document.createElement("div");
-    empty.className = "text-zinc-500";
+    empty.className = "text-zinc-400";
     empty.textContent = state.target ? `[SYSTEM] No log entries for @${state.target.username}.` : "[SYSTEM] Live logger ready. Select a target or run a sync.";
     terminal.appendChild(empty);
     return;
@@ -61,7 +61,7 @@ export function appendTerminalLine(log) {
   const terminal = document.getElementById("terminal-body");
   if (!terminal || !state.dockConsoleOpen || !matchesLevel(log)) return;
   const stick = terminal.scrollHeight - terminal.scrollTop - terminal.clientHeight < 40;
-  if (terminal.firstElementChild?.classList.contains("text-zinc-500")) terminal.replaceChildren();
+  if (terminal.firstElementChild?.classList.contains("text-zinc-400")) terminal.replaceChildren();
   terminal.appendChild(logLine(log));
   while (terminal.childElementCount > 500) terminal.firstElementChild.remove();
   if (stick) terminal.scrollTop = terminal.scrollHeight;

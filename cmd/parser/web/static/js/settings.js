@@ -17,7 +17,7 @@ const COOKIE_HELP = {
   youtube: "Export of youtube.com cookies while logged in, handed to yt-dlp. Only needed when YouTube bot-checks the host; public shorts usually work without."
 };
 const PRESETS = [0, 1, 3, 6, 12, 24];
-const TONES = { ok: "text-emerald-600 dark:text-emerald-400", warn: "text-amber-600 dark:text-amber-400", bad: "text-rose-600 dark:text-rose-400", muted: "text-slate-400" };
+const TONES = { ok: "text-emerald-700 dark:text-emerald-400", warn: "text-amber-800 dark:text-amber-400", bad: "text-rose-700 dark:text-rose-400", muted: "text-slate-500 dark:text-zinc-400" };
 
 let loaded = null;   // config as last loaded, for dirty tracking
 let customInterval = false;
@@ -134,7 +134,6 @@ function renderIntervalPresets() {
 
 function renderQuiet() {
   const on = $("quiet-enabled").checked;
-  $("quiet-range").classList.toggle("opacity-50", !on);
   $("quiet-from").disabled = !on;
   $("quiet-to").disabled = !on;
 }
@@ -142,7 +141,7 @@ function renderQuiet() {
 /* ---------- storage ---------- */
 
 async function loadStorage() {
-  $("storage-summary").innerHTML = `<p class="text-xs text-slate-400 col-span-full">Measuring…</p>`;
+  $("storage-summary").innerHTML = `<p class="text-xs text-slate-500 dark:text-zinc-400 col-span-full">Measuring…</p>`;
   try {
     const st = await fetchStorage();
     const card = (label, value) => `<div class="card p-3"><span class="label">${label}</span><p class="text-sm font-bold font-mono mt-1">${value}</p></div>`;
@@ -155,11 +154,11 @@ async function loadStorage() {
         <td class="py-1.5 pr-4 whitespace-nowrap"><span class="text-xs font-bold uppercase px-1 py-0.5 rounded border mr-1.5 ${platformBadgeClass(t.platform)}">${escapeHtml(t.platform)}</span>@${escapeHtml(t.username)}</td>
         <td class="py-1.5 pr-4 text-right font-mono">${t.files.toLocaleString()}</td>
         <td class="py-1.5 pr-4 text-right font-mono">${formatBytes(t.bytes)}</td>
-        <td class="py-1.5 text-right font-mono text-slate-400">${formatBytes(t.thumb_bytes)}</td>
-      </tr>`).join("") || `<tr><td colspan="4" class="py-3 text-slate-400">No targets.</td></tr>`;
+        <td class="py-1.5 text-right font-mono text-slate-500 dark:text-zinc-400">${formatBytes(t.thumb_bytes)}</td>
+      </tr>`).join("") || `<tr><td colspan="4" class="py-3 text-slate-500 dark:text-zinc-400">No targets.</td></tr>`;
     $("btn-clear-quarantine").disabled = !st.quarantine.files;
   } catch (err) {
-    $("storage-summary").innerHTML = `<p class="text-xs text-rose-500 col-span-full">${escapeHtml(err.message)}</p>`;
+    $("storage-summary").innerHTML = `<p class="text-xs text-rose-700 dark:text-rose-400 col-span-full">${escapeHtml(err.message)}</p>`;
   }
 }
 
@@ -181,7 +180,7 @@ async function doClearQuarantine(btn) {
 
 async function doImport(file) {
   const out = $("import-result");
-  out.className = "text-xs font-mono text-slate-500";
+  out.className = "text-xs font-mono text-slate-500 dark:text-zinc-400";
   out.textContent = "Importing…";
   try {
     const data = JSON.parse(await file.text());

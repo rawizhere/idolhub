@@ -83,7 +83,7 @@ export function toast(message, type = "info", timeout = 3500) {
   const tones = {
     success: { bg: "bg-emerald-950/90 text-emerald-300 border-emerald-800", iconColor: "text-emerald-400" },
     error: { bg: "bg-rose-950/90 text-rose-300 border-rose-800", iconColor: "text-rose-400" },
-    info: { bg: "bg-white/95 dark:bg-zinc-900/95 text-slate-800 dark:text-zinc-200 border-slate-200 dark:border-zinc-800", iconColor: "text-[#ff9900]" },
+    info: { bg: "bg-white/95 dark:bg-zinc-900/95 text-slate-800 dark:text-zinc-200 border-slate-200 dark:border-zinc-800", iconColor: "text-brand" },
   };
   const t = tones[type] || tones.info;
   const el = document.createElement("div");
@@ -92,7 +92,7 @@ export function toast(message, type = "info", timeout = 3500) {
   el.innerHTML = `
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4 ${t.iconColor} mt-0.5 flex-shrink-0">${svgPaths[type] || svgPaths.info}</svg>
     <span class="flex-1 leading-relaxed">${escapeHtml(message)}</span>
-    <button class="text-slate-400 hover:text-slate-600 dark:hover:text-white cursor-pointer flex-shrink-0 -mt-0.5" aria-label="Dismiss">
+    <button class="tap inline-flex items-center justify-center opacity-80 hover:opacity-100 cursor-pointer flex-shrink-0 -my-1" aria-label="Dismiss">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="w-3.5 h-3.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
     </button>`;
   container.appendChild(el);
@@ -161,7 +161,7 @@ export function confirmDialog({ title = "Confirm", message = "", confirmText = "
   confirmBtn.textContent = confirmText;
   confirmBtn.className = `btn ${tone === "danger" ? "btn-danger" : "btn-primary"}`;
   const icon = slot("icon");
-  icon.className = `p-2 rounded-xl flex-shrink-0 ${tone === "danger" ? "bg-rose-100 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400" : "bg-amber-100 dark:bg-amber-950/50 text-[#ff9900]"}`;
+  icon.className = `p-2 rounded-xl flex-shrink-0 ${tone === "danger" ? "bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-400" : "bg-amber-100 dark:bg-amber-950/50 text-brand"}`;
   icon.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4">${CONFIRM_ICONS[tone] || CONFIRM_ICONS.primary}</svg>`;
   d.returnValue = "";
   d.showModal();
@@ -192,4 +192,14 @@ if (!CSS.supports("position-area: block-end")) {
     pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
   }, true);
+}
+
+// keepFocus runs a render that replaces the markup in root, then focuses the control that had focus before.
+export function keepFocus(root, render) {
+  const el = root.contains(document.activeElement) ? document.activeElement : null;
+  render();
+  if (!el || el.isConnected) return;
+  const { action, username, platform, feed } = el.dataset;
+  const same = [...root.querySelectorAll("[data-action]")].filter(e => !e.disabled && e.dataset.username === username && e.dataset.platform === platform);
+  (same.find(e => e.dataset.action === action && e.dataset.feed === feed) || (username && same.at(-1)))?.focus({ preventScroll: true });
 }

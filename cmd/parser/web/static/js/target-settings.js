@@ -101,7 +101,7 @@ const refreshPreview = debounce(async () => {
 }, 300);
 
 function renderRuns(runs) {
-  const tone = { completed: "text-emerald-600 dark:text-emerald-400", failed: "text-rose-600 dark:text-rose-400", cancelled: "text-slate-500" };
+  const tone = { completed: "text-emerald-700 dark:text-emerald-400", failed: "text-rose-700 dark:text-rose-400", cancelled: "text-slate-500 dark:text-zinc-400" };
   $("ts-runs").innerHTML = runs.length
     ? runs.map(r => {
       const took = new Date(r.finished_at) - new Date(r.started_at);
@@ -109,23 +109,23 @@ function renderRuns(runs) {
         <tr>
           <td class="py-1.5 pr-4 font-mono whitespace-nowrap" title="${escapeHtml(new Date(r.started_at).toLocaleString())}">${escapeHtml(timeAgo(r.started_at))}</td>
           <td class="py-1.5 pr-4 font-mono whitespace-nowrap">${formatDuration(took)}</td>
-          <td class="py-1.5 pr-4 font-bold uppercase whitespace-nowrap ${tone[r.status] || ""}">${escapeHtml(r.status)}${r.full_sync ? ' <span class="font-normal normal-case text-slate-400">· full</span>' : ""}</td>
+          <td class="py-1.5 pr-4 font-bold uppercase whitespace-nowrap ${tone[r.status] || ""}">${escapeHtml(r.status)}${r.full_sync ? ' <span class="font-normal normal-case text-slate-500 dark:text-zinc-400">· full</span>' : ""}</td>
           <td class="py-1.5 pr-4 font-mono">${r.new_files ? `+${r.new_files}` : "0"}</td>
           <td class="py-1.5 text-slate-500 dark:text-zinc-400 max-w-xs truncate" title="${escapeHtml(r.error || "")}">${escapeHtml(r.error || "")}</td>
         </tr>`;
     }).join("")
-    : `<tr><td colspan="5" class="py-3 text-slate-400">No syncs recorded yet.</td></tr>`;
+    : `<tr><td colspan="5" class="py-3 text-slate-500 dark:text-zinc-400">No syncs recorded yet.</td></tr>`;
 }
 
 function renderSession() {
   const st = account.cookies;
   const status = $("ts-cookie-status");
   if (!st) {
-    status.className = "text-xs font-mono text-slate-400";
+    status.className = "text-xs font-mono text-slate-500 dark:text-zinc-400";
     status.textContent = "Uses the shared session";
   } else {
     const h = cookieHealthFor(account.platform, st);
-    status.className = `text-xs font-mono ${h.tone === "ok" ? "text-emerald-600 dark:text-emerald-400" : h.tone === "warn" ? "text-amber-600" : "text-rose-600 dark:text-rose-400"}`;
+    status.className = `text-xs font-mono ${h.tone === "ok" ? "text-emerald-700 dark:text-emerald-400" : h.tone === "warn" ? "text-amber-800" : "text-rose-700 dark:text-rose-400"}`;
     status.textContent = `Own session · ${h.text}`;
   }
   $("ts-cookies-remove").classList.toggle("hidden", !st);
@@ -269,7 +269,7 @@ async function saveCookies(btn) {
       renderSession();
       toast("Own session saved for this target.", "success");
     } catch (err) {
-      $("ts-cookies-result").className = "text-xs font-mono text-rose-600 dark:text-rose-400";
+      $("ts-cookies-result").className = "text-xs font-mono text-rose-700 dark:text-rose-400";
       $("ts-cookies-result").textContent = err.message;
     }
   });
@@ -295,7 +295,7 @@ async function checkCookies(btn) {
   const out = $("ts-cookies-result");
   await withLoading(btn, async () => {
     const res = await checkSession(account.platform, account.username).catch(err => ({ ok: false, error: err.message }));
-    out.className = `text-xs font-mono ${res.ok ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"}`;
+    out.className = `text-xs font-mono ${res.ok ? "text-emerald-700 dark:text-emerald-400" : "text-rose-700 dark:text-rose-400"}`;
     out.textContent = res.ok ? `✓ Logged in as ${res.account}` : `✗ ${res.error}`;
   });
 }

@@ -30,6 +30,8 @@ export const state = {
 
   galleryMeta: null,
   view: "grid",
+  // the full-page media list on the overview: "new", "recent" or none
+  feed: "",
   filter: "all",
   query: "",
   sortAsc: false,

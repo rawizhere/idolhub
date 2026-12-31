@@ -1,9 +1,10 @@
 import { state } from "./state.js";
 import { onClick } from "./actions.js";
-import { toast, escapeHtml, platformBadgeClass, safeUrl, timeAgo } from "./utils.js";
+import { toast, keepFocus, escapeHtml, platformBadgeClass, safeUrl, timeAgo } from "./utils.js";
 import { startSyncApi, fetchGlobalSearch, fetchRecent } from "./api.js";
 import { initVideoHoverPreviews } from "./gallery.js";
 import { platforms, platformLabel } from "./platforms.js";
+import { createFeed, feedOf } from "./feed.js";
 
 let searchAbort = null;
 let recentAbort = null;
@@ -47,7 +48,7 @@ export function updateGlobalSyncBadge() {
   dot.className = dotClass;
   if (dockDot) dockDot.className = dotClass;
   text.textContent = running > 0 ? `Syncing: ${running} active` : "Idle";
-  badge.classList.toggle("text-[#ff9900]", running > 0);
+  badge.classList.toggle("text-brand", running > 0);
   badge.classList.toggle("border-[#ff9900]/30", running > 0);
 }
 
@@ -105,7 +106,7 @@ export async function renderGlobalSearchResults(query) {
     const files = data.files || [];
     if (files.length === 0) {
       container.innerHTML = `
-        <div class="flex flex-col items-center justify-center py-20 gap-3 text-slate-400 dark:text-zinc-500 text-center">
+        <div class="flex flex-col items-center justify-center py-20 gap-3 text-slate-500 dark:text-zinc-400 text-center">
           <h3 class="text-sm font-bold text-slate-800 dark:text-zinc-200">Nothing matches “${escapeHtml(q)}”</h3>
           <p class="text-xs max-w-sm">${q.length < 2 ? "Type at least two characters." : "No file names, dates, captions or hashtags matched across your targets."}</p>
           <button data-action="clear-search" class="btn-link mt-2">Clear search</button>
@@ -118,9 +119,9 @@ export async function renderGlobalSearchResults(query) {
         <div class="card flex justify-between items-center p-3.5">
           <div>
             <h2 class="text-xs font-bold uppercase tracking-wider">Search results</h2>
-            <p class="text-xs text-slate-500 dark:text-zinc-400">${total > files.length ? `Showing newest <strong>${files.length}</strong> of ${total.toLocaleString()}` : `<strong>${files.length}</strong> files`} matching “<span class="text-[#ff9900] font-semibold">${escapeHtml(q)}</span>”</p>
+            <p class="text-xs text-slate-500 dark:text-zinc-400">${total > files.length ? `Showing newest <strong>${files.length}</strong> of ${total.toLocaleString()}` : `<strong>${files.length}</strong> files`} matching “<span class="text-brand font-semibold">${escapeHtml(q)}</span>”</p>
           </div>
-          <button data-action="clear-search" class="text-xs font-bold text-rose-600 dark:text-rose-400 hover:underline px-3 py-1.5 cursor-pointer">Clear</button>
+          <button data-action="clear-search" class="tap text-xs font-bold text-rose-700 dark:text-rose-400 hover:underline px-3 py-1.5 cursor-pointer">Clear</button>
         </div>
         <div id="global-search-grid" class="pswp-gallery grid grid-cols-[repeat(auto-fill,minmax(min(10rem,42vw),1fr))] gap-3.5">
           ${files.map(f => mediaCard(f)).join("")}
@@ -129,7 +130,7 @@ export async function renderGlobalSearchResults(query) {
     initVideoHoverPreviews(container);
   } catch (err) {
     if (err.name === "AbortError") return;
-    container.innerHTML = `<div class="py-12 text-center text-xs font-semibold text-rose-500">Search failed: ${escapeHtml(err.message)}</div>`;
+    container.innerHTML = `<div class="py-12 text-center text-xs font-semibold text-rose-700 dark:text-rose-400">Search failed: ${escapeHtml(err.message)}</div>`;
   }
 }
 
@@ -167,7 +168,7 @@ function sessionPills() {
     const tone = authErrors ? "bad" : h.tone;
     const text = authErrors ? `${authErrors} target${authErrors > 1 ? "s" : ""} rejected — refresh cookies` : h.text;
     const label = tone === "ok" ? platformLabel(p) : `${platformLabel(p)} · ${text}`;
-    return `<button data-action="fix-cookies" data-platform="${p}" title="${escapeHtml(text)}" class="text-xs font-semibold px-2.5 py-1 rounded-full border cursor-pointer hover:brightness-110 ${tones[tone]}">${escapeHtml(label)}</button>`;
+    return `<button data-action="fix-cookies" data-platform="${p}" title="${escapeHtml(text)}" class="tap text-xs font-semibold px-2.5 py-1 rounded-full border cursor-pointer hover:brightness-110 ${tones[tone]}">${escapeHtml(label)}</button>`;
   }).join("");
   return `<div class="flex items-center gap-2 flex-wrap"><span class="text-xs font-semibold text-slate-500 dark:text-zinc-400">Sessions</span>${pills}</div>`;
 }
@@ -182,7 +183,7 @@ async function loadRecentStrip() {
   if (recentAbort) recentAbort.abort();
   recentAbort = new AbortController();
   try {
-    const { files } = await fetchRecent(24, recentAbort.signal);
+    const { files } = await fetchRecent({ limit: 24 }, recentAbort.signal);
     if (!grid.isConnected) return;
     const section = document.getElementById("recent-section");
     if (!files.length) {
@@ -201,17 +202,75 @@ async function loadRecentStrip() {
   }
 }
 
+const FEEDS = { new: "New from the last sync", recent: "Recently downloaded" };
+const FEED_PAGE = 60;
+
+const mediaCounts = () => state.cachedProgress.map(t => `${t.platform}/${t.username}:${t.media_count || 0}:${t.new_count || 0}`).join("|");
+const feedItem = (f) => ({ ...f, html: mediaCard(f, { showCaption: false }) });
+
+// renderMediaFeed shows the media of every target on one page. A refresh waits until the reader is back at the top.
+async function renderMediaFeed(container) {
+  const kind = state.feed;
+  const counts = mediaCounts();
+  let grid = document.getElementById("media-feed");
+  if (grid?.dataset.feed !== kind) {
+    document.title = `${FEEDS[kind]} · IdolHub`;
+    container.innerHTML = `
+      <div class="flex items-center justify-between gap-3 flex-wrap">
+        <h1 class="text-base font-bold">${FEEDS[kind]}</h1>
+        <div class="seg" role="group" aria-label="Media list">
+          <button data-action="open-feed" data-feed="new" aria-pressed="${kind === "new"}">New</button>
+          <button data-action="open-feed" data-feed="recent" aria-pressed="${kind === "recent"}">Recent</button>
+        </div>
+      </div>
+      <p id="media-feed-note" class="text-xs text-slate-600 dark:text-zinc-400" role="status">Loading media…</p>
+      <div id="media-feed" data-feed="${kind}" class="pswp-gallery grid grid-cols-[repeat(auto-fill,minmax(min(10rem,42vw),1fr))] gap-3"></div>`;
+    grid = document.getElementById("media-feed");
+    createFeed(grid, { loadMore: () => loadFeedPage(grid), onDraw: initVideoHoverPreviews });
+  } else if (grid.dataset.counts === counts || document.getElementById("workspace-scroll-area").scrollTop > 0) {
+    return;
+  }
+  grid.dataset.counts = counts;
+  const note = document.getElementById("media-feed-note");
+  try {
+    const { files, more } = await fetchRecent(feedParams(kind, 0));
+    if (!grid.isConnected) return;
+    feedOf(grid).set(files.map(feedItem), more);
+    note.textContent = files.length ? "" : (kind === "new" ? "The last sync added no files." : "Nothing downloaded yet.");
+    note.classList.toggle("hidden", files.length > 0);
+  } catch (err) {
+    grid.dataset.counts = "";
+    note.classList.remove("hidden");
+    note.textContent = `Could not load media: ${err.message}`;
+  }
+}
+
+const feedParams = (kind, offset) => ({ limit: FEED_PAGE, offset, ...(kind === "new" && { new: 1 }) });
+
+async function loadFeedPage(grid) {
+  const { items } = feedOf(grid);
+  const { files, more } = await fetchRecent(feedParams(grid.dataset.feed, items.length));
+  // a sync can shift the pages, so a file may come twice
+  const seen = new Set(items.map(i => i.url));
+  return { items: files.filter(f => !seen.has(f.url)).map(feedItem), more };
+}
+
 export function renderOverviewDashboard() {
   const container = document.getElementById("dashboard-empty");
   if (!container || state.target || state.query) return;
 
   if (state.cachedProgress.length === 0) {
     container.innerHTML = `
-      <div class="flex-1 flex flex-col items-center justify-center py-24 gap-4 text-slate-400 dark:text-zinc-500 text-center">
+      <div class="flex-1 flex flex-col items-center justify-center py-24 gap-4 text-slate-500 dark:text-zinc-400 text-center">
         <h3 class="text-sm font-bold text-slate-800 dark:text-zinc-200">No Target Accounts Configured</h3>
         <p class="text-xs max-w-sm">Add ${escapeHtml(new Intl.ListFormat("en", { type: "disjunction" }).format(platforms.map(p => p.label)))} accounts to begin automatic media archiving.</p>
         <button data-action="open-add" class="btn btn-primary mt-2">Add First Target</button>
       </div>`;
+    return;
+  }
+
+  if (state.feed) {
+    renderMediaFeed(container);
     return;
   }
 
@@ -224,14 +283,14 @@ export function renderOverviewDashboard() {
 
   const statusBadge = (t) => {
     const map = {
-      running: ["RUNNING", "bg-amber-500/10 text-[#ff9900] border-[#ff9900]/30"],
-      queued: ["QUEUED", "bg-amber-500/10 text-amber-500 border-amber-500/30"],
-      completed: ["DONE", "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"],
-      failed: ["FAILED", "bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30"]
+      running: ["RUNNING", "bg-amber-500/10 text-brand border-[#ff9900]/30"],
+      queued: ["QUEUED", "bg-amber-500/10 text-amber-800 border-amber-500/30"],
+      completed: ["DONE", "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30"],
+      failed: ["FAILED", "bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30"]
     };
     const [label, cls] = map[t.status] || ["IDLE", "bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400 border-slate-200 dark:border-zinc-700"];
     const pct = t.status === "running" ? ` ${t.progress || 0}%` : "";
-    const paused = t.paused ? `<span class="ml-1.5 text-xs font-mono font-bold tracking-wider px-2 py-0.5 rounded border bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30" title="Skipped by auto-sync">PAUSED</span>` : "";
+    const paused = t.paused ? `<span class="ml-1.5 text-xs font-mono font-bold tracking-wider px-2 py-0.5 rounded border bg-amber-500/10 text-amber-800 dark:text-amber-400 border-amber-500/30" title="Skipped by auto-sync">PAUSED</span>` : "";
     return `<span class="text-xs font-mono font-bold tracking-wider px-2 py-0.5 rounded border ${cls}">${label}${pct}</span>${paused}`;
   };
 
@@ -242,19 +301,19 @@ export function renderOverviewDashboard() {
     return `
       <tr class="hover:bg-slate-100/80 dark:hover:bg-zinc-800/80 transition-colors">
         <td class="px-5 py-3 whitespace-nowrap">
-          <a href="/?t=${encodeURIComponent(`${t.platform}/${t.username}`)}" data-action="select-target" data-username="${u}" data-platform="${p}" class="flex items-center gap-2.5 group">
+          <a href="/?t=${encodeURIComponent(`${t.platform}/${t.username}`)}" data-action="select-target" data-username="${u}" data-platform="${p}" class="flex items-center gap-2.5 group pointer-coarse:min-h-11">
             <span class="text-xs font-bold uppercase px-1.5 py-0.5 rounded border ${platformBadgeClass(t.platform)}">${p}</span>
-            <span class="text-xs font-bold group-hover:text-[#ff9900] transition-colors">@${u}</span>
+            <span class="text-xs font-bold group-hover:text-brand transition-colors">@${u}</span>
           </a>
         </td>
         <td class="px-5 py-3 whitespace-nowrap">
           ${statusBadge(t)}
-          ${t.auth_error ? `<button data-action="fix-cookies" data-platform="${p}" class="ml-2 text-xs text-rose-500 font-bold hover:underline cursor-pointer">Cookies rejected — fix</button>` : ""}
+          ${t.auth_error ? `<button data-action="fix-cookies" data-platform="${p}" class="tap ml-2 text-xs text-rose-700 dark:text-rose-400 font-bold hover:underline cursor-pointer">Cookies rejected — fix</button>` : ""}
         </td>
         <td class="px-5 py-3 whitespace-nowrap text-xs text-slate-500 dark:text-zinc-400 font-mono">${timeAgo(t.updated_at) || "Never"}</td>
         <td class="px-5 py-3 whitespace-nowrap text-xs font-mono font-bold">
           ${(t.media_count || 0).toLocaleString()}
-          ${t.new_count > 0 ? `<span class="ml-1.5 text-xs text-emerald-600 dark:text-emerald-400">+${t.new_count} new</span>` : ""}
+          ${t.new_count > 0 ? `<a href="/?t=${encodeURIComponent(`${t.platform}/${t.username}`)}" data-action="select-target" data-username="${u}" data-platform="${p}" class="tap ml-1.5 text-xs text-emerald-700 dark:text-emerald-400 hover:underline">+${t.new_count} new</a>` : ""}
         </td>
         <td class="px-5 py-3 whitespace-nowrap text-right">
           <button data-action="quick-sync" data-username="${u}" data-platform="${p}" class="btn btn-secondary py-1" ${running ? "disabled" : ""}>${running ? "Syncing…" : "Sync"}</button>
@@ -264,13 +323,13 @@ export function renderOverviewDashboard() {
 
   const stat = (value, label) => `<span><span class="text-xl font-semibold font-mono text-slate-900 dark:text-zinc-100">${value}</span> <span class="text-slate-500 dark:text-zinc-400">${label}</span></span>`;
 
-  container.innerHTML = `
+  keepFocus(container, () => { container.innerHTML = `
     <section aria-label="Library status" class="card px-4 py-3 flex items-center justify-between gap-4 flex-wrap text-sm">
       <div class="flex items-baseline gap-x-7 gap-y-1 flex-wrap">
         ${stat(state.cachedProgress.length, "targets")}
-        ${failing ? `<span class="font-semibold text-rose-600 dark:text-rose-400">${failing} failing</span>` : ""}
+        ${failing ? `<span class="font-semibold text-rose-700 dark:text-rose-400">${failing} failing</span>` : ""}
         ${stat(totalFiles.toLocaleString(), "files")}
-        ${newFiles ? `<span class="font-semibold text-emerald-600 dark:text-emerald-400">+${newFiles.toLocaleString()} new</span>` : ""}
+        ${newFiles ? `<a href="/?view=new" data-action="open-feed" data-feed="new" class="tap font-semibold text-emerald-700 dark:text-emerald-400 underline underline-offset-4">+${newFiles.toLocaleString()} new</a>` : ""}
         <span class="text-slate-500 dark:text-zinc-400">Last sync <span class="font-semibold text-slate-900 dark:text-zinc-100">${lastSyncStr}</span></span>
         <span class="text-slate-500 dark:text-zinc-400">Next auto-sync <span class="font-semibold text-slate-900 dark:text-zinc-100">${cd === null || cd.due ? countdownText : `in ${countdownText}`}</span></span>
       </div>
@@ -278,7 +337,10 @@ export function renderOverviewDashboard() {
     </section>
 
     <section id="recent-section" class="flex flex-col gap-3">
-      <h3 class="text-sm font-bold">Recently downloaded</h3>
+      <div class="flex items-center justify-between gap-3">
+        <h2 class="text-sm font-bold">Recently downloaded</h2>
+        <a href="/?view=recent" data-action="open-feed" data-feed="recent" class="btn-link tap">See all</a>
+      </div>
       <div id="recent-grid" class="pswp-gallery grid grid-cols-[repeat(auto-fill,minmax(min(8rem,28vw),1fr))] gap-3">
         ${Array.from({ length: 6 }, () => '<div class="aspect-square rounded-xl bg-slate-200/60 dark:bg-zinc-900 animate-pulse"></div>').join("")}
       </div>
@@ -286,7 +348,7 @@ export function renderOverviewDashboard() {
 
     <div class="card overflow-hidden flex flex-col">
       <div class="px-5 py-3.5 border-b border-slate-200 dark:border-zinc-800 flex justify-between items-center gap-3">
-        <h3 class="text-sm font-bold">Targets</h3>
+        <h2 class="text-sm font-bold">Targets</h2>
         <button data-action="sync-all" class="btn btn-primary">Sync All</button>
       </div>
       <div class="overflow-x-auto">
@@ -297,6 +359,6 @@ export function renderOverviewDashboard() {
           <tbody class="divide-y divide-slate-100 dark:divide-zinc-800/60">${rows}</tbody>
         </table>
       </div>
-    </div>`;
+    </div>`; });
   loadRecentStrip();
 }

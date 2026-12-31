@@ -34,8 +34,8 @@ export function renderChips(kind) {
   if (!box) return;
   const items = chipLists[kind];
   box.innerHTML = items.length
-    ? items.map((tag, idx) => `<span class="inline-flex items-center gap-1 bg-[#ff9900]/15 border border-[#ff9900]/40 text-[#ff9900] text-xs font-semibold px-2 py-0.5 rounded-full">${escapeHtml(tag)}<button type="button" class="hover:text-rose-500 font-bold cursor-pointer" data-action="remove-chip" data-kind="${kind}" data-index="${idx}" aria-label="Remove ${escapeHtml(tag)}">&times;</button></span>`).join("")
-    : `<span class="text-xs text-slate-400 dark:text-zinc-500">No keyword filters — everything is downloaded</span>`;
+    ? items.map((tag, idx) => `<span class="inline-flex items-center gap-1 bg-[#ff9900]/15 border border-[#ff9900]/40 text-brand text-xs font-semibold px-2 py-0.5 rounded-full">${escapeHtml(tag)}<button type="button" class="tap hover:text-rose-700 dark:hover:text-rose-400 font-bold cursor-pointer" data-action="remove-chip" data-kind="${kind}" data-index="${idx}" aria-label="Remove ${escapeHtml(tag)}">&times;</button></span>`).join("")
+    : `<span class="text-xs text-slate-500 dark:text-zinc-400">No keyword filters — everything is downloaded</span>`;
   box.dispatchEvent(new CustomEvent("chips-changed", { bubbles: true, detail: { kind } }));
 }
 
@@ -108,21 +108,21 @@ function lookup(row) {
 }
 
 function statusLine(row, info) {
-  if (row.result === "added") return ["text-emerald-600 dark:text-emerald-400", "Added"];
-  if (row.result) return ["text-rose-600 dark:text-rose-400", row.result];
+  if (row.result === "added") return ["text-emerald-700 dark:text-emerald-400", "Added"];
+  if (row.result) return ["text-rose-700 dark:text-rose-400", row.result];
   const platform = platformLabel(row.platform);
   switch (info.code) {
-    case "pending": return ["text-slate-400", "Checking profile…"];
-    case "exists": return ["text-slate-400", "Already added — will be skipped"];
-    case "unsupported": return ["text-slate-400", `${platform} profiles can't be previewed; checked on the first sync`];
-    case "not_found": return ["text-rose-600 dark:text-rose-400", `No such account on ${platform} — will be skipped`];
-    case "auth": return ["text-amber-600 dark:text-amber-400", `Can't check: the ${platform} session was rejected. Fix it in Settings → Sessions`];
-    case "rate_limited": return ["text-amber-600 dark:text-amber-400", `Can't check now: ${platform} is limiting requests. You can still add it`];
-    case "error": return ["text-amber-600 dark:text-amber-400", `Can't check right now (${info.error || "unknown error"})`];
+    case "pending": return ["text-slate-500 dark:text-zinc-400", "Checking profile…"];
+    case "exists": return ["text-slate-500 dark:text-zinc-400", "Already added — will be skipped"];
+    case "unsupported": return ["text-slate-500 dark:text-zinc-400", `${platform} profiles can't be previewed; checked on the first sync`];
+    case "not_found": return ["text-rose-700 dark:text-rose-400", `No such account on ${platform} — will be skipped`];
+    case "auth": return ["text-amber-800 dark:text-amber-400", `Can't check: the ${platform} session was rejected. Fix it in Settings → Sessions`];
+    case "rate_limited": return ["text-amber-800 dark:text-amber-400", `Can't check now: ${platform} is limiting requests. You can still add it`];
+    case "error": return ["text-amber-800 dark:text-amber-400", `Can't check right now (${info.error || "unknown error"})`];
   }
   const p = info.profile || {};
   const bits = [p.name, p.posts ? `${compactNumber(p.posts)} posts` : "", p.followers ? `${compactNumber(p.followers)} followers` : ""].filter(Boolean);
-  if (p.private) return ["text-amber-600 dark:text-amber-400", `${bits.join(" · ")} · Private — the saved session must follow this account`];
+  if (p.private) return ["text-amber-800 dark:text-amber-400", `${bits.join(" · ")} · Private — the saved session must follow this account`];
   return ["text-slate-600 dark:text-zinc-300", bits.join(" · ") || "Found"];
 }
 
@@ -134,7 +134,7 @@ function renderRows() {
     const [tone, text] = statusLine(r, r.info);
     const avatar = safeUrl(r.info.profile?.avatar);
     return `
-      <li class="flex items-center gap-3 p-2 rounded-lg border border-slate-200 dark:border-zinc-800 ${skipped(r.info) ? "opacity-60" : ""}">
+      <li class="flex items-center gap-3 p-2 rounded-lg border border-slate-200 dark:border-zinc-800">
         ${avatar
           ? `<img src="${escapeHtml(avatar)}" alt="" class="w-8 h-8 rounded-full object-cover flex-shrink-0 bg-slate-200 dark:bg-zinc-800" referrerpolicy="no-referrer"/>`
           : `<span class="w-8 h-8 rounded-full flex-shrink-0 bg-slate-200 dark:bg-zinc-800 flex items-center justify-center text-xs font-bold uppercase">${escapeHtml(r.username[0])}</span>`}
@@ -143,7 +143,7 @@ function renderRows() {
             <span class="text-xs font-bold truncate">@${escapeHtml(r.username)}</span>
             ${r.explicit
               ? `<span class="text-xs font-bold uppercase px-1 py-0.5 rounded border ${platformBadgeClass(r.platform)}">${escapeHtml(platformLabel(r.platform))}</span>`
-              : `<button type="button" data-action="add-row-platform" data-index="${i}" class="text-xs font-bold uppercase px-1 py-0.5 rounded border cursor-pointer ${platformBadgeClass(r.platform)}" title="Switch platform">${escapeHtml(platformLabel(r.platform))} ⇄</button>`}
+              : `<button type="button" data-action="add-row-platform" data-index="${i}" class="tap text-xs font-bold uppercase px-1 py-0.5 rounded border cursor-pointer ${platformBadgeClass(r.platform)}" title="Switch platform">${escapeHtml(platformLabel(r.platform))} ⇄</button>`}
           </div>
           <p class="text-xs truncate ${tone}" title="${escapeHtml(text)}">${r.info.code === "pending" ? '<span class="inline-block w-2.5 h-2.5 mr-1 align-middle border-2 border-slate-300 border-t-[#ff9900] rounded-full animate-spin"></span>' : ""}${escapeHtml(text)}</p>
         </div>

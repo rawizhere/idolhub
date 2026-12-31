@@ -1,6 +1,6 @@
 import { state, targetKey, activeTarget, isActiveTarget } from "./state.js";
 import { onClick, onInput } from "./actions.js";
-import { timeAgo, toast, confirmDialog, escapeHtml, platformBadgeClass } from "./utils.js";
+import { timeAgo, toast, confirmDialog, keepFocus, escapeHtml, platformBadgeClass } from "./utils.js";
 import { startSyncApi, cancelSyncApi, clearFolderApi, deleteAccountApi } from "./api.js";
 import { goTarget, goOverview } from "./nav.js";
 import { showTarget } from "./gallery.js";
@@ -45,13 +45,13 @@ function cardHTML(target) {
   const prog = progressInfo(target);
 
   const syncButton = running
-    ? `<button data-action="cancel-target" data-username="${u}" data-platform="${p}" class="w-6 h-6 rounded-md bg-amber-500/10 flex items-center justify-center text-[#ff9900] hover:bg-rose-500/15 hover:text-rose-500 cursor-pointer" title="Cancel sync" aria-label="Cancel sync for @${u}"><svg class="w-3.5 h-3.5 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg></button>`
-    : `<button data-action="quick-sync" data-username="${u}" data-platform="${p}" class="opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-slate-200 dark:hover:bg-zinc-700 p-1 rounded-md text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition-all cursor-pointer" title="Sync @${u}" aria-label="Sync @${u}">
+    ? `<button data-action="cancel-target" data-username="${u}" data-platform="${p}" class="tap w-6 h-6 rounded-md bg-amber-500/10 flex items-center justify-center text-brand hover:bg-rose-500/15 hover:text-rose-500 cursor-pointer" title="Cancel sync" aria-label="Cancel sync for @${u}"><svg class="w-3.5 h-3.5 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg></button>`
+    : `<button data-action="quick-sync" data-username="${u}" data-platform="${p}" class="reveal-on-hover tap hover:bg-slate-200 dark:hover:bg-zinc-700 p-1 rounded-md text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition-all cursor-pointer" title="Sync @${u}" aria-label="Sync @${u}">
          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
        </button>`;
 
   const authFix = target.auth_error
-    ? `<button data-action="fix-cookies" data-platform="${p}" class="flex-shrink-0 text-xs font-bold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 px-1.5 py-1 rounded-md hover:bg-rose-100 dark:hover:bg-rose-950 cursor-pointer" title="Authentication error — update cookies">Fix cookies</button>`
+    ? `<button data-action="fix-cookies" data-platform="${p}" class="tap flex-shrink-0 text-xs font-bold text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 px-1.5 py-1 rounded-md hover:bg-rose-100 dark:hover:bg-rose-950 cursor-pointer" title="Authentication error — update cookies">Fix cookies</button>`
     : "";
 
   const progress = prog
@@ -62,7 +62,7 @@ function cardHTML(target) {
     : "";
 
   return `
-    <div data-target-key="${escapeHtml(targetKey(target))}" data-status="${escapeHtml(target.status || "")}" class="group relative p-2.5 rounded-xl border transition-colors duration-150 ${cardClass} ${target.paused && !active ? "opacity-70" : ""}">
+    <div data-target-key="${escapeHtml(targetKey(target))}" data-status="${escapeHtml(target.status || "")}" class="group relative p-2.5 rounded-xl border transition-colors duration-150 ${cardClass}">
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-2.5 min-w-0 flex-1">
           <span class="w-2 h-2 rounded-full ${dot} flex-shrink-0"></span>
@@ -71,10 +71,10 @@ function cardHTML(target) {
               <a href="/?t=${encodeURIComponent(`${target.platform}/${target.username}`)}" data-action="select-target" data-username="${u}" data-platform="${p}" ${active ? 'aria-current="page"' : ""} class="text-xs font-bold tracking-tight truncate outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-[#ff9900]">@${u}</a>
               <span class="text-xs font-bold uppercase px-1 py-0.5 rounded border flex-shrink-0 leading-none ${platformBadgeClass(target.platform)}">${p}</span>
             </div>
-            <div class="flex items-center gap-1.5 text-xs text-slate-400 dark:text-zinc-500 font-mono">
+            <div class="flex items-center gap-1.5 text-xs text-slate-600 dark:text-zinc-400 font-mono">
               <span>${(target.media_count || 0).toLocaleString()} files</span>
-              ${target.new_count > 0 ? `<span class="text-emerald-600 dark:text-emerald-400 font-bold">+${target.new_count}</span>` : ""}
-              ${target.paused ? `<span class="text-amber-600 dark:text-amber-400 font-bold" title="Auto-sync paused">⏸ paused</span>` : ""}
+              ${target.new_count > 0 ? `<span class="text-emerald-700 dark:text-emerald-400 font-bold">+${target.new_count}</span>` : ""}
+              ${target.paused ? `<span class="text-amber-800 dark:text-amber-400 font-bold" title="Auto-sync paused">⏸ paused</span>` : ""}
               ${lastSync ? `<span>· ${lastSync}</span>` : ""}
             </div>
           </div>
@@ -94,7 +94,7 @@ export function renderDashboardSidebar() {
     container.innerHTML = `<p class="text-xs text-slate-500 dark:text-zinc-400 py-6 text-center">${state.cachedProgress.length === 0 ? "No targets configured" : "No matching targets"}</p>`;
     return;
   }
-  container.innerHTML = filtered.map(cardHTML).join("");
+  keepFocus(container, () => { container.innerHTML = filtered.map(cardHTML).join(""); });
 }
 
 // Status and progress events touch one target; batch them per frame and replace only those cards.
@@ -119,7 +119,7 @@ export function updateTargetCard(target) {
         label.textContent = prog.queued ? "queued" : `${prog.pct}%`;
         return;
       }
-      el.outerHTML = cardHTML(t);
+      keepFocus($("dashboard-sidebar-list"), () => { el.outerHTML = cardHTML(t); });
     });
     pendingCards.clear();
   });
@@ -254,15 +254,36 @@ function withActive(fn) {
   };
 }
 
+// On narrow screens the sidebar is a drawer: it takes the focus, and the page behind it is inert until it closes.
+const drawer = $("sidebar-container");
+const wide = window.matchMedia("(min-width: 64rem)");
+const isDrawerOpen = () => !$("sidebar-overlay").classList.contains("hidden");
+
+function setDrawer(open) {
+  drawer.classList.toggle("-translate-x-full", !open);
+  drawer.inert = !open && !wide.matches;
+  $("sidebar-overlay").classList.toggle("hidden", !open);
+  document.querySelectorAll("body > header, #workspace-scroll-area, #bottom-dock-console").forEach(el => { el.inert = open; });
+}
+
 export function openSidebar() {
-  $("sidebar-container").classList.remove("-translate-x-full");
-  $("sidebar-overlay").classList.remove("hidden");
+  setDrawer(true);
+  drawer.querySelector("button").focus();
 }
 
 export function closeSidebar() {
-  $("sidebar-container").classList.add("-translate-x-full");
-  $("sidebar-overlay").classList.add("hidden");
+  if (!isDrawerOpen()) return;
+  setDrawer(false);
+  document.querySelector('[data-action="open-sidebar"]').focus();
 }
+
+drawer.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || !isDrawerOpen()) return;
+  e.stopPropagation();
+  closeSidebar();
+});
+wide.addEventListener("change", () => setDrawer(false));
+setDrawer(false);
 
 export function renderPlatformFilter() {
   $("target-platform-chips").insertAdjacentHTML("beforeend", platforms.map(p => `<button aria-pressed="false" data-action="platform-filter" data-platform="${escapeHtml(p.name)}" title="${escapeHtml(p.label)}">${escapeHtml(p.short)}</button>`).join(""));
