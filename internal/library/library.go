@@ -2,10 +2,10 @@
 package library
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
-
 	"os"
 	"path/filepath"
 	"regexp"
@@ -130,7 +130,8 @@ func Accounts(platform, thumbsDir string) []Target {
 	return out
 }
 
-func allAccounts(thumbsDir string) []Target {
+// AllAccounts lists every account folder on disk, configured or not.
+func AllAccounts(thumbsDir string) []Target {
 	entries, _ := os.ReadDir(Root)
 	var out []Target
 	for _, e := range entries {
@@ -151,17 +152,6 @@ func (t Target) Prepare() error { return os.MkdirAll(t.Dir(), 0755) }
 type File struct {
 	Name string
 	Size int64
-}
-
-// Files lists the finished media files; temporary files are left out.
-func (t Target) Files() []File {
-	var out []File
-	for _, e := range t.entries() {
-		if info, err := e.Info(); err == nil {
-			out = append(out, File{Name: e.Name(), Size: info.Size()})
-		}
-	}
-	return out
 }
 
 func (t Target) Names() []string {
@@ -309,15 +299,62 @@ type Usage struct {
 	Bytes int64 `json:"bytes"`
 }
 
-// Usage reports the target's media and, separately, its previews in both locations.
-func (t Target) Usage() (media, thumbs Usage) {
-	media, thumbs = dirUsage(t.Dir())
+// Scan is the content of one account folder.
+type Scan struct {
+	// Files lists the finished media files; temporary files are left out.
+	Files []File
+	// Media counts every file of the folder, also temporary ones; Thumbs counts the previews in both locations.
+	Media, Thumbs Usage
+}
+
+// Scan reads the folder in one walk. It fails when the disk does, so an outage never looks like an empty folder.
+func (t Target) Scan(ctx context.Context) (Scan, error) {
+	var s Scan
+	if err := t.checkDirs(Root, false); err != nil {
+		return s, err
+	}
+	err := filepath.WalkDir(t.Dir(), func(path string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil && path == t.Dir() {
+			return err
+		}
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		dir := filepath.Dir(path)
+		if dir == t.Dir() && info.Mode().IsRegular() && VisibleName(d.Name()) {
+			s.Files = append(s.Files, File{Name: d.Name(), Size: info.Size()})
+		}
+		u := &s.Media
+		if filepath.Base(dir) == thumbsName {
+			u = &s.Thumbs
+		}
+		u.Files++
+		u.Bytes += info.Size()
+		return nil
+	})
+	if err == nil {
+		// An unmount during the walk makes the remaining files look deleted.
+		err = t.checkDirs(Root, false)
+	}
+	if err != nil {
+		return Scan{}, err
+	}
 	if fast := t.fastDir(); fast != "" {
 		_, f := dirUsage(fast)
-		thumbs.Files += f.Files
-		thumbs.Bytes += f.Bytes
+		s.Thumbs.Files += f.Files
+		s.Thumbs.Bytes += f.Bytes
 	}
-	return media, thumbs
+	return s, nil
 }
 
 func dirUsage(dir string) (media, thumbs Usage) {

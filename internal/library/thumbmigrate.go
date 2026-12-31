@@ -39,7 +39,7 @@ func MigrateThumbnails(thumbsDir string, guard Guard) {
 
 	checked := 0
 	counts := map[thumbOutcome]int{}
-	for _, t := range allAccounts(thumbsDir) {
+	for _, t := range AllAccounts(thumbsDir) {
 		for _, name := range t.Names() {
 			if !hasPreview(name) {
 				continue

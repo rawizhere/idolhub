@@ -37,6 +37,7 @@ IdolHub is a Go web app that downloads media from social platforms, stores state
 ### Data
 
 - Media lives in `downloads/<platform>/<username>/`. Get its paths from `internal/library`, which checks the names. The gallery reads dates from the `YYYY-MM-DD_HH-MM-SS_` file name prefix.
+- The gallery and the storage report answer from memory, not from the disk. Call `gallery.Index.Invalidate` after changing an account's files or posts; it rescans the folder and returns when the views are fresh.
 - Folders starting with a dot hold quarantined or temporary files. Skip them when walking `downloads/`.
 - Media migrations run at startup and must be safe to repeat.
 - Add new schema migrations instead of editing existing ones. SQL and Go migrations share one number sequence, and `00005` is a Go file.

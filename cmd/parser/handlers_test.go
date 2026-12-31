@@ -56,6 +56,7 @@ func newServer(t *testing.T) (h http.Handler, started chan scraper.Options, fini
 		t.Fatalf("create account: %d %s", w.Code, w.Body)
 	}
 	writeFile(t, filepath.Join(aliceDir, aliceFile))
+	index.Load(context.Background())
 	return h, started, finish
 }
 
@@ -206,6 +207,48 @@ func TestRenameMovesFilesAndAccount(t *testing.T) {
 	if accs := config.GetConfig().Accounts; len(accs) != 1 || accs[0].Username != "bob" {
 		t.Errorf("accounts = %+v", accs)
 	}
+}
+
+func TestViewsAreFreshAfterOwnWrites(t *testing.T) {
+	h, started, finish := newServer(t)
+	check := func(after, user string, files, bytes int) {
+		t.Helper()
+		var recent struct{ Files []gallery.File }
+		var storage struct {
+			Targets []targetUsage
+		}
+		_ = json.Unmarshal(do(h, "GET", "/api/recent", "").Body.Bytes(), &recent)
+		_ = json.Unmarshal(do(h, "GET", "/api/storage", "").Body.Bytes(), &storage)
+		if len(recent.Files) != files || files > 0 && recent.Files[0].Username != user {
+			t.Errorf("after %s: recent = %+v, want %d files of %s", after, recent.Files, files, user)
+		}
+		if want := (targetUsage{Platform: "twitter", Username: user, Files: files, Bytes: int64(bytes)}); len(storage.Targets) != 1 || storage.Targets[0] != want {
+			t.Errorf("after %s: storage = %+v, want %+v", after, storage.Targets, want)
+		}
+	}
+	check("start", "alice", 1, 4)
+
+	do(h, "POST", "/api/scrape/start", `{"platform":"twitter","username":"alice"}`)
+	<-started
+	writeFile(t, filepath.Join(aliceDir, "2024-01-03_03-04-05_2.jpg"))
+	finish <- struct{}{}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(do(h, "GET", "/api/progress", "").Body.String(), `"completed"`) {
+		if time.Now().After(deadline) {
+			t.Fatal("the sync never completed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	check("sync", "alice", 2, 8)
+
+	do(h, "POST", "/api/media/delete", `{"platform":"twitter","username":"alice","files":["`+aliceFile+`"]}`)
+	check("delete", "alice", 1, 4)
+	do(h, "PATCH", "/api/accounts/twitter/alice", `{"username":"Alice"}`)
+	check("case-only rename", "Alice", 1, 4)
+	do(h, "PATCH", "/api/accounts/twitter/Alice", `{"username":"bob"}`)
+	check("rename", "bob", 1, 4)
+	do(h, "POST", "/api/scrape/clear", `{"platform":"twitter","username":"bob"}`)
+	check("clear", "bob", 0, 0)
 }
 
 func TestPlatformsDescribeEveryCapability(t *testing.T) {

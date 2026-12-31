@@ -9,35 +9,52 @@ import (
 	"github.com/agnivade/levenshtein"
 )
 
-type searchText struct {
-	exact []string
-	words []string
+// textIndex stores each distinct word of an account once.
+type textIndex struct {
+	vocab []string
+	words []uint32
 }
 
-func newSearchText(caption string, exact ...string) searchText {
-	caption = strings.ToLower(caption)
-	st := searchText{exact: []string{caption}}
-	for _, e := range exact {
-		st.exact = append(st.exact, strings.ToLower(e))
+// searchText is a lower-case caption and the range of its words in textIndex.words.
+type searchText struct {
+	caption  string
+	from, to uint32
+}
+
+func (x *textIndex) add(caption string, ids map[string]uint32) searchText {
+	st := searchText{caption: strings.ToLower(caption), from: uint32(len(x.words))}
+	for w := range strings.FieldsFuncSeq(st.caption, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) }) {
+		id, ok := ids[w]
+		if !ok {
+			id = uint32(len(x.vocab))
+			ids[w] = id
+			x.vocab = append(x.vocab, w)
+		}
+		x.words = append(x.words, id)
 	}
-	st.words = strings.FieldsFunc(caption, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+	st.to = uint32(len(x.words))
 	return st
 }
 
-type matcher []queryWord
+// matcher checks texts of one account against a query.
+type matcher struct {
+	index *textIndex
+	query []queryWord
+}
 
 type queryWord struct {
 	text  string
 	runes int
 	typos int
-	seen  map[string]bool
+	// seen caches near by word id: 0 is unknown, 1 is near, 2 is not.
+	seen []uint8
 }
 
-func newMatcher(query string) matcher {
-	var m matcher
+func (x *textIndex) matcher(query string) matcher {
+	m := matcher{index: x}
 	for _, w := range strings.Fields(strings.ToLower(query)) {
 		n := utf8.RuneCountInString(w)
-		m = append(m, queryWord{text: w, runes: n, typos: typosAllowed(n), seen: map[string]bool{}})
+		m.query = append(m.query, queryWord{text: w, runes: n, typos: typosAllowed(n), seen: make([]uint8, len(x.vocab))})
 	}
 	return m
 }
@@ -52,28 +69,37 @@ func typosAllowed(runes int) int {
 	return 2
 }
 
-func (m matcher) match(st searchText, extra ...string) bool {
-	for _, w := range m {
-		if !w.contained(st.exact) && !w.contained(extra) && !slices.ContainsFunc(st.words, w.near) {
+// match expects exact in lower case.
+func (m matcher) match(st searchText, exact ...string) bool {
+	for i := range m.query {
+		w := &m.query[i]
+		if !strings.Contains(st.caption, w.text) && !w.contained(exact) && !m.near(w, st) {
 			return false
 		}
 	}
 	return true
 }
 
-func (w queryWord) contained(fields []string) bool {
+func (w *queryWord) contained(fields []string) bool {
 	return slices.ContainsFunc(fields, func(f string) bool { return strings.Contains(f, w.text) })
 }
 
-func (w queryWord) near(word string) bool {
+func (m matcher) near(w *queryWord, st searchText) bool {
 	if w.typos == 0 {
 		return false
 	}
-	ok, known := w.seen[word]
-	if !known {
-		diff := utf8.RuneCountInString(word) - w.runes
-		ok = max(diff, -diff) <= w.typos && levenshtein.ComputeDistance(word, w.text) <= w.typos
-		w.seen[word] = ok
+	for _, id := range m.index.words[st.from:st.to] {
+		if w.seen[id] == 0 {
+			w.seen[id] = 2
+			word := m.index.vocab[id]
+			diff := utf8.RuneCountInString(word) - w.runes
+			if max(diff, -diff) <= w.typos && levenshtein.ComputeDistance(word, w.text) <= w.typos {
+				w.seen[id] = 1
+			}
+		}
+		if w.seen[id] == 1 {
+			return true
+		}
 	}
-	return ok
+	return false
 }

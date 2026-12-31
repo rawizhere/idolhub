@@ -240,6 +240,7 @@ func main() {
 	}
 
 	mediaIndex := gallery.NewIndex(st.Posts)
+	mediaIndex.Load(migCtx)
 	orch := orchestrator.New(mediaIndex, st, scraper.Scrape)
 	orch.Start()
 	cfg := config.GetConfig()
@@ -286,9 +287,8 @@ func main() {
 		mediaIndex.Invalidate("tiktok", u)
 	}
 	scraper.LinkPostFiles(migCtx, st.Posts, thumbsDir, orch.RequestFullResync)
-	for _, acc := range config.GetConfig().Accounts {
-		mediaIndex.Invalidate(acc.Platform, acc.Username)
-	}
+	var background sync.WaitGroup
+	background.Go(func() { mediaIndex.Run(migCtx) })
 	integrityFailed := false
 	if migCtx.Err() == nil {
 		affected, err := library.QuarantineIncomplete(thumbsDir, func(platform, user string, fn func() error) error {
@@ -316,7 +316,6 @@ func main() {
 	guard := func(platform, username string, fn func() error) error {
 		return orch.WhenIdle(migCtx, platform, username, fn)
 	}
-	var background sync.WaitGroup
 	background.Go(func() {
 		if migCtx.Err() != nil {
 			return
@@ -343,7 +342,7 @@ func main() {
 	select {
 	case <-migrated:
 	case <-stopCtx.Done():
-		slog.Warn("Background migrations did not stop in time")
+		slog.Warn("Background work did not stop in time")
 	}
 	stopCancel()
 

@@ -1,12 +1,9 @@
-// Package gallery serves files and posts to the web UI. It joins the disk with the store and caches the result per account.
+// Package gallery serves files and posts to the web UI. It joins the disk with the store and keeps the result in memory, so views never wait for the disk.
 package gallery
 
 import (
 	"cmp"
-	"context"
-	"log/slog"
 	"net/url"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -29,9 +26,6 @@ type File struct {
 	ThumbnailURL string `json:"thumbnail_url"`
 	Caption      string `json:"caption,omitempty"`
 	SourceURL    string `json:"-"`
-
-	tags []string
-	text searchText
 }
 
 type Post struct {
@@ -41,84 +35,40 @@ type Post struct {
 	SourceURL string
 	Files     []File
 	YouTube   []YouTubeLink
-
-	raw      string
-	postedAt time.Time
-	tags     []string
-	text     searchText
 }
 
 type YouTubeLink struct {
 	URL, VideoID string
 }
 
-// Index serves gallery views. The methods are safe for concurrent use; returned files and posts must not be modified.
-type Index struct {
-	posts *store.PostStore
-	files cache[[]library.File]
-	snaps cache[*snapshot]
-}
-
-func NewIndex(posts *store.PostStore) *Index {
-	return &Index{posts: posts}
-}
-
+// snapshot keeps an account compact; Files and Posts are built only for the page that is shown.
 type snapshot struct {
-	files []File
-	posts []Post
+	platform, username string
+	files              []fileEntry
+	posts              []postEntry
+	text               textIndex
+	media, thumbs      library.Usage
 }
 
-func keyOf(platform, username string) string {
-	return platform + "/" + username
+type fileEntry struct {
+	name, date string
+	size       int64
+	video      bool
+	caption    string
+	postID     string
+	tags       []string
+	text       searchText
 }
 
-func (x *Index) Count(platform, username string) int {
-	t, err := library.Open(platform, username, "")
-	if err != nil {
-		return 0
-	}
-	return len(x.listFiles(t))
-}
-
-func (x *Index) Invalidate(platform, username string) {
-	key := keyOf(platform, username)
-	x.files.drop(key)
-	x.snaps.drop(key)
-}
-
-func (x *Index) listFiles(t library.Target) []library.File {
-	return x.files.get(keyOf(t.Platform, t.Username), func() ([]library.File, error) {
-		files := t.Files()
-		dates := make(map[string]string, len(files))
-		for _, f := range files {
-			dates[f.Name] = nameDate(f.Name)
-		}
-		slices.SortFunc(files, func(a, b library.File) int {
-			return cmp.Or(cmp.Compare(dates[b.Name], dates[a.Name]), cmp.Compare(b.Name, a.Name))
-		})
-		return files, folderErr(t)
-	})
-}
-
-// folderErr keeps an account without a folder out of the cache. Cache keys ignore case but Linux folders do not, so a
-// request that spells the name in another case would otherwise cache an empty view for the real account.
-func folderErr(t library.Target) error {
-	_, err := os.Stat(t.Dir())
-	return err
-}
-
-func (x *Index) open(platform, username string) (*snapshot, error) {
-	t, err := library.Open(platform, username, "")
-	if err != nil {
-		return nil, err
-	}
-	return x.snaps.get(keyOf(platform, username), func() (*snapshot, error) {
-		rows, err := x.posts.ListByAccount(context.Background(), platform, username, noLimit)
-		if err != nil {
-			slog.Warn("Failed to list posts from store", "platform", platform, "user", username, "error", err)
-		}
-		return newSnapshot(t, x.listFiles(t), rows), cmp.Or(err, folderErr(t))
-	}), nil
+type postEntry struct {
+	id, date string
+	caption  string
+	raw      string
+	postedAt time.Time
+	files    []int32
+	youtube  []YouTubeLink
+	tags     []string
+	text     searchText
 }
 
 // noLimit is SQLite's LIMIT value for all rows.
@@ -127,79 +77,106 @@ const noLimit = -1
 var tcoRe = regexp.MustCompile(`https://t\.co/\S+`)
 
 func newSnapshot(t library.Target, files []library.File, rows []store.Post) *snapshot {
-	platform, _ := scraper.PlatformByName(t.Platform)
-	base := "/media/" + t.Platform + "/" + t.Username + "/"
-	s := &snapshot{files: make([]File, len(files)), posts: make([]Post, 0, len(rows))}
-	byName := make(map[string]*File, len(files))
+	s := &snapshot{platform: t.Platform, username: t.Username, files: make([]fileEntry, len(files)), posts: make([]postEntry, len(rows))}
+	ids := map[string]uint32{}
+	byName := make(map[string]int32, len(files))
 	for i, f := range files {
-		thumb := f.Name
-		if dot := strings.LastIndexByte(thumb, '.'); dot >= 0 {
-			thumb = thumb[:dot]
-		}
-		s.files[i] = File{
-			Platform:     t.Platform,
-			Username:     t.Username,
-			Filename:     f.Name,
-			Type:         "image",
-			Date:         nameDate(f.Name),
-			Size:         f.Size,
-			URL:          base + url.PathEscape(f.Name),
-			ThumbnailURL: base + "thumbnails/" + url.PathEscape(thumb) + ".jpg",
-		}
-		if download.IsVideo(f.Name) {
-			s.files[i].Type = "video"
-		}
-		byName[f.Name] = &s.files[i]
+		s.files[i] = fileEntry{name: f.Name, date: nameDate(f.Name), size: f.Size, video: download.IsVideo(f.Name)}
+		byName[f.Name] = int32(i)
 	}
-
-	captions := make([]string, len(rows))
-	tags := make([][]string, len(rows))
-	names := make([][]string, len(rows))
 	for i, row := range rows {
-		captions[i] = strings.TrimSpace(tcoRe.ReplaceAllString(row.Text, ""))
-		tags[i] = hashtags(row.Text)
-		names[i] = postFiles(row)
-		for _, name := range names[i] {
-			f := byName[name]
-			if f == nil {
+		p := postEntry{id: row.ExternalID, caption: postCaption(row.Text), raw: row.Text, postedAt: row.PostedAt, tags: hashtags(row.Text)}
+		p.text = s.text.add(p.caption, ids)
+		if !row.PostedAt.IsZero() {
+			p.date = row.PostedAt.Format(time.DateOnly)
+		}
+		for _, name := range postFiles(row) {
+			at, ok := byName[name]
+			if !ok {
 				continue
 			}
-			f.Caption = strings.TrimSpace(f.Caption + " " + captions[i])
-			f.SourceURL = platform.PostURL(t.Username, row.ExternalID)
-			f.tags = append(f.tags, tags[i]...)
-		}
-	}
-	for i := range s.files {
-		s.files[i].text = newSearchText(s.files[i].Caption, s.files[i].Filename)
-	}
-
-	for i, row := range rows {
-		p := Post{
-			ID:        row.ExternalID,
-			Text:      captions[i],
-			SourceURL: platform.PostURL(t.Username, row.ExternalID),
-			raw:       row.Text,
-			postedAt:  row.PostedAt,
-			tags:      tags[i],
-		}
-		if !row.PostedAt.IsZero() {
-			p.Date = row.PostedAt.Format(time.DateOnly)
-		}
-		for _, name := range names[i] {
-			if f := byName[name]; f != nil {
-				p.Files = append(p.Files, *f)
+			p.files = append(p.files, at)
+			f := &s.files[at]
+			f.postID = p.id
+			f.tags = append(f.tags, p.tags...)
+			switch {
+			case f.caption == "":
+				f.caption, f.text = p.caption, p.text
+			case p.caption != "":
+				f.caption += " " + p.caption
+				f.text = s.text.add(f.caption, ids)
 			}
 		}
 		for _, m := range row.Media {
 			if id := youtubeID(m.URL); m.Kind == "youtube" && id != "" {
-				p.YouTube = append(p.YouTube, YouTubeLink{URL: m.URL, VideoID: id})
+				p.youtube = append(p.youtube, YouTubeLink{URL: m.URL, VideoID: id})
 			}
 		}
-		p.text = newSearchText(p.Text, p.ID, p.Date)
-		s.posts = append(s.posts, p)
+		s.posts[i] = p
 	}
-	slices.SortStableFunc(s.posts, func(a, b Post) int { return b.postedAt.Compare(a.postedAt) })
+	slices.SortStableFunc(s.posts, func(a, b postEntry) int { return b.postedAt.Compare(a.postedAt) })
+	s.text.words = slices.Clip(s.text.words)
 	return s
+}
+
+func postCaption(text string) string {
+	if strings.Contains(text, "https://t.co/") {
+		text = tcoRe.ReplaceAllString(text, "")
+	}
+	return strings.TrimSpace(text)
+}
+
+func (s *snapshot) file(f *fileEntry) File {
+	base := "/media/" + s.platform + "/" + s.username + "/"
+	thumb := f.name
+	if dot := strings.LastIndexByte(thumb, '.'); dot >= 0 {
+		thumb = thumb[:dot]
+	}
+	out := File{
+		Platform:     s.platform,
+		Username:     s.username,
+		Filename:     f.name,
+		Type:         f.kind(),
+		Date:         f.date,
+		Size:         f.size,
+		URL:          base + url.PathEscape(f.name),
+		ThumbnailURL: base + "thumbnails/" + url.PathEscape(thumb) + ".jpg",
+		Caption:      f.caption,
+	}
+	if f.postID != "" {
+		out.SourceURL = s.postURL(f.postID)
+	}
+	return out
+}
+
+func (f *fileEntry) kind() string {
+	if f.video {
+		return "video"
+	}
+	return "image"
+}
+
+func (s *snapshot) post(p *postEntry) Post {
+	out := Post{ID: p.id, Date: p.date, Text: p.caption, SourceURL: s.postURL(p.id), YouTube: p.youtube}
+	for _, i := range p.files {
+		out.Files = append(out.Files, s.file(&s.files[i]))
+	}
+	return out
+}
+
+func (s *snapshot) postURL(id string) string {
+	platform, _ := scraper.PlatformByName(s.platform)
+	return platform.PostURL(s.username, id)
+}
+
+func sortNewestFirst(files []library.File) {
+	dates := make(map[string]string, len(files))
+	for _, f := range files {
+		dates[f.Name] = nameDate(f.Name)
+	}
+	slices.SortFunc(files, func(a, b library.File) int {
+		return cmp.Or(cmp.Compare(dates[b.Name], dates[a.Name]), cmp.Compare(b.Name, a.Name))
+	})
 }
 
 func postFiles(p store.Post) []string {
