@@ -33,7 +33,11 @@ import (
 //go:embed all:web/static
 var staticAssets embed.FS
 
-const maxBodyBytes = 1 << 20
+const (
+	maxBodyBytes = 1 << 20
+	// a bulk request names up to maxBulkFiles files
+	maxBulkBodyBytes = 32 << 20
+)
 
 type App struct {
 	settingsMu sync.Mutex
@@ -178,10 +182,14 @@ func protectHost(next http.Handler) http.Handler {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	return decodeJSONUpTo(maxBodyBytes, w, r, v)
+}
+
+func decodeJSONUpTo(limit int64, w http.ResponseWriter, r *http.Request, v any) error {
 	if typ, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || typ != "application/json" {
 		return errors.New("expected application/json")
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	return json.NewDecoder(r.Body).Decode(v)
 }
 
@@ -216,6 +224,7 @@ func (a *App) routes() http.Handler {
 	mux.Handle("GET /api/events", a.orch.SSEHandler())
 	mux.HandleFunc("GET /gallery/{platform}/{username}", a.handleGalleryFiles)
 	mux.HandleFunc("GET /gallery/{platform}/{username}/page/{page}", a.handleGalleryFiles)
+	mux.HandleFunc("GET /gallery/{platform}/{username}/names", a.handleGalleryNames)
 	mux.HandleFunc("GET /gallery/{platform}/{username}/posts", a.handleGalleryPosts)
 	mux.HandleFunc("GET /gallery/{platform}/{username}/posts/page/{page}", a.handleGalleryPosts)
 	mux.HandleFunc("GET /media/{platform}/{username}/{file}", a.handleMedia)

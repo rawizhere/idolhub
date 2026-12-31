@@ -1,8 +1,8 @@
 import { state, findTarget } from "./state.js";
 import { onClick, onInput } from "./actions.js";
-import { debounce } from "./utils.js";
-import { readRoute, syncUrl } from "./router.js";
-import { showTarget, setQuery, setSelecting } from "./gallery.js";
+import { debounce, toast } from "./utils.js";
+import { readRoute, syncUrl, routeMoved } from "./router.js";
+import { showTarget, setQuery, setSelecting, closeViewer, syncViewer } from "./gallery.js";
 import { renderDashboardSidebar, showTargetChrome, hideTargetChrome, closeSidebar } from "./sidebar.js";
 import { renderOverviewDashboard, renderGlobalSearchResults } from "./overview.js";
 import { updateTerminal } from "./dock.js";
@@ -27,6 +27,7 @@ export async function goTarget(username, platform, { push = true, view = "" } = 
 }
 
 function enterTarget(target, route) {
+  closeViewer();
   const wasOther = !state.target || state.target.username !== target.username || state.target.platform !== target.platform;
   state.target = state.target && !wasOther ? state.target : null;
   showTargetChrome(target);
@@ -39,6 +40,7 @@ function enterTarget(target, route) {
 
 export async function goOverview({ push = true, query = "" } = {}) {
   if (!(await confirmLeave())) return;
+  closeViewer();
   setSelecting(false);
   state.target = null;
   state.query = query;
@@ -56,7 +58,10 @@ export function applyRoute() {
   const route = readRoute();
   const target = route.target && findTarget(route.target.username, route.target.platform);
   if (target) enterTarget(target, route);
-  else goOverview({ push: false, query: route.query });
+  else {
+    if (route.target) toast(`@${route.target.username} is not in your targets any more.`, "info");
+    goOverview({ push: false, query: route.query });
+  }
 }
 
 const runSearch = debounce((value) => {
@@ -88,6 +93,10 @@ onClick({
 });
 
 window.addEventListener("popstate", async () => {
+  if (!routeMoved()) {
+    syncViewer();
+    return;
+  }
   if (!state.cachedProgress.length) return;
   if (!(await confirmLeave())) {
     // the browser already moved; put the settings URL back

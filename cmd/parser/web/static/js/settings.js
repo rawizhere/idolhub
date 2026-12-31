@@ -1,6 +1,6 @@
 import { state } from "./state.js";
 import { onClick } from "./actions.js";
-import { toast, escapeHtml, withLoading, openDialog, closeDialog, confirmDialog, formatBytes, platformBadgeClass } from "./utils.js";
+import { toast, toastError, escapeHtml, withLoading, openDialog, closeDialog, confirmDialog, formatBytes, platformBadgeClass } from "./utils.js";
 import { fetchConfig, postConfig, startSyncApi, fetchIgSession, checkSession, listAccounts, fetchStorage, clearQuarantine, importAccounts } from "./api.js";
 import { loadProgress } from "./sse.js";
 import { cookieHealth } from "./overview.js";
@@ -159,7 +159,7 @@ async function loadStorage() {
       </tr>`).join("") || `<tr><td colspan="4" class="py-3 text-slate-400">No targets.</td></tr>`;
     $("btn-clear-quarantine").disabled = !st.quarantine.files;
   } catch (err) {
-    $("storage-summary").innerHTML = `<p class="text-xs text-rose-500 col-span-full">${escapeHtml(err.message)}</p>`;
+    $("storage-summary").innerHTML = `<p class="text-xs text-rose-500 col-span-full">Could not measure the storage: ${escapeHtml(err.message)} <button type="button" data-action="retry-storage" class="btn-link">Retry</button></p>`;
   }
 }
 
@@ -172,7 +172,7 @@ async function doClearQuarantine(btn) {
       toast("Quarantine cleared", "success");
       loadStorage();
     } catch (err) {
-      toast(err.message, "error");
+      toastError(`Could not clear the quarantine: ${err.message}`, "Retry", () => doClearQuarantine(btn));
     }
   });
 }
@@ -303,7 +303,7 @@ export async function loadConfig() {
     fillForm(data);
     syncFooter();
   } catch (err) {
-    toast(`Failed to load settings: ${err.message}`, "error");
+    toastError(`Could not load the settings: ${err.message}`, "Retry", loadConfig);
   }
 }
 
@@ -343,15 +343,21 @@ async function saveSettings(e) {
       await loadConfig();
       loadProgress();
     } catch (err) {
-      toast(`Failed to save settings: ${err.message}`, "error");
+      toastError(`Could not save the settings: ${err.message}`, "Retry", () => form.requestSubmit());
     }
   });
   // withLoading restores the pre-click disabled state; recompute it from the saved form
   syncFooter();
 }
 
-async function fullResyncAll() {
-  const ok = await confirmDialog({
+// toastSyncError offers new cookies when the session was rejected, otherwise another try.
+export function toastSyncError(err, retry) {
+  if (err.cookies) toastError(`Sync did not start: ${err.message}`, "Fix cookies", () => openSettings(err.cookies));
+  else toastError(`Sync did not start: ${err.message}`, "Retry", retry);
+}
+
+async function fullResyncAll(confirmed = false) {
+  const ok = confirmed || await confirmDialog({
     title: "Force Full Resync of All Targets",
     message: "Every configured target is rescanned from the beginning of its feed. Existing files are preserved.",
     confirmText: "Start Full Resync",
@@ -362,7 +368,7 @@ async function fullResyncAll() {
     await startSyncApi("all", true);
     toast("Full resync started for all targets.", "success", 2500);
   } catch (err) {
-    toast(`Failed to start full resync: ${err.message}`, "error");
+    toastSyncError(err, () => fullResyncAll(true));
   }
 }
 
@@ -380,7 +386,8 @@ onClick({
     if (customInterval) $("auto-sync-interval").focus();
   },
   "clear-quarantine": doClearQuarantine,
-  "full-resync-all": fullResyncAll
+  "full-resync-all": () => fullResyncAll(),
+  "retry-storage": loadStorage
 });
 
 const form = $("settings-form");

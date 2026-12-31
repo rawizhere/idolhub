@@ -2,7 +2,8 @@ import { state } from "./state.js";
 import { onClick } from "./actions.js";
 import { toast, escapeHtml, platformBadgeClass, safeUrl, timeAgo } from "./utils.js";
 import { startSyncApi, fetchGlobalSearch, fetchRecent } from "./api.js";
-import { initVideoHoverPreviews } from "./gallery.js";
+import { initVideoHoverPreviews, openLinkedSlide } from "./gallery.js";
+import { toastSyncError } from "./settings.js";
 import { platforms, platformLabel } from "./platforms.js";
 
 let searchAbort = null;
@@ -51,16 +52,20 @@ export function updateGlobalSyncBadge() {
   badge.classList.toggle("border-[#ff9900]/30", running > 0);
 }
 
-async function syncAll() {
+export async function syncAll() {
   try {
     await startSyncApi("all");
     toast("Sync started for all targets.", "success", 2500);
   } catch (err) {
-    toast(`Failed to trigger sync: ${err.message}`, "error");
+    toastSyncError(err, syncAll);
   }
 }
 
-onClick({ "sync-all": syncAll });
+onClick({
+  "sync-all": () => syncAll(),
+  "retry-search": () => renderGlobalSearchResults(state.query),
+  "retry-overview": () => renderOverviewDashboard()
+});
 
 const PLATFORM_DOTS = { instagram: "bg-pink-400", twitter: "bg-sky-400", tiktok: "bg-zinc-200", youtube: "bg-red-400" };
 
@@ -127,9 +132,10 @@ export async function renderGlobalSearchResults(query) {
         </div>
       </div>`;
     initVideoHoverPreviews(container);
+    openLinkedSlide(container);
   } catch (err) {
     if (err.name === "AbortError") return;
-    container.innerHTML = `<div class="py-12 text-center text-xs font-semibold text-rose-500">Search failed: ${escapeHtml(err.message)}</div>`;
+    container.innerHTML = `<div class="py-12 text-center text-xs font-semibold text-rose-500">Search failed: ${escapeHtml(err.message)} <button data-action="retry-search" class="btn-link ml-1">Retry</button></div>`;
   }
 }
 
@@ -196,8 +202,9 @@ async function loadRecentStrip() {
     const cols = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
     [...grid.children].slice(cols * 2).forEach(el => el.remove());
     initVideoHoverPreviews(grid);
+    openLinkedSlide(grid);
   } catch (err) {
-    if (err.name !== "AbortError") document.getElementById("recent-section")?.classList.add("hidden");
+    if (err.name !== "AbortError") grid.innerHTML = `<p class="col-span-full text-xs text-rose-500">Could not load recent files: ${escapeHtml(err.message)} <button data-action="retry-overview" class="btn-link ml-1">Retry</button></p>`;
   }
 }
 

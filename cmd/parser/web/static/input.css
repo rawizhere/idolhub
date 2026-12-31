@@ -183,8 +183,14 @@
   overflow-wrap: anywhere;
 }
 .pswp__caption time { display: block; font-family: var(--font-mono); font-size: 0.75rem; color: #ff9900; }
-.pswp__caption[hidden] { display: none; }
+.pswp__caption[hidden], .pswp__page-error[hidden] { display: none; }
+.pswp__page-error { @apply absolute left-1/2 -translate-x-1/2 top-16 z-10 flex items-center gap-3 rounded-xl bg-rose-950 text-rose-200 border border-rose-800 px-3 py-2 text-xs font-semibold; }
 a.pswp__button { display: flex; align-items: center; justify-content: center; color: #fff; }
+
+/* On narrow screens toasts sit above the selection bar, so ZIP and Delete stay reachable */
+@media (max-width: 75rem) {
+  #selection-bar.flex ~ #toast-container { bottom: 7rem; }
+}
 
 /* Video Hover Preview */
 .video-preview-tile video {

@@ -30,8 +30,16 @@ export const fetchPlatforms = () => request("/api/platforms", {}, "Failed to loa
 export const fetchProgress = () => request("/api/progress", {}, "Failed to load progress data").then(r => r.json());
 export const fetchIgSession = () => request("/api/instagram/session").then(r => r.json());
 
-export const startSyncApi = (username, forceFull = false, platform = "") =>
-  postJSON("/api/scrape/start", { username, platform, force_full: Boolean(forceFull) }, "Failed to trigger sync");
+// startSyncApi throws when no target could start; err.cookies names the platform whose session was rejected.
+export async function startSyncApi(username, forceFull = false, platform = "") {
+  const res = await postJSON("/api/scrape/start", { username, platform, force_full: Boolean(forceFull) }, "Failed to trigger sync");
+  const results = Object.entries(res.results || {});
+  if (!results.length || results.some(([, r]) => r === "accepted" || r === "already_active")) return res;
+  const blocked = results.find(([, r]) => r === "blocked");
+  const err = new Error(blocked ? "The platform rejected the saved session. Save new cookies first." : "The server is not ready to sync yet.");
+  err.cookies = blocked?.[0].split("/")[0];
+  throw err;
+}
 
 export const cancelSyncApi = (username, platform = "") =>
   postJSON("/api/scrape/cancel", { username, platform }, "Failed to cancel sync");
@@ -41,6 +49,15 @@ export const clearFolderApi = (platform, username) =>
 
 export const deleteMediaApi = (platform, username, files) =>
   postJSON("/api/media/delete", { platform, username, files }, "Failed to delete files");
+
+// checkZip asks the server to validate a ZIP request, because a failed form post would replace the page.
+export const checkZip = (fields) =>
+  request("/api/media/zip", { method: "POST", body: new URLSearchParams({ ...fields, check: "1" }) }, "Failed to prepare the ZIP");
+
+export const mediaExists = (platform, username, file) =>
+  fetch(`/media/${[platform, username, file].map(encodeURIComponent).join("/")}`, { method: "HEAD" }).then(r => r.ok, () => false);
+
+export const fetchGalleryNames = (url) => request(url, {}, "Failed to list files").then(r => r.json()).then(d => d.files);
 
 export const fetchGalleryMeta = (platform, username, signal) =>
   request(`/api/gallery/meta?platform=${encodeURIComponent(platform)}&username=${encodeURIComponent(username)}`, { signal }, "Failed to fetch gallery metadata").then(r => r.json());
