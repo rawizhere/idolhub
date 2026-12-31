@@ -248,48 +248,6 @@ func (t Target) RenameFile(from, to string) error {
 	return nil
 }
 
-type DeleteResult struct {
-	Deleted int `json:"deleted"`
-	Absent  int `json:"absent"`
-	Failed  int `json:"failed"`
-}
-
-func (t Target) Delete(names []string) (int, error) {
-	result, err := t.DeleteSelected(names)
-	return result.Deleted, err
-}
-
-func (t Target) DeleteSelected(names []string) (DeleteResult, error) {
-	var result DeleteResult
-	seen := map[string]bool{}
-	for _, name := range names {
-		if !VisibleName(name) {
-			return result, ErrInvalidName
-		}
-		seen[name] = true
-	}
-	var gone []string
-	for name := range seen {
-		f, err := t.OpenMedia(name)
-		if err == nil {
-			_ = f.Close()
-			err = os.Remove(t.Path(name))
-		}
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			result.Absent++
-		case err != nil:
-			result.Failed++
-			continue
-		default:
-			result.Deleted++
-		}
-		t.removeThumbs(name)
-		gone = append(gone, name)
-	}
-	return result, t.forget(gone)
-}
-
 func (t Target) SetDuplicateAside(name string) error { return t.setAside(duplicatesDir, name) }
 
 func (t Target) setAside(dir, name string) error {

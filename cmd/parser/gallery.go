@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -135,11 +136,41 @@ func (a *App) handleGlobalSearchAPI(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"query": query, "total_files": total, "files": files})
 }
 
-// handleRecent lists the newest files across every target for the overview strip.
+// handleRecent lists the newest files across every target. With new=1 it lists only what the last sync of each target added.
 func (a *App) handleRecent(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
 	limit := recentDefaultLimit
-	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 {
+	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
 		limit = min(n, recentMaxLimit)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"files": a.mediaIndex.Recent(configuredAccounts(), limit)})
+	offset, err := strconv.Atoi(q.Get("offset"))
+	if err != nil || offset < 0 || offset > math.MaxInt32 {
+		offset = 0
+	}
+	var files []gallery.File
+	if q.Get("new") == "1" {
+		files = a.newFiles()
+	} else {
+		files = a.mediaIndex.Recent(configuredAccounts(), offset+limit+1)
+	}
+	end := min(offset+limit, len(files))
+	writeJSON(w, http.StatusOK, map[string]any{"files": files[min(offset, end):end], "more": len(files) > end})
+}
+
+func (a *App) newFiles() []gallery.File {
+	added := map[gallery.Account]map[string]bool{}
+	var accounts []gallery.Account
+	for _, acc := range configuredAccounts() {
+		if names := a.orch.NewFiles(acc.Platform, acc.Username); len(names) > 0 {
+			added[acc] = names
+			accounts = append(accounts, acc)
+		}
+	}
+	files := []gallery.File{}
+	for _, f := range a.mediaIndex.Recent(accounts, math.MaxInt) {
+		if added[gallery.Account{Platform: f.Platform, Username: f.Username}][f.Filename] {
+			files = append(files, f)
+		}
+	}
+	return files
 }

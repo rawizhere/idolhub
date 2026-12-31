@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"idolhub/internal/config"
 	"idolhub/internal/library"
@@ -137,7 +139,10 @@ type mediaDeleteRequest struct {
 	Files    []string `json:"files"`
 }
 
-// handleMediaDelete removes selected files and their thumbnails. A later full resync may fetch them again.
+// The UI offers the undo for 10 seconds; the rest covers a slow click or connection.
+const undoWindow = 15 * time.Second
+
+// handleMediaDelete hides the selected files at once and deletes them for good after undoWindow. A later full resync may fetch them again.
 func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 	var req mediaDeleteRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -149,24 +154,84 @@ func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	var result library.DeleteResult
+	resp := struct {
+		library.DeleteResult
+		Undo  string `json:"undo,omitempty"`
+		Error string `json:"error,omitempty"`
+	}{}
 	err = a.orch.WhileIdle(t.Platform, t.Username, func() (err error) {
-		result, err = t.DeleteSelected(req.Files)
+		resp.DeleteResult, resp.Undo, err = t.Trash(req.Files, undoWindow)
 		return err
 	})
 	if errors.Is(err, orchestrator.ErrBusy) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
-	if err != nil {
-		slog.Warn("Failed to update the download archive", "user", t.Username, "platform", t.Platform, "error", err)
-	}
-	slog.Info("Deleted selected media", "user", t.Username, "platform", t.Platform, "count", result.Deleted)
+	slog.Info("Deleted selected media", "user", t.Username, "platform", t.Platform, "count", resp.Deleted)
 	a.mediaIndex.Invalidate(t.Platform, t.Username)
-
+	if resp.Undo != "" {
+		time.AfterFunc(undoWindow, func() { a.settleTrash(t) })
+	}
+	status := http.StatusOK
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"deleted": result.Deleted, "absent": result.Absent, "failed": result.Failed, "error": "Failed to update the download archive"})
+		slog.Warn("Failed to finish deleting media", "user", t.Username, "platform", t.Platform, "error", err)
+		status, resp.Error = http.StatusInternalServerError, "Failed to finish deleting the files"
+	}
+	writeJSON(w, status, resp)
+}
+
+// handleMediaUndo brings back the files of one delete. A running sync delays the restore but cannot cancel it.
+func (a *App) handleMediaUndo(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Undo string `json:"undo"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	writeJSON(w, http.StatusOK, result)
+	t, err := library.ClaimUndo(req.Undo, config.GetConfig().ThumbnailsDir)
+	switch {
+	case errors.Is(err, library.ErrInvalidName):
+		http.Error(w, "invalid undo token", http.StatusBadRequest)
+		return
+	case errors.Is(err, fs.ErrNotExist):
+		http.Error(w, "the files are already deleted for good", http.StatusGone)
+		return
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	err = a.orch.WhileIdle(t.Platform, t.Username, func() error {
+		_, err := t.SettleTrash()
+		return err
+	})
+	if errors.Is(err, orchestrator.ErrBusy) {
+		go a.settleTrash(t)
+		writeJSON(w, http.StatusAccepted, map[string]bool{"pending": true})
+		return
+	}
+	a.mediaIndex.Invalidate(t.Platform, t.Username)
+	if err != nil {
+		slog.Error("Failed to restore deleted media", "user", t.Username, "platform", t.Platform, "error", err)
+		http.Error(w, "some files could not be restored; they are kept and retried at the next start", http.StatusInternalServerError)
+		return
+	}
+	slog.Info("Restored deleted media", "user", t.Username, "platform", t.Platform)
+	writeJSON(w, http.StatusOK, map[string]bool{"pending": false})
+}
+
+// settleTrash waits for the account to be idle, then restores or deletes its hidden files. Whatever a shutdown interrupts is settled at the next start.
+func (a *App) settleTrash(t library.Target) {
+	var next time.Time
+	err := a.orch.WhenIdle(context.Background(), t.Platform, t.Username, func() (err error) {
+		next, err = t.SettleTrash()
+		return err
+	})
+	a.mediaIndex.Invalidate(t.Platform, t.Username)
+	if err != nil {
+		slog.Error("Failed to settle deleted media, retrying at the next start", "user", t.Username, "platform", t.Platform, "error", err)
+	}
+	if !next.IsZero() {
+		time.AfterFunc(time.Until(next), func() { a.settleTrash(t) })
+	}
 }

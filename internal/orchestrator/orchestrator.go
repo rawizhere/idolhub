@@ -69,6 +69,7 @@ type target struct {
 	forceFull   bool
 	resyncAgain bool
 	backfilled  bool
+	newFiles    map[string]bool
 	cancel      context.CancelFunc
 }
 
@@ -305,7 +306,7 @@ func (o *Orchestrator) ResetTarget(platform, username string) {
 	defer o.unlockAndPersist()
 	if t, ok := o.targets[taskKey(platform, username)]; ok {
 		t.watermark, t.UpdatedAt = time.Time{}, time.Time{}
-		t.NewCount, t.backfilled = 0, false
+		t.NewCount, t.newFiles, t.backfilled = 0, nil, false
 		if t.active() {
 			o.persistLocked(t)
 			return
@@ -376,6 +377,16 @@ func (o *Orchestrator) GetAllProgress(accounts []config.Account) []TaskProgress 
 		result[i].MediaCount = o.mediaIndex.Count(result[i].Platform, result[i].Username)
 	}
 	return result
+}
+
+// NewFiles names the files that the last sync of an account added, the ones NewCount counts.
+func (o *Orchestrator) NewFiles(platform, username string) map[string]bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if t, ok := o.targets[taskKey(platform, username)]; ok {
+		return t.newFiles
+	}
+	return nil
 }
 
 // SSEHandler serves the dashboard event stream.

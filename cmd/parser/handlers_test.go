@@ -164,6 +164,29 @@ func TestDeleteMediaWaitsForTheSync(t *testing.T) {
 	}
 }
 
+func TestUndoDuringASyncRestoresTheFileAfterIt(t *testing.T) {
+	h, started, finish := newServer(t)
+	w := do(h, "POST", "/api/media/delete", `{"platform":"twitter","username":"alice","files":["`+aliceFile+`"]}`)
+	var res struct{ Undo string }
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.Undo == "" || exists(filepath.Join(aliceDir, aliceFile)) {
+		t.Fatalf("delete = %d %s", w.Code, w.Body)
+	}
+	do(h, "POST", "/api/scrape/start", `{"platform":"twitter","username":"alice"}`)
+	<-started
+	if w := do(h, "POST", "/api/media/undo", `{"undo":"`+res.Undo+`"}`); w.Code != http.StatusAccepted {
+		t.Fatalf("undo during a sync = %d %s, want 202", w.Code, w.Body)
+	}
+	finish <- struct{}{}
+	for deadline := time.Now().Add(5 * time.Second); !exists(filepath.Join(aliceDir, aliceFile)); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the file never came back")
+		}
+	}
+	if w := do(h, "POST", "/api/media/undo", `{"undo":"`+res.Undo+`"}`); w.Code != http.StatusGone {
+		t.Errorf("second undo = %d, want 410", w.Code)
+	}
+}
+
 func TestConfigKeepsSecretsPrivate(t *testing.T) {
 	h, _, _ := newServer(t)
 	post := func(body string, want int) {

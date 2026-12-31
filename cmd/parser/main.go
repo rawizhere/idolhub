@@ -201,6 +201,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /api/recent", a.handleRecent)
 	mux.HandleFunc("POST /api/media/zip", a.handleMediaZip)
 	mux.HandleFunc("POST /api/media/delete", a.handleMediaDelete)
+	mux.HandleFunc("POST /api/media/undo", a.handleMediaUndo)
 	mux.HandleFunc("GET /api/accounts", a.handleAccountsList)
 	mux.HandleFunc("POST /api/accounts", a.handleAccountCreate)
 	mux.HandleFunc("GET /api/accounts/export", a.handleAccountsExport)
@@ -311,6 +312,9 @@ func main() {
 	}
 	if migCtx.Err() == nil {
 		orch.Open()
+		for _, t := range library.TrashAccounts(thumbsDir) {
+			go app.settleTrash(t)
+		}
 	}
 
 	guard := func(platform, username string, fn func() error) error {

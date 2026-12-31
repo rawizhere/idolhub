@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"idolhub/internal/config"
+	"idolhub/internal/library"
 	"idolhub/internal/scraper"
 	"idolhub/internal/store"
 )
@@ -55,7 +56,7 @@ func (o *Orchestrator) StartScrape(platform, username string, forceFull bool) Ad
 	}
 	t.forceFull = forceFull
 	t.Logs = []TaskLog{}
-	t.NewCount = 0
+	t.NewCount, t.newFiles = 0, nil
 	t.AuthError = false
 	o.setStatusLocked(t, statusQueued, 0)
 	o.pending = append(o.pending, t)
@@ -146,6 +147,8 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		log.Info("Starting sync")
 	}
 	before := o.mediaIndex.Count(platform, username)
+	files, _ := library.Open(platform, username, "")
+	known := files.Names()
 
 	opts := scraper.Options{
 		Session:       SessionFor(cfg.Settings, acc),
@@ -182,6 +185,13 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	o.mediaIndex.Invalidate(platform, username)
 	after := o.mediaIndex.Count(platform, username)
 	newFiles := max(0, after-before)
+	added := map[string]bool{}
+	for _, name := range files.Names() {
+		added[name] = true
+	}
+	for _, name := range known {
+		delete(added, name)
+	}
 
 	switch {
 	case cancelled:
@@ -202,7 +212,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		o.blockLocked(platform, username, opts.Session)
 	}
 	if o.targets[key] == t {
-		t.NewCount = newFiles
+		t.NewCount, t.newFiles = newFiles, added
 		switch {
 		case cancelled:
 			t.UpdatedAt = t.watermark
