@@ -56,8 +56,11 @@ type tikwmFile struct {
 func newTikwm() *tikwm {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 45 * time.Second
+	// Some networks freeze a connection to tikwm after a few answers, and Go would reuse the frozen one.
+	fresh := transport.Clone()
+	fresh.DisableKeepAlives = true
 	c := &tikwm{
-		api:   &http.Client{Transport: transport, Timeout: 45 * time.Second},
+		api:   &http.Client{Transport: fresh, Timeout: 45 * time.Second},
 		files: &http.Client{Transport: transport, Timeout: 20 * time.Minute},
 	}
 	c.remaining.Store(-1)

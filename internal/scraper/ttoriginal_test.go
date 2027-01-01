@@ -43,12 +43,13 @@ type fakeTikwm struct {
 	submitted []string
 	remaining string
 	polls     map[string]int
+	clients   map[string]bool
 	srv       *httptest.Server
 }
 
 func newFakeTikwm(t *testing.T, videos map[string]string) *fakeTikwm {
 	t.Helper()
-	f := &fakeTikwm{videos: videos, remaining: "9000", polls: map[string]int{}}
+	f := &fakeTikwm{videos: videos, remaining: "9000", polls: map[string]int{}, clients: map[string]bool{}}
 	f.srv = httptest.NewTLSServer(f)
 	transport, base, limit, pause := http.DefaultTransport, tikwmURL, tikwmLimiter.Limit(), tikwmPause
 	http.DefaultTransport, tikwmURL, tikwmPause = f.srv.Client().Transport, f.srv.URL, 0
@@ -64,6 +65,7 @@ func newFakeTikwm(t *testing.T, videos map[string]string) *fakeTikwm {
 func (f *fakeTikwm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.clients[r.RemoteAddr] = true
 	answer := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	type m = map[string]any
 	switch r.URL.Path {
@@ -445,6 +447,17 @@ func TestVideoCodecMigrationKeepsOriginals(t *testing.T) {
 	}
 	if got := read(t, paths[1]); got == hevc {
 		t.Error("the other video was not transcoded")
+	}
+}
+
+func TestTikwmOpensAConnectionPerRequest(t *testing.T) {
+	f := newFakeTikwm(t, map[string]string{testID(1): "video"})
+	if _, err := newTikwm().find(t.Context(), "u", testID(1)); err != nil {
+		t.Fatal(err)
+	}
+	// one submit and two polls
+	if got := len(f.clients); got != 3 {
+		t.Errorf("opened %d connections, want 3", got)
 	}
 }
 
