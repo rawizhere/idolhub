@@ -27,7 +27,7 @@ const (
 	aliceFile = "2024-01-02_03-04-05_1.jpg"
 )
 
-func newServer(t *testing.T) (h http.Handler, started chan scraper.Options, finish chan struct{}) {
+func newServer(t *testing.T, extraFiles ...string) (h http.Handler, started chan scraper.Options, finish chan struct{}) {
 	t.Helper()
 	t.Chdir(t.TempDir())
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
@@ -60,7 +60,9 @@ func newServer(t *testing.T) (h http.Handler, started chan scraper.Options, fini
 		t.Fatalf("create account: %d %s", w.Code, w.Body)
 	}
 	index.Load(context.Background())
-	writeFile(t, filepath.Join(aliceDir, aliceFile))
+	for _, name := range append(extraFiles, aliceFile) {
+		writeFile(t, filepath.Join(aliceDir, name))
+	}
 	index.Refresh(context.Background())
 	return h, started, finish
 }
@@ -321,11 +323,11 @@ func TestPlatformsDescribeEveryCapability(t *testing.T) {
 }
 
 func TestSelectAllCoversEveryPageOfTheFilter(t *testing.T) {
-	h, _, _ := newServer(t)
+	files := []string{"2023-05-06_07-08-09_clip.mp4"}
 	for i := range 130 {
-		writeFile(t, fmt.Sprintf("%s/2023-05-06_07-08-09_%03d.jpg", aliceDir, i))
+		files = append(files, fmt.Sprintf("2023-05-06_07-08-09_%03d.jpg", i))
 	}
-	writeFile(t, filepath.Join(aliceDir, "2023-05-06_07-08-09_clip.mp4"))
+	h, _, _ := newServer(t, files...)
 	for query, want := range map[string]int{"": 132, "?filter=image&year=2023": 130, "?filter=video": 1, "?q=nothing": 0} {
 		var got struct{ Files []string }
 		w := do(h, "GET", "/gallery/twitter/alice/names"+query, "")
@@ -336,10 +338,11 @@ func TestSelectAllCoversEveryPageOfTheFilter(t *testing.T) {
 }
 
 func TestGalleryLoadsUpToTheLinkedFile(t *testing.T) {
-	h, _, _ := newServer(t)
+	var files []string
 	for i := range 199 {
-		writeFile(t, fmt.Sprintf("%s/2023-05-06_07-08-09_%03d.jpg", aliceDir, i))
+		files = append(files, fmt.Sprintf("2023-05-06_07-08-09_%03d.jpg", i))
 	}
+	h, _, _ := newServer(t, files...)
 	tiles := func(target string) (int, string) {
 		body := do(h, "GET", target, "").Body.String()
 		_, next, _ := strings.Cut(body, `data-next-url="`)
