@@ -14,6 +14,8 @@ let metaAbort = null;
 let pageAbort = null;
 // bumped on every full re-render so late infinite-scroll responses for an old filter set are dropped
 let generation = 0;
+// true while the tiles on screen belong to the previous render
+let tilesStale = false;
 
 /* ---------- target + rendering ---------- */
 
@@ -150,6 +152,7 @@ function pageUrl(file) {
 export async function renderGallery(upTo = "") {
   if (!state.target || !state.galleryMeta || state.view === "settings") return;
   generation++;
+  tilesStale = true;
   if (selectionScope !== filterScope()) {
     selectionScope = filterScope();
     clearSelection();
@@ -162,6 +165,7 @@ export async function renderGallery(upTo = "") {
     const html = await fetchHTML(pageUrl(slideFromHash() || upTo), pageAbort.signal);
     if (gen !== generation) return;
     container.innerHTML = html;
+    tilesStale = false;
     if (container.querySelector(".gallery-item, .post-card")) {
       showGalleryState("content");
       afterInsert(container);
@@ -174,6 +178,7 @@ export async function renderGallery(upTo = "") {
   } catch (err) {
     if (err.name === "AbortError") return;
     container.replaceChildren();
+    tilesStale = false;
     showNotice(`Could not load this gallery: ${err.message}`, "retry-gallery", "Retry");
   }
 }
@@ -456,6 +461,7 @@ function markSelected(container) {
 }
 
 function selectItem(item, range) {
+  if (tilesStale) return;
   const items = [...$("lg-container").querySelectorAll(".gallery-item")];
   if (range && anchorItem && anchorItem.isConnected) {
     const [a, b] = [items.indexOf(anchorItem), items.indexOf(item)].sort((x, y) => x - y);
@@ -484,21 +490,20 @@ async function selectAll() {
 const countFiles = (n) => `${n.toLocaleString()} file${n === 1 ? "" : "s"}`;
 
 async function downloadSelected() {
-  if (!state.selected.size) { toast("Select some files first", "info"); return; }
-  const count = state.selected.size;
-  const fields = { ...state.target, files: [...state.selected].join(",") };
+  const files = [...state.selected];
+  if (!files.length) { toast("Select some files first", "info"); return; }
+  await downloadFiles(state.target, files);
+}
+
+async function downloadFiles(target, files) {
+  const fields = { ...target, files: files.join(",") };
   try {
     await checkZip(fields);
   } catch (err) {
-    if (err.files) {
-      toastError(err.message, "Download the rest", () => {
-        err.files.forEach(f => state.selected.delete(f));
-        markSelected($("lg-container"));
-        downloadSelected();
-      });
-    } else {
-      toastError(`Could not prepare the ZIP: ${err.message}`, "Retry", downloadSelected);
-    }
+    const unreadable = new Set(err.files);
+    const rest = err.files ? files.filter(f => !unreadable.has(f)) : [];
+    if (rest.length) toastError(err.message, "Download the rest", () => downloadFiles(target, rest));
+    else toastError(`Could not prepare the ZIP: ${err.message}`, "Retry", () => downloadFiles(target, files));
     return;
   }
   const form = document.createElement("form");
@@ -515,7 +520,7 @@ async function downloadSelected() {
   document.body.appendChild(form);
   form.submit();
   form.remove();
-  toast(`Preparing ZIP of ${countFiles(count)}…`, "info", 2500);
+  toast(`Preparing ZIP of ${countFiles(files.length)}…`, "info", 2500);
 }
 
 async function deleteSelected() {
@@ -532,6 +537,7 @@ async function confirmDelete(target, files) {
     tone: "danger"
   });
   if (ok) await deleteFiles(target, files);
+  else if (ok === null) toastError(`${countFiles(files.length)} of @${target.username} not deleted: another confirmation was open.`, "Retry", () => retryDelete(target, files));
 }
 
 async function deleteFiles(target, files) {

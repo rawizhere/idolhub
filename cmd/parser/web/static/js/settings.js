@@ -1,6 +1,6 @@
 import { state } from "./state.js";
 import { onClick } from "./actions.js";
-import { toast, toastError, escapeHtml, withLoading, openDialog, closeDialog, requestClose, confirmDialog, formatBytes, platformBadgeClass } from "./utils.js";
+import { toast, toastError, escapeHtml, withLoading, openDialog, closeDialog, confirmDialog, formatBytes, platformBadgeClass } from "./utils.js";
 import { fetchConfig, postConfig, startSyncApi, fetchIgSession, checkSession, listAccounts, fetchStorage, clearQuarantine, importAccounts } from "./api.js";
 import { loadProgress } from "./sse.js";
 import { goTarget } from "./nav.js";
@@ -364,13 +364,9 @@ export async function fixCookies(platform, username) {
     openSettings(platform);
     return;
   }
-  const show = async () => {
-    await goTarget(username, platform, { view: "settings" });
-    $("ts-cookies").focus();
-  };
-  if (!dialog().open) return show();
-  dialog().addEventListener("close", show, { once: true });
-  requestClose(dialog());
+  if (!(await closeSettings())) return;
+  await goTarget(username, platform, { view: "settings" });
+  $("ts-cookies").focus();
 }
 
 // toastSyncError offers new cookies when the session was rejected, otherwise another try.
@@ -442,14 +438,21 @@ $("settings-tabs").addEventListener("keydown", (e) => {
 });
 $("import-file").addEventListener("change", (e) => { if (e.target.files[0]) doImport(e.target.files[0]); });
 
-// Esc, the backdrop and the close button all arrive as "cancel"; hold it while edits are unsaved
-dialog().addEventListener("cancel", async (e) => {
-  if (!isDirty()) return;
-  e.preventDefault();
-  const ok = await confirmDialog({ title: "Discard unsaved settings?", message: "Your changes have not been saved.", confirmText: "Discard", cancelText: "Keep editing", tone: "danger" });
-  if (ok) {
+// closeSettings resolves to false when the user keeps editing.
+async function closeSettings() {
+  const ok = !dialog().open || !isDirty() || await confirmDialog({ title: "Discard unsaved settings?", message: "Your changes have not been saved.", confirmText: "Discard", cancelText: "Keep editing", tone: "danger" });
+  if (!ok) return false;
+  if (isDirty()) {
     fillForm(loaded);
     syncFooter();
-    closeDialog("settings-dialog");
   }
+  closeDialog("settings-dialog");
+  return true;
+}
+
+// Esc, the backdrop and the close button all arrive as "cancel"; hold it while edits are unsaved
+dialog().addEventListener("cancel", (e) => {
+  if (!isDirty()) return;
+  e.preventDefault();
+  closeSettings();
 });

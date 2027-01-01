@@ -167,7 +167,12 @@ const CONFIRM_ICONS = {
   primary: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>'
 };
 
-export function confirmDialog({ title = "Confirm", message = "", confirmText = "Confirm", cancelText = "Cancel", tone = "danger" } = {}) {
+let confirming = false;
+
+// confirmDialog resolves to null when another confirmation is open, because one click must not answer both.
+export async function confirmDialog({ title = "Confirm", message = "", confirmText = "Confirm", cancelText = "Cancel", tone = "danger" } = {}) {
+  if (confirming) return null;
+  confirming = true;
   const d = document.getElementById("confirm-dialog");
   const slot = (name) => d.querySelector(`[data-slot="${name}"]`);
   slot("title").textContent = title;
@@ -184,7 +189,10 @@ export function confirmDialog({ title = "Confirm", message = "", confirmText = "
   // destructive actions default to Cancel so a stray Enter is harmless
   (tone === "danger" ? slot("cancel") : confirmBtn).focus();
   return new Promise((resolve) => {
-    d.addEventListener("close", () => resolve(d.returnValue === "confirm"), { once: true });
+    d.addEventListener("close", () => {
+      confirming = false;
+      resolve(d.returnValue === "confirm");
+    }, { once: true });
   });
 }
 
