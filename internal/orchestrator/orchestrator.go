@@ -75,7 +75,9 @@ type target struct {
 	backfilled  bool
 	newFiles    []string
 	unfinished  []string
-	cancel      context.CancelFunc
+	// baseline holds the files before a sync whose gallery refresh failed; the next sync finds the new files of both.
+	baseline map[string]int64
+	cancel   context.CancelFunc
 }
 
 func (t *target) active() bool { return t.Status == statusRunning || t.Status == statusQueued }
@@ -209,7 +211,7 @@ func (o *Orchestrator) syncTargetsLocked() {
 		if err != nil {
 			slog.Warn("Failed to load the new files of the last sync", "user", acc.Username, "platform", acc.Platform, "error", err)
 		}
-		t.NewCount, t.newFiles, t.unfinished = len(added), added, unfinished
+		t.newFiles, t.unfinished = added, unfinished
 		if t.Status == statusFailed {
 			if runs, err := o.runs.List(o.ctx, acc.Platform, acc.Username, 1); err == nil && len(runs) > 0 {
 				t.Error = runs[0].Error
@@ -254,7 +256,7 @@ func (o *Orchestrator) persistLocked(t *target) {
 }
 
 func (o *Orchestrator) setNewLocked(t *target, added, unfinished []string) {
-	t.NewCount, t.newFiles, t.unfinished = len(added), added, unfinished
+	t.newFiles, t.unfinished = added, unfinished
 	platform, user := t.Platform, t.Username
 	o.writes = append(o.writes, func() {
 		if err := o.accounts.SetNewFiles(context.Background(), platform, user, added, unfinished); err != nil {
@@ -338,6 +340,7 @@ func (o *Orchestrator) ResetTarget(platform, username string) {
 		t.resyncAgain = t.active()
 		t.watermark, t.UpdatedAt = time.Time{}, time.Time{}
 		t.backfilled = false
+		t.baseline = nil
 		o.setNewLocked(t, nil, nil)
 		if t.active() {
 			o.persistLocked(t)
@@ -400,12 +403,14 @@ func (o *Orchestrator) renameLocked(platform, from, to string) {
 // GetAllProgress returns the state of every account, in the given order.
 func (o *Orchestrator) GetAllProgress(accounts []config.Account) []TaskProgress {
 	result := make([]TaskProgress, len(accounts))
+	added := make([][]string, len(accounts))
 	o.mu.RLock()
 	for i, acc := range accounts {
 		result[i] = TaskProgress{Username: acc.Username, Platform: acc.Platform, Status: statusIdle, Logs: []TaskLog{}, UpdatedAt: acc.LastSyncTime, LastSuccess: acc.LastSyncTime}
 		if t, ok := o.targets[taskKey(acc.Platform, acc.Username)]; ok {
 			result[i] = t.TaskProgress
 			result[i].LastSuccess = t.watermark
+			added[i] = t.newFiles
 			result[i].Logs = slices.Clone(t.Logs[max(0, len(t.Logs)-10):])
 		}
 		if _, blocked := o.blockedLocked(acc.Platform, acc.Username); blocked {
@@ -416,11 +421,12 @@ func (o *Orchestrator) GetAllProgress(accounts []config.Account) []TaskProgress 
 	o.mu.RUnlock()
 	for i := range result {
 		result[i].MediaCount = o.mediaIndex.Count(result[i].Platform, result[i].Username)
+		result[i].NewCount = o.mediaIndex.CountOf(result[i].Platform, result[i].Username, added[i])
 	}
 	return result
 }
 
-// NewFiles names the files that the last completed sync of an account and the unfinished ones before it added, the ones NewCount counts.
+// NewFiles names the files that the last completed sync of an account and the unfinished ones before it added. NewCount leaves out the deleted ones.
 func (o *Orchestrator) NewFiles(platform, username string) []string {
 	o.mu.RLock()
 	defer o.mu.RUnlock()

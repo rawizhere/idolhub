@@ -152,7 +152,13 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	}
 	log.Info("Starting sync", "full", full, "resumed", resumed)
 	key := taskKey(platform, username)
-	before, known := o.mediaIndex.Sizes(platform, username)
+	o.mu.RLock()
+	before := t.baseline
+	o.mu.RUnlock()
+	known := before != nil
+	if !known {
+		before, known = o.mediaIndex.Sizes(platform, username)
+	}
 	if !known {
 		known = o.mediaIndex.Invalidate(platform, username) == nil
 		before, _ = o.mediaIndex.Sizes(platform, username)
@@ -188,12 +194,13 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	stop()
 	cancelled := err != nil && ctx.Err() != nil
 
-	if rerr := o.mediaIndex.Invalidate(platform, username); rerr != nil {
+	rerr := o.mediaIndex.Invalidate(platform, username)
+	if rerr != nil {
 		log.Warn("Failed to refresh the gallery", "error", rerr)
 	}
-	after, refreshed := o.mediaIndex.Sizes(platform, username)
+	after, _ := o.mediaIndex.Sizes(platform, username)
 	var added []string
-	if known {
+	if known && rerr == nil {
 		added = addedFiles(before, after)
 	}
 
@@ -219,11 +226,16 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		slices.Sort(found)
 		found = slices.DeleteFunc(slices.Compact(found), func(name string) bool {
 			_, ok := after[name]
-			return refreshed && !ok
+			return !ok
 		})
-		if err == nil {
+		switch {
+		case rerr != nil:
+			t.baseline = before
+		case err == nil:
+			t.baseline = nil
 			o.setNewLocked(t, found, nil)
-		} else {
+		default:
+			t.baseline = nil
 			o.setNewLocked(t, t.newFiles, found)
 		}
 		if feedDone {

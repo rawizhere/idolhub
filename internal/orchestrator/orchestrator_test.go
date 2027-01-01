@@ -649,6 +649,9 @@ func TestNewFilesIncludeUnfinishedSyncs(t *testing.T) {
 
 	f.Orchestrator = New(gallery.NewIndex(f.st.Posts), f.st, f.scrape)
 	f.Open()
+	if err := f.mediaIndex.Invalidate("tiktok", "idol"); err != nil {
+		t.Fatal(err)
+	}
 	check(f.Orchestrator, "first.mp4")
 	finish(start("last.mp4"), nil, statusCompleted)
 	check(f.Orchestrator, "cancelled.mp4", "failed.mp4", "last.mp4")
@@ -672,6 +675,9 @@ func TestNewFilesIncludeUnfinishedSyncs(t *testing.T) {
 		}
 	}
 	write("legacy.mp4", "old video")
+	if err := f.mediaIndex.Invalidate("tiktok", "idol"); err != nil {
+		t.Fatal(err)
+	}
 	finish(start("before.mp4"), nil, statusCompleted)
 	c = start("new.mp4")
 	if err := os.Rename(filepath.Join(dir, "legacy.mp4"), filepath.Join(dir, "renamed.mp4")); err != nil {
@@ -687,5 +693,13 @@ func TestNewFilesIncludeUnfinishedSyncs(t *testing.T) {
 		t.Fatal(err)
 	}
 	finish(c, nil, statusCompleted)
-	check(f.Orchestrator, "new.mp4")
+	check(f.Orchestrator, "before.mp4")
+	if err := errors.Join(os.Remove("downloads"), os.Rename("elsewhere", "downloads")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.mediaIndex.Invalidate("tiktok", "idol"); err != nil {
+		t.Fatal(err)
+	}
+	finish(start("after.mp4"), nil, statusCompleted)
+	check(f.Orchestrator, "after.mp4", "new.mp4", "unseen.mp4")
 }

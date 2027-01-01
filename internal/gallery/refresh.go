@@ -115,6 +115,20 @@ func (x *Index) Count(platform, username string) int {
 	return 0
 }
 
+// CountOf counts the named files that still exist.
+func (x *Index) CountOf(platform, username string, names []string) int {
+	s, n := x.get(platform, username), 0
+	if s == nil {
+		return 0
+	}
+	for _, name := range names {
+		if _, ok := slices.BinarySearchFunc(s.files, fileEntry{name: name, date: nameDate(name)}, newestFirst); ok {
+			n++
+		}
+	}
+	return n
+}
+
 // Sizes returns the size of every known file by name. It reports false when the folder was never scanned.
 func (x *Index) Sizes(platform, username string) (map[string]int64, bool) {
 	s := x.get(platform, username)

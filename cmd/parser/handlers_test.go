@@ -202,7 +202,7 @@ func TestRenameSettlesTheTrashUnderTheNewName(t *testing.T) {
 	if len(batches) != 1 {
 		t.Fatalf("batches = %v", batches)
 	}
-	if err := os.Rename(batches[0], filepath.Join(aliceDir, ".trash", "0000000000001-X")); err != nil {
+	if err := os.Rename(batches[0], filepath.Join(aliceDir, ".trash", "0000000000001-ABCDEFGHIJKLMNOPQRSTUVWXYZ")); err != nil {
 		t.Fatal(err)
 	}
 	if w := do(h, "PATCH", "/api/accounts/twitter/alice", `{"username":"bob"}`); w.Code != http.StatusOK {

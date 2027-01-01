@@ -1,5 +1,6 @@
 const OVERSCAN = 600;
 const LOAD_AHEAD = 1200;
+const MEASURE_AT_ONCE = 48;
 const scroller = document.getElementById("workspace-scroll-area");
 const feeds = new Map();
 
@@ -49,10 +50,12 @@ export function createFeed(grid, { heading = () => "", loadMore = () => {}, onDr
     if (!unknown.length) return;
     const box = document.createElement("div");
     box.style.cssText = `position:absolute;visibility:hidden;width:${columnWidth}px`;
-    const els = unknown.map(i => fromHTML(i.html));
-    box.append(...els);
     grid.append(box);
-    unknown.forEach((item, i) => Object.assign(item, { size, height: els[i].getBoundingClientRect().height }));
+    for (let from = 0; from < unknown.length; from += MEASURE_AT_ONCE) {
+      const part = unknown.slice(from, from + MEASURE_AT_ONCE);
+      box.replaceChildren(...part.map(i => fromHTML(i.html)));
+      part.forEach((item, i) => Object.assign(item, { size, height: box.children[i].getBoundingClientRect().height }));
+    }
     box.remove();
   }
 

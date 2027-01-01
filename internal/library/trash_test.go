@@ -5,9 +5,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+const batchX = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 const fullArchive = "tiktok " + ttID + "\ntiktok 7000000000000000001\n"
 
@@ -114,7 +118,7 @@ func TestSettleLeavesUnknownTrashEntriesAlone(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "outside.mp4")
 	write(t, outside, "x")
 	write(t, filepath.Join(trash, "mine", "keep.mp4"), "x")
-	link := filepath.Join(trash, undoPrefix+"X")
+	link := filepath.Join(trash, undoPrefix+batchX)
 	if err := os.Symlink(filepath.Dir(outside), link); err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +131,7 @@ func TestSettleLeavesUnknownTrashEntriesAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	elsewhere := t.TempDir()
-	hidden := filepath.Join(elsewhere, undoPrefix+"X", "hidden.mp4")
+	hidden := filepath.Join(elsewhere, undoPrefix+batchX, "hidden.mp4")
 	write(t, hidden, "x")
 	if err := os.Symlink(elsewhere, trash); err != nil {
 		t.Fatal(err)
@@ -183,7 +187,7 @@ func TestRestartSettlesEveryState(t *testing.T) {
 	})
 	t.Run("a half-done delete is rolled back", func(t *testing.T) {
 		target, video, previews := tiktokTarget(t)
-		batch := target.batchPath(undoPrefix + "X")
+		batch := target.batchPath(undoPrefix + batchX)
 		write(t, filepath.Join(batch, video), "x")
 		if err := os.Remove(target.Path(video)); err != nil {
 			t.Fatal(err)
@@ -194,7 +198,7 @@ func TestRestartSettlesEveryState(t *testing.T) {
 	t.Run("a half-done purge is finished", func(t *testing.T) {
 		target, video, previews := tiktokTarget(t)
 		token := trashVideo(t, target, video, time.Minute)
-		if err := os.Rename(target.batchPath(token), target.batchPath(purgePrefix+"X")); err != nil {
+		if err := os.Rename(target.batchPath(token), target.batchPath(purgePrefix+batchX)); err != nil {
 			t.Fatal(err)
 		}
 		restart(t, target)
@@ -239,4 +243,51 @@ func TestMissingDiskKeepsTheTrash(t *testing.T) {
 	}
 	settle(t, target)
 	checkRestored(t, target, video, previews)
+}
+
+func TestClearNeverTakesAClaimedUndo(t *testing.T) {
+	target, video, _ := tiktokTarget(t)
+	token := trashVideo(t, target, video, time.Minute)
+	if err := target.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaimUndo(token, "fast"); !errors.Is(err, fs.ErrNotExist) || target.HasTrash() {
+		t.Errorf("undo after the clear = %v", err)
+	}
+
+	write(t, target.Path(video), "x")
+	write(t, target.Path("other.mp4"), "x")
+	if _, err := ClaimUndo(trashVideo(t, target, video, time.Minute), "fast"); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, target)
+	if names := target.Names(); len(names) != 1 || names[0] != video {
+		t.Errorf("files after the clear = %v, want the undone one", names)
+	}
+}
+
+func TestUndoNeverOverwritesAfterADiskError(t *testing.T) {
+	target, video, _ := tiktokTarget(t)
+	if _, err := ClaimUndo(trashVideo(t, target, video, time.Minute), "fast"); err != nil {
+		t.Fatal(err)
+	}
+	write(t, target.Path(video), "again")
+	t.Cleanup(func() { lstat = os.Lstat })
+	for _, failing := range []string{target.Dir(), filepath.Join(Root, duplicatesDir)} {
+		lstat = func(path string) (fs.FileInfo, error) {
+			if strings.HasPrefix(path, failing) {
+				return nil, syscall.EIO
+			}
+			return os.Lstat(path)
+		}
+		if _, err := target.SettleTrash(); !errors.Is(err, syscall.EIO) || !target.HasTrash() {
+			t.Errorf("settle with %s failing = %v", failing, err)
+		}
+		if b, _ := os.ReadFile(target.Path(video)); string(b) != "again" {
+			t.Fatalf("the new copy was overwritten: %q", b)
+		}
+	}
 }

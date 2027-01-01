@@ -21,13 +21,18 @@ const (
 	trashDir    = ".trash"
 	undoPrefix  = "undo-"
 	purgePrefix = "purge-"
+	// batchID matches what rand.Text makes.
+	batchID = "[A-Z2-7]{26}"
 )
 
 // A batch that can still be undone is named <deadline in unix ms>-<id>.
-var trashTokenRe = regexp.MustCompile(`^([0-9]{13})-([A-Z0-9]+)$`)
+var trashTokenRe = regexp.MustCompile(`^([0-9]{13})-(` + batchID + `)$`)
 
 // undo- is being filled or restored, purge- is being deleted; a restart finishes either.
-var claimedRe = regexp.MustCompile("^(" + undoPrefix + "|" + purgePrefix + ")[A-Z0-9]+$")
+var claimedRe = regexp.MustCompile("^(" + undoPrefix + "|" + purgePrefix + ")" + batchID + "$")
+
+// lstat is a variable so that a test can make the disk fail.
+var lstat = os.Lstat
 
 type DeleteResult struct {
 	Deleted int `json:"deleted"`
@@ -202,6 +207,35 @@ func (t Target) SettleTrash() (done Settled, err error) {
 	return done, err
 }
 
+// clearTrash deletes the trash folder dir. Renaming a batch first decides the race with ClaimUndo: whoever renames it owns it.
+func clearTrash(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if m := trashTokenRe.FindStringSubmatch(name); m != nil {
+			err := os.Rename(filepath.Join(dir, name), filepath.Join(dir, purgePrefix+m[2]))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			name = purgePrefix + m[2]
+		}
+		if claimedRe.MatchString(name) && strings.HasPrefix(name, undoPrefix) {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	_ = os.Remove(dir)
+	return nil
+}
+
 func (t Target) batchFiles(batch string) ([]string, error) {
 	entries, err := os.ReadDir(t.batchPath(batch))
 	names := make([]string, len(entries))
@@ -223,12 +257,20 @@ func (t Target) restore(batch string) (restored []File, err error) {
 			return restored, err
 		}
 		// a sync may have downloaded the file again; that copy stays and the hidden one is set aside
-		if _, err := os.Lstat(dst); err == nil {
+		_, err = lstat(dst)
+		if err == nil {
 			dst = filepath.Join(Root, duplicatesDir, t.Platform, t.Username, batch, name)
 			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 				return restored, err
 			}
 			slog.Info("Undo found a newer copy, the deleted one was set aside", "user", t.Username, "platform", t.Platform, "file", name, "moved_to", dst)
+			if _, err = lstat(dst); err == nil {
+				err = fs.ErrExist
+			}
+		}
+		// Any other error may hide a file that the rename would overwrite.
+		if !errors.Is(err, fs.ErrNotExist) {
+			return restored, fmt.Errorf("check %s: %w", dst, err)
 		}
 		if err := os.Rename(src, dst); err != nil {
 			return restored, err

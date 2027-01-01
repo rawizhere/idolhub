@@ -181,6 +181,7 @@ func (t Target) listNames() ([]string, error) {
 	return out, nil
 }
 
+// Clear deletes everything of the account except batches that an undo already claimed.
 func (t Target) Clear() error {
 	if err := CheckDisk(); err != nil {
 		return err
@@ -188,8 +189,18 @@ func (t Target) Clear() error {
 	if err := t.checkDirs(Root, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := os.RemoveAll(t.Dir()); err != nil {
+	entries, err := os.ReadDir(t.Dir())
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
+	}
+	for _, e := range entries {
+		remove := os.RemoveAll
+		if e.Name() == trashDir && e.IsDir() {
+			remove = clearTrash
+		}
+		if err := remove(t.Path(e.Name())); err != nil {
+			return err
+		}
 	}
 	// The disk may have vanished meanwhile, and then the files still exist.
 	if err := CheckDisk(); err != nil {
