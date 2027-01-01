@@ -202,7 +202,8 @@ def remember_verdict(verdict: str) -> None:
 
 async def capture_response(resp) -> None:
     try:
-        verdict = session_verdict(resp.headers.get("set-cookie", "")) if is_instagram(resp.url) else None
+        # resp.headers leaves out cookie headers
+        verdict = session_verdict("\n".join(await resp.header_values("set-cookie"))) if is_instagram(resp.url) else None
         if verdict:
             print(f"ig session cookie {verdict} status={resp.status}", flush=True)
             remember_verdict(verdict)

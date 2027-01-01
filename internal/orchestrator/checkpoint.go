@@ -77,6 +77,11 @@ func (o *Orchestrator) keepCheckpoint(t *target, key string, cp checkpoint) {
 	}
 }
 
+// platformRefused tells a limit or a missing session from a failure of the feed itself.
+func platformRefused(err error) bool {
+	return errors.Is(err, scraper.ErrRateLimited) || errors.Is(err, scraper.ErrAuthExpired) || errors.Is(err, scraper.ErrNoSession)
+}
+
 // scrapeFeed runs one sync and returns the new watermark, or zero while part of the feed is missing.
 func (o *Orchestrator) scrapeFeed(ctx context.Context, t *target, st scraper.Target, opts scraper.Options, cp checkpoint) (time.Time, error) {
 	key := taskKey(t.Platform, t.Username)
@@ -86,7 +91,7 @@ func (o *Orchestrator) scrapeFeed(ctx context.Context, t *target, st scraper.Tar
 		news.LastSync, news.ForceFull, news.MaxPosts = cp.Head, false, 0
 		started := time.Now()
 		newsErr = o.scrape(ctx, st, news)
-		if ctx.Err() != nil || errors.Is(newsErr, scraper.ErrRateLimited) || errors.Is(newsErr, scraper.ErrAuthExpired) || errors.Is(newsErr, scraper.ErrNoSession) {
+		if ctx.Err() != nil || platformRefused(newsErr) {
 			return time.Time{}, cmp.Or(newsErr, ctx.Err())
 		}
 		if newsErr == nil {
@@ -115,7 +120,7 @@ func (o *Orchestrator) scrapeFeed(ctx context.Context, t *target, st scraper.Tar
 	if err == nil {
 		return head, newsErr
 	}
-	if reached == from && (full || from != "") && ctx.Err() == nil && !errors.Is(err, scraper.ErrRateLimited) && !errors.Is(err, scraper.ErrAuthExpired) && !errors.Is(err, scraper.ErrNoSession) {
+	if reached == from && (full || from != "") && ctx.Err() == nil && !platformRefused(err) {
 		cp.Stalls = stalls + 1
 		o.mu.Lock()
 		_, ok := o.checkpoints[key]

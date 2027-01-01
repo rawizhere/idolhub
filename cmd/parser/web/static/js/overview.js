@@ -186,7 +186,7 @@ export function stalePlatforms(targets, intervalHours, now = Date.now()) {
   return platforms.flatMap(({ name }) => {
     const used = targets.filter(t => t.platform === name && !t.paused);
     const failed = used.find(t => t.auth_error) || used.find(t => t.error);
-    const last = Math.max(0, ...used.map(t => new Date(t.updated_at).getTime() || 0));
+    const last = Math.max(0, ...used.map(t => new Date(t.last_success).getTime() || 0));
     if (!used.length || now - last < limit || (!failed && last === 0)) return [];
     return [{ name, last, auth: Boolean(failed?.auth_error), reason: failed?.error || "", syncing: used.some(t => t.status === "running" || t.status === "queued") }];
   });

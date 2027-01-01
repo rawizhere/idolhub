@@ -49,6 +49,8 @@ type TaskProgress struct {
 	// Error says why the last sync failed; it is empty after a good one.
 	Error  string `json:"error,omitempty"`
 	Paused bool   `json:"paused"`
+	// LastSuccess is when the last complete sync started; UpdatedAt also moves with every log line.
+	LastSuccess time.Time `json:"last_success"`
 }
 
 // SSEEvent pushed to all connected SSE clients
@@ -382,9 +384,10 @@ func (o *Orchestrator) GetAllProgress(accounts []config.Account) []TaskProgress 
 	result := make([]TaskProgress, len(accounts))
 	o.mu.RLock()
 	for i, acc := range accounts {
-		result[i] = TaskProgress{Username: acc.Username, Platform: acc.Platform, Status: statusIdle, Logs: []TaskLog{}, UpdatedAt: acc.LastSyncTime}
+		result[i] = TaskProgress{Username: acc.Username, Platform: acc.Platform, Status: statusIdle, Logs: []TaskLog{}, UpdatedAt: acc.LastSyncTime, LastSuccess: acc.LastSyncTime}
 		if t, ok := o.targets[taskKey(acc.Platform, acc.Username)]; ok {
 			result[i] = t.TaskProgress
+			result[i].LastSuccess = t.watermark
 			result[i].Logs = slices.Clone(t.Logs[max(0, len(t.Logs)-10):])
 		}
 		if _, blocked := o.blockedLocked(acc.Platform, acc.Username); blocked {

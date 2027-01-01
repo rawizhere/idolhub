@@ -57,6 +57,15 @@ class FakeRequest:
         return self.raw.encode()
 
 
+class FakeResponse:
+    url = "https://www.instagram.com/"
+    status = 200
+    headers = {"content-type": "text/html"}  # Playwright hides cookie headers here
+
+    async def header_values(self, name):
+        return ["rur=x; Path=/", 'sessionid=""; Max-Age=0'] if name == "set-cookie" else []
+
+
 EXPORT = ".instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\tfake\n"
 
 
@@ -101,7 +110,7 @@ class SidecarTest(unittest.TestCase):
             seen = [(await app.status())["session"]]
             self.context.jar = []
             seen.append((await app.status())["session"])
-            app.remember_verdict("rejected")
+            await app.capture_response(FakeResponse())
             seen.append((await app.status())["session"])
             await app.session_import(FakeRequest(EXPORT))
             self.context.jar = []

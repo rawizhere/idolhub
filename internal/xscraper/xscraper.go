@@ -179,8 +179,7 @@ func readPages(ctx context.Context, ch chan<- *TweetResult, vars map[string]any,
 	}
 }
 
-// GetTweets returns own tweets of a user, from the given page cursor or from the top when it is empty.
-// When ctx is cancelled the channel can close without an error, so check ctx.Err() before trusting a complete result.
+// GetTweets returns own tweets of a user, from cursor or the top; a cancelled ctx can close the channel without an error, so check ctx.Err().
 func (s *Scraper) GetTweets(ctx context.Context, screenName, cursor string, max int) <-chan *TweetResult {
 	return s.userTimeline(ctx, opUserTweets, screenName, cursor, max)
 }

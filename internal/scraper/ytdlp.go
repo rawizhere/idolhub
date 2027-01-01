@@ -243,6 +243,7 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 	return nil
 }
 
+// shortcut: more new videos than this between two syncs need a full sync, raise it when an account posts that much
 func ytdlpRecentItems(sinceLastSync time.Duration) string {
 	if sinceLastSync > 3*24*time.Hour {
 		return ":500"
