@@ -179,7 +179,9 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	stop()
 	cancelled := err != nil && ctx.Err() != nil
 
-	o.mediaIndex.Invalidate(platform, username)
+	if rerr := o.mediaIndex.Invalidate(platform, username); rerr != nil {
+		log.Warn("Failed to refresh the gallery, keeping the last known files", "error", rerr)
+	}
 	after := o.mediaIndex.Count(platform, username)
 	newFiles := max(0, after-before)
 

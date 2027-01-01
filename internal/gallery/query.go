@@ -131,7 +131,6 @@ func (x *Index) Search(accounts []Account, query string) (files []File, total in
 				continue
 			}
 			total++
-			// An account's files are already sorted, so only its first matches can be among the newest overall.
 			if kept < searchLimit {
 				kept++
 				found = append(found, foundFile{s, f})
@@ -159,9 +158,7 @@ type foundFile struct {
 }
 
 func newest(found []foundFile, limit int) []File {
-	slices.SortStableFunc(found, func(a, b foundFile) int {
-		return cmp.Or(cmp.Compare(b.date, a.date), cmp.Compare(b.name, a.name))
-	})
+	slices.SortStableFunc(found, func(a, b foundFile) int { return newestFirst(*a.fileEntry, *b.fileEntry) })
 	files := []File{}
 	for _, f := range found[:min(limit, len(found))] {
 		files = append(files, f.s.file(f.fileEntry))

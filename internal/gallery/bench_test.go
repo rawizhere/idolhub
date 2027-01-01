@@ -34,7 +34,6 @@ func benchCaption(r *rand.Rand) string {
 	return strings.Join(words, " ") + " #" + benchWords[r.IntN(len(benchWords))]
 }
 
-// newBenchLibrary creates production-sized accounts: 28,466 files at scale 1, 5,066 of them in the biggest one.
 func newBenchLibrary(b *testing.B, scale int) (*store.Store, []Account) {
 	b.Helper()
 	b.Chdir(b.TempDir())
@@ -88,7 +87,6 @@ func newBenchLibrary(b *testing.B, scale int) (*store.Store, []Account) {
 	return st, accounts
 }
 
-// BenchmarkGallery measures requests over loaded data, over expired data, and the first one after a restart.
 func BenchmarkGallery(b *testing.B) {
 	for _, scale := range []int{1, 10} {
 		b.Run(fmt.Sprintf("%dx", scale), func(b *testing.B) {
@@ -150,7 +148,6 @@ func BenchmarkGallery(b *testing.B) {
 	}
 }
 
-// slowScan reads the folder at the speed of the production mount.
 func slowScan(ctx context.Context, t library.Target) (library.Scan, error) {
 	s, err := t.Scan(ctx)
 	select {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"idolhub/internal/config"
 	"idolhub/internal/gallery"
+	"idolhub/internal/library"
 	"idolhub/internal/orchestrator"
 	"idolhub/internal/scraper"
 	"idolhub/internal/store"
@@ -249,6 +251,47 @@ func TestViewsAreFreshAfterOwnWrites(t *testing.T) {
 	check("rename", "bob", 1, 4)
 	do(h, "POST", "/api/scrape/clear", `{"platform":"twitter","username":"bob"}`)
 	check("clear", "bob", 0, 0)
+}
+
+func TestUnavailableDiskRefusesChanges(t *testing.T) {
+	h, _, _ := newServer(t)
+	thumbs := t.TempDir()
+	if w := do(h, "POST", "/api/config", `{"thumbnails_dir":"`+thumbs+`"}`); w.Code != http.StatusOK {
+		t.Fatalf("set the preview folder: %d %s", w.Code, w.Body)
+	}
+	preview := filepath.Join(thumbs, "twitter", "alice", "thumbnails", strings.TrimSuffix(aliceFile, filepath.Ext(aliceFile))+".jpg")
+	writeFile(t, preview)
+	if err := os.Rename(library.Root, "elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(library.Root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range [][3]string{
+		{"POST", "/api/media/delete", `{"platform":"twitter","username":"alice","files":["` + aliceFile + `"]}`},
+		{"POST", "/api/scrape/clear", `{"platform":"twitter","username":"alice"}`},
+		{"PATCH", "/api/accounts/twitter/alice", `{"username":"bob"}`},
+	} {
+		if w := do(h, req[0], req[1], req[2]); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "media disk is unavailable") {
+			t.Errorf("%s %s = %d %s, want 503", req[0], req[1], w.Code, w.Body)
+		}
+	}
+	target, err := library.Open("twitter", "alice", thumbs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Prepare(); !errors.Is(err, library.ErrUnavailable) {
+		t.Errorf("a sync would start: %v", err)
+	}
+	if _, err := os.Stat(preview); err != nil {
+		t.Errorf("preview removed: %v", err)
+	}
+	if entries, _ := os.ReadDir(library.Root); len(entries) != 0 {
+		t.Errorf("the empty mount point got %v", entries)
+	}
+	if body := do(h, "GET", "/api/recent", "").Body.String(); !strings.Contains(body, aliceFile) {
+		t.Errorf("recent = %s, want the last known file", body)
+	}
 }
 
 func TestPlatformsDescribeEveryCapability(t *testing.T) {

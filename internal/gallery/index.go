@@ -41,7 +41,6 @@ type YouTubeLink struct {
 	URL, VideoID string
 }
 
-// snapshot keeps an account compact; Files and Posts are built only for the page that is shown.
 type snapshot struct {
 	platform, username string
 	files              []fileEntry
@@ -82,7 +81,10 @@ func newSnapshot(t library.Target, files []library.File, rows []store.Post) *sna
 	byName := make(map[string]int32, len(files))
 	for i, f := range files {
 		s.files[i] = fileEntry{name: f.Name, date: nameDate(f.Name), size: f.Size, video: download.IsVideo(f.Name)}
-		byName[f.Name] = int32(i)
+	}
+	slices.SortFunc(s.files, newestFirst)
+	for i, f := range s.files {
+		byName[f.name] = int32(i)
 	}
 	for i, row := range rows {
 		p := postEntry{id: row.ExternalID, caption: postCaption(row.Text), raw: row.Text, postedAt: row.PostedAt, tags: hashtags(row.Text)}
@@ -108,7 +110,10 @@ func newSnapshot(t library.Target, files []library.File, rows []store.Post) *sna
 			}
 		}
 		for _, m := range row.Media {
-			if id := youtubeID(m.URL); m.Kind == "youtube" && id != "" {
+			if m.Kind != "youtube" {
+				continue
+			}
+			if id := youtubeID(m.URL); id != "" {
 				p.youtube = append(p.youtube, YouTubeLink{URL: m.URL, VideoID: id})
 			}
 		}
@@ -169,14 +174,16 @@ func (s *snapshot) postURL(id string) string {
 	return platform.PostURL(s.username, id)
 }
 
-func sortNewestFirst(files []library.File) {
-	dates := make(map[string]string, len(files))
-	for _, f := range files {
-		dates[f.Name] = nameDate(f.Name)
+func newestFirst(a, b fileEntry) int {
+	return cmp.Or(cmp.Compare(b.date, a.date), cmp.Compare(b.name, a.name))
+}
+
+func (s *snapshot) scan() library.Scan {
+	scan := library.Scan{Media: s.media, Thumbs: s.thumbs}
+	for _, f := range s.files {
+		scan.Files = append(scan.Files, library.File{Name: f.name, Size: f.size})
 	}
-	slices.SortFunc(files, func(a, b library.File) int {
-		return cmp.Or(cmp.Compare(dates[b.Name], dates[a.Name]), cmp.Compare(b.Name, a.Name))
-	})
+	return scan
 }
 
 func postFiles(p store.Post) []string {

@@ -281,15 +281,15 @@ func main() {
 
 	thumbsDir := cfg.ThumbnailsDir
 	for _, u := range scraper.MigrateInstagramVideoNames(migCtx, st.Posts, thumbsDir) {
-		mediaIndex.Invalidate("instagram", u)
+		refreshGallery(mediaIndex, "instagram", u)
 	}
 	for _, u := range scraper.MigrateTikTokNames(thumbsDir) {
-		mediaIndex.Invalidate("tiktok", u)
+		refreshGallery(mediaIndex, "tiktok", u)
 	}
 	scraper.LinkPostFiles(migCtx, st.Posts, thumbsDir, orch.RequestFullResync)
 	var background sync.WaitGroup
 	background.Go(func() { mediaIndex.Run(migCtx) })
-	integrityFailed := false
+	integrityFailed, migrate := false, true
 	if migCtx.Err() == nil {
 		affected, err := library.QuarantineIncomplete(thumbsDir, func(platform, user string, fn func() error) error {
 			if err := migCtx.Err(); err != nil {
@@ -301,9 +301,12 @@ func main() {
 			return fn()
 		})
 		for _, t := range affected {
-			mediaIndex.Invalidate(t.Platform, t.Username)
+			refreshGallery(mediaIndex, t.Platform, t.Username)
 		}
-		if err != nil {
+		if errors.Is(err, library.ErrUnavailable) {
+			slog.Error("Skipping the media migrations until the next start", "error", err)
+			migrate = false
+		} else if err != nil {
 			slog.Error("Media integrity check failed", "error", err)
 			integrityFailed = true
 			migCancel()
@@ -317,12 +320,14 @@ func main() {
 		return orch.WhenIdle(migCtx, platform, username, fn)
 	}
 	background.Go(func() {
-		if migCtx.Err() != nil {
+		if migCtx.Err() != nil || !migrate {
 			return
 		}
 		background.Go(func() { library.MigrateThumbnails(thumbsDir, guard) })
 		background.Go(func() { scraper.MigrateVideoCodecs(migCtx, thumbsDir, guard) })
-		scraper.MigrateTwitterOrigPhotos(migCtx, st.Settings, thumbsDir, guard, mediaIndex.Invalidate)
+		scraper.MigrateTwitterOrigPhotos(migCtx, st.Settings, thumbsDir, guard, func(platform, username string) {
+			refreshGallery(mediaIndex, platform, username)
+		})
 	})
 
 	<-migCtx.Done()
@@ -356,6 +361,12 @@ func main() {
 		os.Exit(1)
 	}
 	slog.Info("Server exited gracefully")
+}
+
+func refreshGallery(index *gallery.Index, platform, username string) {
+	if err := index.Invalidate(platform, username); err != nil {
+		slog.Warn("Failed to refresh the gallery, keeping the last known files", "platform", platform, "user", username, "error", err)
+	}
 }
 
 func init() {
@@ -545,13 +556,24 @@ func (a *App) handleScrapeClear(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("Clearing downloaded files for target", "user", username, "platform", platform)
 	err = a.orch.WhileIdle(platform, username, func() error {
-		defer a.mediaIndex.Invalidate(platform, username)
-		defer a.orch.ResetTarget(platform, username)
-		return files.Clear()
+		err := files.Clear()
+		if errors.Is(err, library.ErrUnavailable) {
+			return err
+		}
+		a.orch.ResetTarget(platform, username)
+		if err != nil {
+			refreshGallery(a.mediaIndex, platform, username)
+			return err
+		}
+		a.mediaIndex.Cleared(platform, username)
+		return nil
 	})
 	switch {
 	case errors.Is(err, orchestrator.ErrBusy):
 		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	case errors.Is(err, library.ErrUnavailable):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	case err != nil:
 		slog.Warn("Failed to delete the target's files", "user", username, "platform", platform, "error", err)

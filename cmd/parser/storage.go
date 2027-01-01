@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 
@@ -48,7 +49,11 @@ func (a *App) handleStorage(w http.ResponseWriter, r *http.Request) {
 // handleQuarantineClear deletes media set aside by the integrity check; its targets were already re-queued for a full sync.
 func (a *App) handleQuarantineClear(w http.ResponseWriter, r *http.Request) {
 	if err := library.ClearQuarantine(); err != nil {
-		jsonError(w, http.StatusInternalServerError, err.Error())
+		status := http.StatusInternalServerError
+		if errors.Is(err, library.ErrUnavailable) {
+			status = http.StatusServiceUnavailable
+		}
+		jsonError(w, status, err.Error())
 		return
 	}
 	a.mediaIndex.RefreshVolume()

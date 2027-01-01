@@ -10,8 +10,6 @@ import (
 	"github.com/agnivade/levenshtein"
 )
 
-// This file keeps the search as it was before the compact index, to compare the results.
-
 type oldFile struct {
 	File
 	exact, words []string

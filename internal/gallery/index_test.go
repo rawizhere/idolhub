@@ -37,6 +37,7 @@ func newFixture(t *testing.T) fixture {
 	if err := config.LoadConfig(st); err != nil {
 		t.Fatal(err)
 	}
+	library.MarkerExpected.Store(false)
 	return fixture{NewIndex(st.Posts), st, t}
 }
 
@@ -49,7 +50,9 @@ func (f fixture) file(platform, username, name string) {
 	if err := os.WriteFile(path, []byte("x"), 0644); err != nil {
 		f.t.Fatal(err)
 	}
-	f.Invalidate(platform, username)
+	if err := f.Invalidate(platform, username); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func (f fixture) post(username, id, date, text string, files ...string) {
@@ -65,7 +68,9 @@ func (f fixture) post(username, id, date, text string, files ...string) {
 	if err := f.st.Posts.UpsertPost(context.Background(), p); err != nil {
 		f.t.Fatal(err)
 	}
-	f.Invalidate("twitter", username)
+	if err := f.Invalidate("twitter", username); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func names(files []File) []string {
@@ -247,8 +252,7 @@ func TestSearchMatchesOldSearch(t *testing.T) {
 			files = append(files, library.File{Name: name, Size: int64(i)})
 			rows = append(rows, store.Post{ExternalID: fmt.Sprint(i), Text: word() + " " + word() + " " + word(), Media: []store.PostMedia{{File: name}}})
 		}
-		sortNewestFirst(files)
-		x.set(acc.Platform, acc.Username, newSnapshot(library.Target{Platform: acc.Platform, Username: acc.Username}, files, rows))
+		x.snaps[keyOf(acc.Platform, acc.Username)] = newSnapshot(library.Target{Platform: acc.Platform, Username: acc.Username}, files, rows)
 	}
 
 	old := oldFiles(x.Index, accounts)
@@ -264,6 +268,9 @@ func TestSearchMatchesOldSearch(t *testing.T) {
 				w = w[:1+r.IntN(len(w))]
 			}
 			parts = append(parts, string(w))
+			if r.IntN(4) == 0 {
+				parts = append(parts, parts[0])
+			}
 		}
 		query := strings.Join(parts, " ")
 		got, total := x.Search(accounts, query)
@@ -295,17 +302,24 @@ func TestUnavailableDiskKeepsTheLibrary(t *testing.T) {
 			t.Errorf("%s: recent = %v, want %v", when, names(got), names(want))
 		}
 	}
-	if err := os.Rename(library.Root, "elsewhere"); err != nil {
-		t.Fatal(err)
+	move := func(from, to string) {
+		t.Helper()
+		if err := os.Rename(from, to); err != nil {
+			t.Fatal(err)
+		}
 	}
+	move(library.Root, "elsewhere")
 	x.Refresh(context.Background())
 	check("no media folder", x.Index)
 	if err := os.Mkdir(library.Root, 0755); err != nil {
 		t.Fatal(err)
 	}
-	x.Invalidate("twitter", "idol")
+	if err := x.Invalidate("twitter", "idol"); !errors.Is(err, library.ErrUnavailable) {
+		t.Errorf("Invalidate on an empty mount point = %v, want ErrUnavailable", err)
+	}
 	check("empty mount point", x.Index)
 
+	library.MarkerExpected.Store(false)
 	restarted := NewIndex(x.st.Posts)
 	restarted.Load(context.Background())
 	check("restart", restarted)
@@ -315,47 +329,74 @@ func TestUnavailableDiskKeepsTheLibrary(t *testing.T) {
 	if err := os.Remove(library.Root); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename("elsewhere", library.Root); err != nil {
+	move("elsewhere", library.Root)
+	if err := os.Remove(filepath.Join(library.Root, ".idolhub")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.RemoveAll(filepath.Join(library.Root, "tiktok", "third")); err != nil {
-		t.Fatal(err)
+	if err := x.Invalidate("twitter", "idol"); err != nil {
+		t.Errorf("a backup restored without the marker: %v", err)
+	}
+	for _, acc := range accounts {
+		if err := os.RemoveAll(filepath.Join(library.Root, acc.Platform, acc.Username)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	x.Refresh(context.Background())
-	if n := x.Count("tiktok", "third"); n != 0 {
-		t.Errorf("a folder deleted outside the app still has %d files", n)
-	}
-	if n := x.Count("twitter", "idol"); n != 1 {
-		t.Errorf("Count = %d after the disk came back, want 1", n)
+	if got := x.Recent(accounts, 24); len(got) != 0 {
+		t.Errorf("folders deleted outside the app still show %v", names(got))
 	}
 }
 
-func TestInvalidateBeatsARunningRefresh(t *testing.T) {
+func TestOwnChangesBeatARunningRefresh(t *testing.T) {
 	x := newFixture(t)
+	accounts := []Account{{"twitter", "idol"}}
 	x.file("twitter", "idol", "2024-05-01_10-00-00_a.jpg")
-	scanned, release := make(chan struct{}), make(chan struct{})
-	var started atomic.Bool
-	x.scan = func(ctx context.Context, target library.Target) (library.Scan, error) {
-		s, err := target.Scan(ctx)
-		if started.CompareAndSwap(false, true) {
-			close(scanned)
-			<-release
-		}
-		return s, err
+	target, err := library.Open("twitter", "idol", "")
+	if err != nil {
+		t.Fatal(err)
 	}
-	var wg sync.WaitGroup
-	wg.Go(func() { x.Refresh(context.Background()) })
-	<-scanned
-	wg.Go(func() {
-		x.file("twitter", "idol", "2024-05-02_10-00-00_b.jpg")
-		if n := x.Count("twitter", "idol"); n != 2 {
-			t.Errorf("Count after Invalidate = %d, want 2", n)
+	for _, tc := range []struct {
+		name   string
+		change func()
+		want   []string
+	}{
+		{"sync", func() { x.file("twitter", "idol", "2024-05-02_10-00-00_b.jpg") }, []string{"2024-05-02_10-00-00_b.jpg", "2024-05-01_10-00-00_a.jpg"}},
+		{"delete", func() {
+			r, err := target.DeleteSelected([]string{"2024-05-01_10-00-00_a.jpg"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			x.Removed("twitter", "idol", r)
+		}, []string{"2024-05-02_10-00-00_b.jpg"}},
+		{"clear", func() {
+			if err := target.Clear(); err != nil {
+				t.Fatal(err)
+			}
+			x.Cleared("twitter", "idol")
+		}, []string{}},
+	} {
+		scanned, release := make(chan struct{}), make(chan struct{})
+		var started atomic.Bool
+		x.scan = func(ctx context.Context, target library.Target) (library.Scan, error) {
+			s, err := target.Scan(ctx)
+			if started.CompareAndSwap(false, true) {
+				close(scanned)
+				<-release
+			}
+			return s, err
 		}
-	})
-	time.Sleep(20 * time.Millisecond)
-	close(release)
-	wg.Wait()
-	if n := x.Count("twitter", "idol"); n != 2 {
-		t.Errorf("Count = %d, want 2: the old scan won", n)
+		var refresh sync.WaitGroup
+		refresh.Go(func() { x.Refresh(context.Background()) })
+		<-scanned
+		// Deadlocks when a change waits for the running scan.
+		tc.change()
+		if got := names(x.Recent(accounts, 24)); !slices.Equal(got, tc.want) {
+			t.Errorf("after %s: files = %v, want %v", tc.name, got, tc.want)
+		}
+		close(release)
+		refresh.Wait()
+		if got := names(x.Recent(accounts, 24)); !slices.Equal(got, tc.want) {
+			t.Errorf("after %s: the older scan won, files = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

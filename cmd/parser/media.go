@@ -152,17 +152,23 @@ func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 	var result library.DeleteResult
 	err = a.orch.WhileIdle(t.Platform, t.Username, func() (err error) {
 		result, err = t.DeleteSelected(req.Files)
+		if len(result.Gone) > 0 {
+			a.mediaIndex.Removed(t.Platform, t.Username, result)
+		}
 		return err
 	})
 	if errors.Is(err, orchestrator.ErrBusy) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
+	if errors.Is(err, library.ErrUnavailable) {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		slog.Warn("Failed to update the download archive", "user", t.Username, "platform", t.Platform, "error", err)
 	}
 	slog.Info("Deleted selected media", "user", t.Username, "platform", t.Platform, "count", result.Deleted)
-	a.mediaIndex.Invalidate(t.Platform, t.Username)
 
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"deleted": result.Deleted, "absent": result.Absent, "failed": result.Failed, "error": "Failed to update the download archive"})

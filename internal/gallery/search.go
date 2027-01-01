@@ -9,13 +9,20 @@ import (
 	"github.com/agnivade/levenshtein"
 )
 
-// textIndex stores each distinct word of an account once.
+// maxQueryWords is above the number of words in any real caption; later words are ignored.
+const maxQueryWords = 500
+
+const (
+	wordUnknown uint8 = iota
+	wordNear
+	wordFar
+)
+
 type textIndex struct {
 	vocab []string
 	words []uint32
 }
 
-// searchText is a lower-case caption and the range of its words in textIndex.words.
 type searchText struct {
 	caption  string
 	from, to uint32
@@ -36,7 +43,6 @@ func (x *textIndex) add(caption string, ids map[string]uint32) searchText {
 	return st
 }
 
-// matcher checks texts of one account against a query.
 type matcher struct {
 	index *textIndex
 	query []queryWord
@@ -46,15 +52,22 @@ type queryWord struct {
 	text  string
 	runes int
 	typos int
-	// seen caches near by word id: 0 is unknown, 1 is near, 2 is not.
-	seen []uint8
+	seen  []uint8
 }
 
 func (x *textIndex) matcher(query string) matcher {
 	m := matcher{index: x}
-	for _, w := range strings.Fields(strings.ToLower(query)) {
+	used := map[string]bool{}
+	for w := range strings.FieldsSeq(strings.ToLower(query)) {
+		if used[w] {
+			continue
+		}
+		if len(used) == maxQueryWords {
+			break
+		}
+		used[w] = true
 		n := utf8.RuneCountInString(w)
-		m.query = append(m.query, queryWord{text: w, runes: n, typos: typosAllowed(n), seen: make([]uint8, len(x.vocab))})
+		m.query = append(m.query, queryWord{text: w, runes: n, typos: typosAllowed(n)})
 	}
 	return m
 }
@@ -69,7 +82,6 @@ func typosAllowed(runes int) int {
 	return 2
 }
 
-// match expects exact in lower case.
 func (m matcher) match(st searchText, exact ...string) bool {
 	for i := range m.query {
 		w := &m.query[i]
@@ -88,16 +100,19 @@ func (m matcher) near(w *queryWord, st searchText) bool {
 	if w.typos == 0 {
 		return false
 	}
+	if w.seen == nil {
+		w.seen = make([]uint8, len(m.index.vocab))
+	}
 	for _, id := range m.index.words[st.from:st.to] {
-		if w.seen[id] == 0 {
-			w.seen[id] = 2
+		if w.seen[id] == wordUnknown {
+			w.seen[id] = wordFar
 			word := m.index.vocab[id]
 			diff := utf8.RuneCountInString(word) - w.runes
 			if max(diff, -diff) <= w.typos && levenshtein.ComputeDistance(word, w.text) <= w.typos {
-				w.seen[id] = 1
+				w.seen[id] = wordNear
 			}
 		}
-		if w.seen[id] == 1 {
+		if w.seen[id] == wordNear {
 			return true
 		}
 	}

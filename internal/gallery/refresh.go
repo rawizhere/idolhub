@@ -4,11 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -19,25 +20,29 @@ import (
 )
 
 const (
-	// refreshEvery leaves room for a slow scan, so files added outside the app show within 10 minutes.
-	refreshEvery = 9 * time.Minute
-	// firstScanWait limits how long the first start waits for the disk.
+	refreshEvery  = 9 * time.Minute
 	firstScanWait = 30 * time.Second
-	// restoreAtOnce keeps the memory peak of a restart low.
-	restoreAtOnce = 3
+	restoreAtOnce = 4
 )
 
 // Index serves gallery views from memory. The methods are safe for concurrent use; returned files and posts must not be modified.
 type Index struct {
 	posts *store.PostStore
 	scan  func(context.Context, library.Target) (library.Scan, error)
+	// ctx stops the scans that Invalidate starts; Load sets it.
+	ctx       context.Context
+	firstScan sync.WaitGroup
+	measuring sync.Mutex
+	tickets   atomic.Uint64
 
-	// scanning allows one disk scan at a time, so a scan that starts after a change also publishes last.
-	scanning sync.Mutex
+	// publishing keeps the saved scans and the views in the same order.
+	publishing sync.Mutex
 
 	mu     sync.RWMutex
 	snaps  map[string]*snapshot
 	volume Volume
+	// published holds the ticket of each account's newest data, so a scan that started earlier cannot replace it.
+	published map[string]uint64
 }
 
 // Volume describes the media disk as of the last scan.
@@ -48,13 +53,14 @@ type Volume struct {
 
 func NewIndex(posts *store.PostStore) *Index {
 	return &Index{
-		posts: posts,
-		scan:  func(ctx context.Context, t library.Target) (library.Scan, error) { return t.Scan(ctx) },
-		snaps: map[string]*snapshot{},
+		posts:     posts,
+		scan:      func(ctx context.Context, t library.Target) (library.Scan, error) { return t.Scan(ctx) },
+		ctx:       context.Background(),
+		snaps:     map[string]*snapshot{},
+		published: map[string]uint64{},
 	}
 }
 
-// keyOf ignores case.
 func keyOf(platform, username string) string {
 	return strings.ToLower(platform + "/" + username)
 }
@@ -65,35 +71,35 @@ func (x *Index) get(platform, username string) *snapshot {
 	return x.snaps[keyOf(platform, username)]
 }
 
-func (x *Index) set(platform, username string, s *snapshot) {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	if s == nil {
-		delete(x.snaps, keyOf(platform, username))
-		return
-	}
-	x.snaps[keyOf(platform, username)] = s
-}
-
 // open returns the last known view. An account whose folder was never seen has only its posts.
 func (x *Index) open(platform, username string) (*snapshot, error) {
 	t, err := library.Open(platform, username, "")
 	if err != nil {
 		return nil, err
 	}
-	if s := x.get(platform, username); s != nil {
+	key := keyOf(platform, username)
+	x.mu.RLock()
+	s, before := x.snaps[key], x.published[key]
+	x.mu.RUnlock()
+	if s != nil {
 		return s, nil
 	}
-	s, err := x.build(context.Background(), t, library.Scan{})
+	s, err = x.build(t, library.Scan{})
 	if err != nil {
 		slog.Warn("Failed to list posts from store", "platform", platform, "user", username, "error", err)
 		return &snapshot{}, nil
 	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	// Names without posts are not kept, because a request can ask for any name.
+	if len(s.posts) > 0 && x.snaps[key] == nil && x.published[key] == before {
+		x.snaps[key] = s
+	}
 	return s, nil
 }
 
-func (x *Index) build(ctx context.Context, t library.Target, scan library.Scan) (*snapshot, error) {
-	rows, err := x.posts.ListByAccount(ctx, t.Platform, t.Username, noLimit)
+func (x *Index) build(t library.Target, scan library.Scan) (*snapshot, error) {
+	rows, err := x.posts.ListByAccount(context.Background(), t.Platform, t.Username, noLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -123,8 +129,13 @@ func (x *Index) Volume() Volume {
 	return x.volume
 }
 
-// Load restores the views of the last run without the media disk. Only the first start has none and waits for a scan.
 func (x *Index) Load(ctx context.Context) {
+	x.ctx = ctx
+	recorded, err := x.posts.MediaMarkerRecorded(ctx)
+	if err != nil {
+		slog.Warn("Failed to read whether the media disk is marked", "error", err)
+	}
+	library.MarkerExpected.Store(recorded)
 	scans, err := x.posts.MediaScans(ctx)
 	if err != nil {
 		slog.Warn("Failed to load the saved media scans", "error", err)
@@ -133,7 +144,7 @@ func (x *Index) Load(ctx context.Context) {
 	group.SetLimit(restoreAtOnce)
 	for _, m := range scans {
 		group.Go(func() error {
-			if err := x.restore(ctx, m); err != nil {
+			if err := x.restore(m); err != nil {
 				slog.Warn("Failed to restore a media scan", "platform", m.Platform, "user", m.Username, "error", err)
 			}
 			return nil
@@ -144,10 +155,10 @@ func (x *Index) Load(ctx context.Context) {
 		return
 	}
 	done := make(chan struct{})
-	go func() {
+	x.firstScan.Go(func() {
 		defer close(done)
 		x.Refresh(ctx)
-	}()
+	})
 	select {
 	case <-done:
 	case <-ctx.Done():
@@ -156,7 +167,7 @@ func (x *Index) Load(ctx context.Context) {
 	}
 }
 
-func (x *Index) restore(ctx context.Context, m store.MediaScan) error {
+func (x *Index) restore(m store.MediaScan) error {
 	t, err := library.Open(m.Platform, m.Username, "")
 	if err != nil {
 		return err
@@ -165,34 +176,46 @@ func (x *Index) restore(ctx context.Context, m store.MediaScan) error {
 	if err := json.Unmarshal([]byte(m.Data), &scan); err != nil {
 		return err
 	}
-	s, err := x.build(ctx, t, scan)
+	s, err := x.build(t, scan)
 	if err != nil {
 		return err
 	}
-	x.set(t.Platform, t.Username, s)
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.snaps[keyOf(t.Platform, t.Username)] = s
 	return nil
 }
 
-// Run rescans the library now and then every refreshEvery, until ctx ends.
+// Run rescans the library now and then every refreshEvery. It returns when ctx ends and no scan of its own or of Load is left.
 func (x *Index) Run(ctx context.Context) {
-	for {
+	x.firstScan.Wait()
+	next := time.NewTicker(refreshEvery)
+	defer next.Stop()
+	for ctx.Err() == nil {
 		x.Refresh(ctx)
 		select {
 		case <-ctx.Done():
-			return
-		case <-time.After(refreshEvery):
+		case <-next.C:
 		}
 	}
 }
 
 // Refresh rescans every known account, one after another.
 func (x *Index) Refresh(ctx context.Context) {
+	if err := library.CheckDisk(); err != nil {
+		slog.Warn("Skipping the gallery refresh, keeping the last known files", "error", err)
+		return
+	}
 	x.RefreshVolume()
 	seen := map[string]bool{}
 	for _, acc := range x.accounts() {
-		if key := keyOf(acc.Platform, acc.Username); ctx.Err() == nil && !seen[key] {
-			seen[key] = true
-			x.refresh(ctx, acc.Platform, acc.Username)
+		key := keyOf(acc.Platform, acc.Username)
+		if ctx.Err() != nil || seen[key] {
+			continue
+		}
+		seen[key] = true
+		if err := x.rescan(ctx, acc.Platform, acc.Username); err != nil && ctx.Err() == nil {
+			slog.Warn("Failed to refresh the gallery, keeping the last known files", "platform", acc.Platform, "user", acc.Username, "error", err)
 		}
 	}
 }
@@ -214,76 +237,169 @@ func (x *Index) accounts() []Account {
 	return out
 }
 
-// Invalidate rescans an account after its files or posts changed. The views are fresh when it returns.
-func (x *Index) Invalidate(platform, username string) {
-	x.refresh(context.Background(), platform, username)
+// Invalidate rescans an account after its files changed. On an error the old view stays.
+func (x *Index) Invalidate(platform, username string) error {
+	err := x.rescan(x.ctx, platform, username)
 	x.RefreshVolume()
+	return err
+}
+
+// Removed takes deleted files out of an account's view and reads its posts again, without a scan.
+func (x *Index) Removed(platform, username string, r library.DeleteResult) {
+	x.change(platform, username, username, func(scan *library.Scan) {
+		gone := map[string]bool{}
+		for _, name := range r.Gone {
+			gone[name] = true
+		}
+		scan.Files = slices.DeleteFunc(scan.Files, func(f library.File) bool {
+			if gone[f.Name] {
+				scan.Media.Files--
+				scan.Media.Bytes -= f.Size
+			}
+			return gone[f.Name]
+		})
+		// Previews made after the last scan were never counted.
+		scan.Thumbs.Files = max(0, scan.Thumbs.Files-r.Thumbs.Files)
+		scan.Thumbs.Bytes = max(0, scan.Thumbs.Bytes-r.Thumbs.Bytes)
+	})
+}
+
+// Cleared empties an account's view without a scan.
+func (x *Index) Cleared(platform, username string) {
+	x.change(platform, username, username, func(scan *library.Scan) { *scan = library.Scan{} })
+}
+
+// Renamed moves an account's view without a scan; its folder and its posts already have the new name.
+func (x *Index) Renamed(platform, from, to string) {
+	x.change(platform, from, to, func(*library.Scan) {})
+}
+
+func (x *Index) change(platform, from, to string, edit func(*library.Scan)) {
+	if err := x.tryChange(platform, from, to, edit); err != nil {
+		slog.Warn("Failed to update the gallery, keeping the last known files", "platform", platform, "user", to, "error", err)
+	}
+}
+
+func (x *Index) tryChange(platform, from, to string, edit func(*library.Scan)) error {
+	x.publishing.Lock()
+	s := x.get(platform, from)
+	if s == nil {
+		x.publishing.Unlock()
+		return x.Invalidate(platform, to)
+	}
+	defer x.RefreshVolume()
+	defer x.publishing.Unlock()
+	t, err := library.Open(platform, configured(platform, to), "")
+	if err != nil {
+		return err
+	}
+	scan := s.scan()
+	edit(&scan)
+	ticket := x.tickets.Add(1)
+	if err := x.publishLocked(ticket, t, &scan); err != nil || keyOf(platform, from) == keyOf(platform, to) {
+		return err
+	}
+	old, err := library.Open(platform, from, "")
+	if err != nil {
+		return err
+	}
+	return x.publishLocked(ticket, old, nil)
 }
 
 // RefreshVolume measures the quarantine folder and the free space.
 func (x *Index) RefreshVolume() {
-	x.scanning.Lock()
-	defer x.scanning.Unlock()
-	v := Volume{FreeBytes: library.FreeBytes(), Quarantine: library.QuarantineUsage()}
+	x.measuring.Lock()
+	defer x.measuring.Unlock()
+	if library.CheckDisk() != nil {
+		return
+	}
+	quarantine, err := library.QuarantineUsage(x.ctx)
+	if err != nil {
+		slog.Warn("Failed to measure the quarantine folder", "error", err)
+		return
+	}
+	v := Volume{FreeBytes: library.FreeBytes(), Quarantine: quarantine}
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.volume = v
 }
 
-func (x *Index) refresh(ctx context.Context, platform, username string) {
-	x.scanning.Lock()
-	defer x.scanning.Unlock()
-	if err := x.rescan(ctx, platform, username); err != nil && ctx.Err() == nil {
-		slog.Warn("Failed to refresh the gallery, keeping the last known files", "platform", platform, "user", username, "error", err)
+// configured returns the spelling from the settings, because posts are stored under it.
+func configured(platform, username string) string {
+	for _, acc := range config.GetConfig().Accounts {
+		if keyOf(acc.Platform, acc.Username) == keyOf(platform, username) {
+			return acc.Username
+		}
 	}
+	return username
 }
 
 func (x *Index) rescan(ctx context.Context, platform, username string) error {
-	cfg := config.GetConfig()
-	// The configured spelling wins, because posts are stored under it.
-	for _, acc := range cfg.Accounts {
-		if keyOf(acc.Platform, acc.Username) == keyOf(platform, username) {
-			platform, username = acc.Platform, acc.Username
-		}
-	}
-	t, err := library.Open(platform, username, cfg.ThumbnailsDir)
+	t, err := library.Open(platform, configured(platform, username), config.GetConfig().ThumbnailsDir)
 	if err != nil {
 		return err
 	}
+	ticket := x.tickets.Add(1)
 	scan, err := x.scan(ctx, t)
-	if errors.Is(err, fs.ErrNotExist) {
-		if x.get(platform, username) == nil {
-			return nil
-		}
-		if x.unmounted() {
-			return fmt.Errorf("the media folder looks unmounted: %w", err)
-		}
-		x.set(platform, username, nil)
-		return x.posts.DeleteMediaScan(ctx, platform, username)
+	missing := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !missing {
+		return err
 	}
+	// Checked after the scan, because the disk may vanish during it.
+	if err := library.CheckDisk(); err != nil {
+		return err
+	}
+	x.publishing.Lock()
+	defer x.publishing.Unlock()
+	if missing {
+		return x.publishLocked(ticket, t, nil)
+	}
+	if len(scan.Files) > 0 && !library.MarkerExpected.Load() {
+		if err := x.posts.RecordMediaMarker(context.Background()); err != nil {
+			return err
+		}
+		library.MarkerExpected.Store(true)
+	}
+	return x.publishLocked(ticket, t, &scan)
+}
+
+// publishLocked replaces an account's view and its saved scan. A nil scan means that the account has no folder.
+func (x *Index) publishLocked(ticket uint64, t library.Target, scan *library.Scan) error {
+	ctx, key := context.Background(), keyOf(t.Platform, t.Username)
+	if ticket < x.published[key] {
+		return nil
+	}
+	known := library.Scan{}
+	if scan != nil {
+		known = *scan
+	}
+	s, err := x.build(t, known)
 	if err != nil {
 		return err
 	}
-	sortNewestFirst(scan.Files)
+	if scan == nil {
+		err = x.posts.DeleteMediaScan(ctx, t.Platform, t.Username)
+	} else {
+		err = x.saveScan(ctx, t, known)
+	}
+	if err != nil {
+		slog.Warn("Failed to save a media scan", "platform", t.Platform, "user", t.Username, "error", err)
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.published[key] = ticket
+	if scan == nil && len(s.posts) == 0 {
+		delete(x.snaps, key)
+	} else {
+		x.snaps[key] = s
+	}
+	return nil
+}
+
+func (x *Index) saveScan(ctx context.Context, t library.Target, scan library.Scan) error {
 	data, err := json.Marshal(scan)
 	if err != nil {
 		return err
 	}
-	if err := x.posts.SaveMediaScan(ctx, store.MediaScan{Platform: platform, Username: username, Data: string(data)}); err != nil {
-		slog.Warn("Failed to save a media scan", "platform", platform, "user", username, "error", err)
-	}
-	s, err := x.build(ctx, t, scan)
-	if err != nil {
-		return err
-	}
-	x.set(platform, username, s)
-	return nil
-}
-
-// unmounted reports whether most known account folders are gone at once, which an outage does and a user rarely does.
-func (x *Index) unmounted() bool {
-	x.mu.RLock()
-	known := len(x.snaps)
-	x.mu.RUnlock()
-	return 2*len(library.AllAccounts("")) < known
+	return x.posts.SaveMediaScan(ctx, store.MediaScan{Platform: t.Platform, Username: t.Username, Data: string(data)})
 }

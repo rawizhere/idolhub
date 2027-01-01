@@ -363,13 +363,14 @@ func (a *App) renameAccount(platform, from, toRaw string) (string, int, error) {
 			}
 			return err
 		}
+		a.mediaIndex.Renamed(platform, from, to)
 		return nil
 	})
-	a.mediaIndex.Invalidate(platform, from)
-	a.mediaIndex.Invalidate(platform, to)
 	switch {
 	case errors.Is(err, orchestrator.ErrBusy), errors.Is(err, library.ErrExists):
 		return "", http.StatusConflict, err
+	case errors.Is(err, library.ErrUnavailable):
+		return "", http.StatusServiceUnavailable, err
 	case err != nil:
 		return "", http.StatusInternalServerError, err
 	}
@@ -418,7 +419,8 @@ func (a *App) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			a.orch.SyncTargets()
 			a.orch.ResetSessionBlock(platform, username)
-			a.mediaIndex.Invalidate(platform, username)
+			// The posts are gone and the files stay.
+			a.mediaIndex.Removed(platform, username, library.DeleteResult{})
 		}
 		return err
 	})

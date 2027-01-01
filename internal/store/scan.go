@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
 
@@ -43,4 +44,19 @@ func (s *PostStore) DeleteMediaScan(ctx context.Context, platform, username stri
 		return fmt.Errorf("store: media scan delete: %w", err)
 	}
 	return nil
+}
+
+const mediaMarkerKey = "media_marker_recorded"
+
+// MediaMarkerRecorded reports whether the media disk ever got its marker file.
+func (s *PostStore) MediaMarkerRecorded(ctx context.Context) (bool, error) {
+	_, err := (&SettingsStore{db: s.db}).Get(ctx, mediaMarkerKey)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *PostStore) RecordMediaMarker(ctx context.Context) error {
+	return (&SettingsStore{db: s.db}).Set(ctx, mediaMarkerKey, "1")
 }
