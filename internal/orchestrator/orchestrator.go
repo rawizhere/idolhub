@@ -89,6 +89,7 @@ type Orchestrator struct {
 	posts      *store.PostStore
 	settings   *store.SettingsStore
 	runs       *store.RunStore
+	originals  *store.OriginalStore
 
 	events    *sseHub
 	logEvents chan logEvent
@@ -128,6 +129,7 @@ func New(mediaIndex *gallery.Index, st *store.Store, scrape ScrapeFunc) *Orchest
 		posts:       st.Posts,
 		settings:    st.Settings,
 		runs:        st.Runs,
+		originals:   st.Originals,
 		events:      newSSEHub(),
 		logEvents:   make(chan logEvent, 4096),
 		ctx:         ctx,

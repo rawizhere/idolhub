@@ -17,11 +17,12 @@ const dsnOptions = "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragm
 
 // Store is the SQLite-backed persistence layer.
 type Store struct {
-	DB       *sql.DB
-	Accounts *AccountStore
-	Settings *SettingsStore
-	Posts    *PostStore
-	Runs     *RunStore
+	DB        *sql.DB
+	Accounts  *AccountStore
+	Settings  *SettingsStore
+	Posts     *PostStore
+	Runs      *RunStore
+	Originals *OriginalStore
 }
 
 // Open opens or creates the database at path and applies pending migrations.
@@ -39,11 +40,12 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	return &Store{
-		DB:       db,
-		Accounts: &AccountStore{db: db},
-		Settings: &SettingsStore{db: db},
-		Posts:    &PostStore{db: db},
-		Runs:     &RunStore{db: db},
+		DB:        db,
+		Accounts:  &AccountStore{db: db},
+		Settings:  &SettingsStore{db: db},
+		Posts:     &PostStore{db: db},
+		Runs:      &RunStore{db: db},
+		Originals: &OriginalStore{db: db},
 	}, nil
 }
 

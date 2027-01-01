@@ -171,6 +171,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		OnProgress:    func(pct int) { o.setProgress(t, pct) },
 		ThumbnailsDir: cfg.ThumbnailsDir,
 		Posts:         o.posts,
+		Originals:     o.originals,
 	}
 	if since, err := time.ParseInLocation(time.DateOnly, acc.SinceDate, time.Local); err == nil {
 		opts.Since = since

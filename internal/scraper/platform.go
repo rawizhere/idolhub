@@ -51,13 +51,17 @@ var platforms = []Platform{
 		Name: "tiktok", Label: "TikTok", Short: "TT", Profile: "tiktok.com/@{user}",
 		RequiredCookies: []string{"sessionid"},
 		scrape:          scrapeYTDLP,
-		postURL:         func(u, id string) string { return "https://www.tiktok.com/@" + u + "/video/" + id },
+		postURL:         tiktokVideoURL,
 	},
 	{
 		Name: "youtube", Label: "YouTube", Short: "YT", Profile: "youtube.com/@{user}",
 		scrape:  scrapeYTDLP,
 		postURL: func(_, id string) string { return "https://www.youtube.com/shorts/" + id },
 	},
+}
+
+func tiktokVideoURL(username, id string) string {
+	return "https://www.tiktok.com/@" + username + "/video/" + id
 }
 
 func Platforms() []Platform { return slices.Clone(platforms) }

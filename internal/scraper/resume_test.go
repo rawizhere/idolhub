@@ -240,7 +240,11 @@ func fakeYTDLP(server string, args []string) int {
 	}
 	postLog := ""
 	if i := slices.Index(args, "--print-to-file"); i >= 0 {
-		postLog = args[i+2]
+		// yt-dlp puts this file under --paths too
+		postLog = filepath.Join(value("--paths"), args[i+2])
+		if err := os.MkdirAll(filepath.Dir(postLog), 0o755); err != nil {
+			panic(err)
+		}
 	}
 	appendTo := func(path, line string) {
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
