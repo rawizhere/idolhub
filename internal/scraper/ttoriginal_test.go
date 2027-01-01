@@ -21,7 +21,6 @@ import (
 	"idolhub/internal/store"
 )
 
-// fakeVideo is a media file whose last line is the answer of the fake ffprobe.
 func fakeVideo(v videoInfo) string {
 	type m = map[string]any
 	streams := []m{{"codec_type": "video", "codec_name": v.Codec, "width": v.Width, "height": v.Height, "avg_frame_rate": "30/1",
@@ -38,7 +37,6 @@ var (
 	original = videoInfo{Codec: "hevc", Width: 1080, Height: 1920, Bitrate: 2e6, Duration: 10, Audio: true}
 )
 
-// fakeTikwm answers like tikwm.com. A video without an entry cannot be found.
 type fakeTikwm struct {
 	mu        sync.Mutex
 	videos    map[string]string
@@ -99,12 +97,19 @@ func (f *fakeTikwm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// useFakeTools puts stand-ins for the media tools, and yt-dlp when given, first in PATH.
 func useFakeTools(t *testing.T, ytdlpScript string) {
 	t.Helper()
 	bin := t.TempDir()
 	last := "for last; do :; done\n"
-	tools := map[string]string{"ffprobe": last + `tail -n 1 "$last"`, "ffmpeg": last + `echo fresh > "$last"`, "yt-dlp": ytdlpScript}
+	tools := map[string]string{"ffprobe": last + `tail -n 1 "$last"`, "ffmpeg": last + `case "$*" in
+*ssim*) s=0.98
+	for f; do if [ -f "$f" ]; then
+		grep -q damaged "$f" && exit 1
+		grep -q another-clip "$f" && s=0.21
+	fi; done
+	echo "n:1 Y:$s All:$s (9.1)";;
+*) echo fresh > "$last";;
+esac`, "yt-dlp": ytdlpScript}
 	for name, script := range tools {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
 			t.Fatal(err)
@@ -162,7 +167,10 @@ func TestMigrateTikTokOriginals(t *testing.T) {
 		{"more pixels", fakeVideo(oldCopy), fakeVideo(original), store.OriginalSaved, true},
 		{"our own re-encode", with(oldCopy, func(v *videoInfo) { v.Width, v.Height, v.Bitrate = 1080, 1920, 9e6 }), fakeVideo(original), store.OriginalSaved, true},
 		{"fewer pixels", with(oldCopy, func(v *videoInfo) { v.Width, v.Height = 2160, 3840 }), fakeVideo(original), store.OriginalNotBetter, false},
-		{"already the original", fakeVideo(original), fakeVideo(original), store.OriginalSaved, false},
+		{"already the original", fakeVideo(original), fakeVideo(original), store.OriginalNotBetter, false},
+		{"another clip", fakeVideo(oldCopy), with(original, func(v *videoInfo) { v.Encoder = "another-clip" }), store.OriginalFailed, false},
+		{"damaged", fakeVideo(oldCopy), with(original, func(v *videoInfo) { v.Encoder = "damaged" }), store.OriginalFailed, false},
+		{"upscaled mush", fakeVideo(oldCopy), with(original, func(v *videoInfo) { v.Bitrate = 1e5 }), store.OriginalNotBetter, false},
 		{"sound lost", fakeVideo(oldCopy), silent, store.OriginalFailed, false},
 		{"silent on both sides", with(oldCopy, func(v *videoInfo) { v.Audio = false }), silent, store.OriginalSaved, true},
 		{"cut short", fakeVideo(oldCopy), with(original, func(v *videoInfo) { v.Duration = 9 }), store.OriginalFailed, false},
@@ -215,7 +223,7 @@ func TestMigrateTikTokOriginals(t *testing.T) {
 	if got := dirNames(t, filepath.Dir(path(0))); !slices.Equal(got, names) {
 		t.Errorf("files = %v, want %v", got, names)
 	}
-	if left, _ := filepath.Glob("downloads/tiktok/u/.original-*"); len(left) > 0 {
+	if left, _ := filepath.Glob("downloads/tiktok/u/.idolhub-original-*"); len(left) > 0 {
 		t.Errorf("temporary folders left: %v", left)
 	}
 	if refreshed != 1 {
@@ -225,7 +233,6 @@ func TestMigrateTikTokOriginals(t *testing.T) {
 		t.Errorf("submitted %q, want %q", tikwm.submitted[0], want)
 	}
 
-	// only the failed ones are tried again, and not forever
 	failed := 0
 	for _, c := range cases {
 		if c.state == store.OriginalFailed {
@@ -248,7 +255,7 @@ func TestMigrateTikTokOriginalsStops(t *testing.T) {
 		submitted       int
 	}{
 		{"before the reserve is used", "499", true, 1},
-		{"at the limit", "0", true, tikwmTries},
+		{"at the limit", "0", true, 1},
 		{"when nothing works", "9000", false, tikwmGiveUp},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -286,14 +293,52 @@ func TestMigrateTikTokOriginalsKeepsAChangedFile(t *testing.T) {
 	if got := read(t, path); got != "from a sync" {
 		t.Errorf("file = %q", got)
 	}
-	if got, _ := st.Originals.Get(t.Context(), testID(1)); got.State != "" {
-		t.Errorf("state = %q", got.State)
+	if got, _ := st.Originals.Get(t.Context(), testID(1)); got.State != store.OriginalPending {
+		t.Errorf("state = %q, want another try at the next start", got.State)
+	}
+}
+
+func TestMigrateTikTokOriginalsFinishesAfterACrash(t *testing.T) {
+	t.Chdir(t.TempDir())
+	useFakeTools(t, "exit 1")
+	files := filepath.Join("downloads", "tiktok", "u")
+	before, after := filepath.Join(files, ttCanonicalName(testID(1), "mp4")), filepath.Join(files, ttCanonicalName(testID(2), "mp4"))
+	write(t, before, fakeVideo(oldCopy))
+	write(t, after, fakeVideo(original))
+	preview := filepath.Join(files, "thumbnails", ttCanonicalName(testID(2), "jpg"))
+	write(t, preview, "stale")
+	newFakeTikwm(t, map[string]string{testID(1): fakeVideo(original), testID(2): fakeVideo(original)})
+	st := openTestStore(t)
+	for n := 1; n <= 2; n++ {
+		if err := st.Originals.Set(t.Context(), testID(n), store.OriginalPending); err != nil {
+			t.Fatal(err)
+		}
+	}
+	MigrateTikTokOriginals(t.Context(), st.Originals, "", runNow, func(string, string) {})
+	if read(t, before) != fakeVideo(original) || read(t, after) != fakeVideo(original) {
+		t.Error("an interrupted replacement was not finished")
+	}
+	if got := read(t, preview); got != "fresh\n" {
+		t.Errorf("preview = %q", got)
+	}
+	for n := 1; n <= 2; n++ {
+		if got, _ := st.Originals.Get(t.Context(), testID(n)); got.State != store.OriginalSaved {
+			t.Errorf("state %d = %q", n, got.State)
+		}
+	}
+}
+
+func TestParseProbeReadsStreamDurations(t *testing.T) {
+	v, err := parseProbe([]byte(`{"streams": [
+		{"codec_type": "video", "codec_name": "hevc", "width": 720, "height": 1280, "duration": "1.0"},
+		{"codec_type": "audio", "duration": "10.0"}], "format": {"duration": "10.0"}}`))
+	if err != nil || v.Duration != 1 || v.AudioDuration != 10 {
+		t.Errorf("video = %+v, %v", v, err)
 	}
 }
 
 func TestTikTokSyncPrefersOriginals(t *testing.T) {
 	t.Chdir(t.TempDir())
-	// The listing names three videos; a download writes each requested one.
 	useFakeTools(t, `
 case " $* " in *" --simulate "*)
 	log=; prev=; for a; do case "$prev" in video:%\(.*) log=downloads/tiktok/u/$a;; esac; prev=$a; done
@@ -345,7 +390,6 @@ for a; do case "$a" in https://*) echo "$a" >> urls.txt; printf 'video\n%s' '`+s
 func TestVideoCodecMigrationKeepsOriginals(t *testing.T) {
 	t.Chdir(t.TempDir())
 	useFakeTools(t, "exit 1")
-	// the fake ffprobe answers in the format of probeVideoStream
 	hevc := "video\ncodec_name=hevc"
 	paths := make([]string, 2)
 	for i := range paths {

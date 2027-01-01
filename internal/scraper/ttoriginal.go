@@ -15,19 +15,15 @@ import (
 )
 
 const (
-	originalWorkers = 3
-	// originalAttempts is how many starts try a video that tikwm cannot deliver.
+	originalWorkers  = 3
 	originalAttempts = 3
-	// tikwmGiveUp failures in a row mean that the service is down, not that the videos are gone.
-	tikwmGiveUp = 10
+	tikwmGiveUp      = 10
 	// tikwmReserve requests of the daily quota stay for new videos.
-	tikwmReserve = 500
-	// upgradeFreeSpace must stay on the disk after a download.
+	tikwmReserve      = 500
 	upgradeFreeSpace  = 2 << 30
 	upgradesPerReload = 50
 )
 
-// saveTikTokOriginals downloads new videos through tikwm and returns the ids that are left for yt-dlp.
 func saveTikTokOriginals(ctx context.Context, files library.Target, originals *store.OriginalStore, ids []string, onDone func(done int)) []string {
 	if len(ids) == 0 {
 		return nil
@@ -43,22 +39,29 @@ func saveTikTokOriginals(ctx context.Context, files library.Target, originals *s
 	close(jobs)
 	saved := make([]bool, len(ids))
 	var failures, done atomic.Int32
+	var limited atomic.Bool
 	counts := download.Start(ctx, jobs, originalWorkers, func(ctx context.Context, i int) download.Result {
 		defer func() { onDone(int(done.Add(1))) }()
 		id := ids[i]
-		// a record of an earlier copy says nothing about the file that comes now
 		if err := originals.Forget(ctx, id); err != nil {
 			log.Warn("Failed to reset the original state", "video", id, "error", err)
 		}
-		if failures.Load() >= tikwmGiveUp {
+		if limited.Load() || failures.Load() >= tikwmGiveUp {
 			return download.Skipped
 		}
+		if err := originals.Set(ctx, id, store.OriginalPending); err != nil {
+			log.Warn("Failed to record a TikTok original", "video", id, "error", err)
+			return download.Failed
+		}
 		if err := client.saveNew(ctx, files, id); err != nil {
+			if err := originals.Forget(context.WithoutCancel(ctx), id); err != nil {
+				log.Warn("Failed to reset the original state", "video", id, "error", err)
+			}
 			if ctx.Err() != nil {
 				return download.Failed
 			}
 			if errors.Is(err, errTikwmLimit) {
-				failures.Store(tikwmGiveUp)
+				limited.Store(true)
 			} else {
 				failures.Add(1)
 			}
@@ -67,7 +70,6 @@ func saveTikTokOriginals(ctx context.Context, files library.Target, originals *s
 		}
 		failures.Store(0)
 		saved[i] = true
-		// the file is in place, so its record must survive a cancelled sync
 		if err := originals.Set(context.WithoutCancel(ctx), id, store.OriginalSaved); err != nil {
 			log.Warn("Failed to record a TikTok original", "video", id, "error", err)
 		}
@@ -84,18 +86,24 @@ func saveTikTokOriginals(ctx context.Context, files library.Target, originals *s
 	return left
 }
 
-// errStopUpgrade ends the migration until the next start.
 var errStopUpgrade = errors.New("stopped until the next start")
 
 type originalUpgrade struct {
 	client    *tikwm
 	originals *store.OriginalStore
 	guard     library.Guard
+	// retries counts the videos that the next start tries again.
+	retries int
+}
+
+type upgradeJob struct {
+	name, id string
+	known    store.Original
 }
 
 // MigrateTikTokOriginals replaces archived TikTok videos with their original uploads where those are better. It remembers every checked video, so it continues after a restart. onChanged runs after files of an account changed.
 func MigrateTikTokOriginals(ctx context.Context, originals *store.OriginalStore, thumbsDir string, guard library.Guard, onChanged func(platform, username string)) {
-	u := originalUpgrade{client: newTikwm(), originals: originals, guard: guard}
+	u := &originalUpgrade{client: newTikwm(), originals: originals, guard: guard}
 	defer u.client.close()
 	for _, t := range library.Accounts("tiktok", thumbsDir) {
 		if err := u.account(ctx, t, func() { onChanged(t.Platform, t.Username) }); err != nil {
@@ -105,24 +113,31 @@ func MigrateTikTokOriginals(ctx context.Context, originals *store.OriginalStore,
 			return
 		}
 	}
+	if err := library.CheckDisk(); err != nil {
+		slog.Warn("TikTok original migration stopped", "error", err)
+		return
+	}
+	if u.retries > 0 {
+		slog.Info("TikTok original migration tries the remaining videos again at the next start", "videos", u.retries)
+		return
+	}
 	slog.Info("TikTok original migration finished")
 }
 
-func (u originalUpgrade) account(ctx context.Context, t library.Target, onChanged func()) error {
+func (u *originalUpgrade) account(ctx context.Context, t library.Target, onChanged func()) error {
 	log := slog.With("user", t.Username, "platform", t.Platform)
-	type job struct{ name, id string }
-	var jobs []job
+	var jobs []upgradeJob
 	for _, name := range t.Names() {
 		id, ext, ok := library.VideoID(t.Platform, name)
 		if !ok || ext != "mp4" {
 			continue
 		}
-		state, err := u.originals.Get(ctx, id)
+		known, err := u.originals.Get(ctx, id)
 		if err != nil {
 			return err
 		}
-		if state.State == "" || state.State == store.OriginalFailed && state.Attempts < originalAttempts {
-			jobs = append(jobs, job{name, id})
+		if known.State == "" || known.State == store.OriginalPending || known.State == store.OriginalFailed && known.Attempts < originalAttempts {
+			jobs = append(jobs, upgradeJob{name, id, known})
 		}
 	}
 	if len(jobs) == 0 {
@@ -130,23 +145,22 @@ func (u originalUpgrade) account(ctx context.Context, t library.Target, onChange
 	}
 	log.Info("Upgrading TikTok videos to originals", "files", len(jobs))
 
-	upgraded, kept, failed, failures, unseen := 0, 0, 0, 0, 0
+	upgraded, kept, failedTotal, consecutiveFailures, pendingRefresh := 0, 0, 0, 0, 0
 	var grown int64
 	defer func() {
-		if unseen > 0 {
+		if pendingRefresh > 0 {
 			onChanged()
 		}
-		log.Info("TikTok original migration finished for account", "upgraded", upgraded, "kept", kept, "failed", failed, "grown_bytes", grown)
+		log.Info("TikTok original migration finished for account", "upgraded", upgraded, "kept", kept, "failed", failedTotal, "grown_bytes", grown)
 	}()
 	for i, j := range jobs {
-		growth, state, err := u.video(ctx, t, j.name, j.id)
+		growth, state, err := u.video(ctx, t, j)
 		if ctx.Err() != nil && state != store.OriginalSaved {
 			return ctx.Err()
 		}
 		if errors.Is(err, errStopUpgrade) || errors.Is(err, errTikwmLimit) || errors.Is(err, library.ErrUnavailable) {
 			return err
 		}
-		// the user deleted it or a sync changed it, which says nothing about tikwm
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, library.ErrChanged) {
 			if err := library.CheckDisk(); err != nil {
 				return err
@@ -156,37 +170,50 @@ func (u originalUpgrade) account(ctx context.Context, t library.Target, onChange
 		progress := fmt.Sprintf("%d/%d", i+1, len(jobs))
 		switch {
 		case err != nil:
-			failed++
-			failures++
+			failedTotal++
+			consecutiveFailures++
 			log.Warn("Kept the old TikTok video, no usable original", "file", j.name, "progress", progress, "error", err)
 			if errors.Is(err, errOriginalMissing) {
-				if err := u.originals.Set(ctx, j.id, store.OriginalFailed); err != nil {
+				if err := u.record(ctx, t, j, store.OriginalFailed); err != nil {
 					return err
 				}
 			}
-			if failures >= tikwmGiveUp {
-				return fmt.Errorf("%w: %d failures in a row", errStopUpgrade, failures)
+			if !errors.Is(err, errOriginalMissing) || j.known.Attempts+1 < originalAttempts {
+				u.retries++
+			}
+			if consecutiveFailures >= tikwmGiveUp {
+				return fmt.Errorf("%w: %d failures in a row", errStopUpgrade, consecutiveFailures)
 			}
 			continue
 		case state == store.OriginalSaved:
 			upgraded++
-			unseen++
+			pendingRefresh++
 			grown += growth
 			log.Info("Upgraded a TikTok video to the original", "file", j.name, "progress", progress, "grown_bytes", growth)
 		default:
 			kept++
 		}
-		failures = 0
-		if unseen >= upgradesPerReload {
+		consecutiveFailures = 0
+		if pendingRefresh >= upgradesPerReload {
 			onChanged()
-			unseen = 0
+			pendingRefresh = 0
 		}
 	}
 	return nil
 }
 
-// video upgrades one file and records the outcome. The old file stays untouched unless the new one is whole, the same video and better.
-func (u originalUpgrade) video(ctx context.Context, t library.Target, name, id string) (growth int64, state store.OriginalState, err error) {
+// record saves an outcome unless a sync has stored the video again since the job was made.
+func (u *originalUpgrade) record(ctx context.Context, t library.Target, j upgradeJob, state store.OriginalState) error {
+	return u.guard(t.Platform, t.Username, func() error {
+		if now, err := u.originals.Get(ctx, j.id); err != nil || now != j.known {
+			return err
+		}
+		return u.originals.Set(ctx, j.id, state)
+	})
+}
+
+func (u *originalUpgrade) video(ctx context.Context, t library.Target, j upgradeJob) (growth int64, state store.OriginalState, err error) {
+	name, id := j.name, j.id
 	if left := u.client.remaining.Load(); left >= 0 && left < tikwmReserve {
 		return 0, "", fmt.Errorf("%w: %d requests left", errTikwmLimit, left)
 	}
@@ -202,9 +229,21 @@ func (u originalUpgrade) video(ctx context.Context, t library.Target, name, id s
 	if err != nil {
 		return 0, "", err
 	}
-	// a crash after the rename leaves the original in place without a record
-	if file.Size > 0 && file.Size == examined.Size() {
-		return 0, store.OriginalNotBetter, u.originals.Set(ctx, id, store.OriginalSaved)
+	finish := func() {
+		if err := t.RefreshThumbnail(name); err != nil {
+			slog.Warn("Failed to refresh a preview", "user", t.Username, "platform", t.Platform, "file", name, "error", err)
+		}
+		if err := u.originals.Set(context.WithoutCancel(ctx), id, store.OriginalSaved); err != nil {
+			slog.Warn("Failed to record a TikTok original", "user", t.Username, "platform", t.Platform, "file", name, "error", err)
+		}
+	}
+	replacedBeforeCrash := j.known.State == store.OriginalPending && file.Size > 0 && file.Size == examined.Size()
+	if replacedBeforeCrash {
+		err := u.guard(t.Platform, t.Username, func() error {
+			finish()
+			return nil
+		})
+		return 0, store.OriginalSaved, err
 	}
 	if free := library.FreeBytes(); free > 0 && free-file.Size < upgradeFreeSpace {
 		return 0, "", fmt.Errorf("%w: the disk is almost full", errStopUpgrade)
@@ -218,26 +257,31 @@ func (u originalUpgrade) video(ctx context.Context, t library.Target, name, id s
 	if err != nil {
 		return 0, "", err
 	}
-	if reason := sameVideo(old, info); reason != "" {
+	if reason := videoMismatch(old, info); reason != "" {
 		return 0, "", fmt.Errorf("%w: %s", errOriginalMissing, reason)
 	}
 	if !betterVideo(old, info) {
-		return 0, store.OriginalNotBetter, u.originals.Set(ctx, id, store.OriginalNotBetter)
+		return 0, store.OriginalNotBetter, u.record(ctx, t, j, store.OriginalNotBetter)
+	}
+	similarity, err := compareContent(ctx, t.Path(name), path)
+	if err != nil {
+		return 0, "", fmt.Errorf("%w: %w", errOriginalMissing, err)
+	}
+	if similarity < minSimilarity {
+		return 0, "", fmt.Errorf("%w: it shows something else, similarity %.2f", errOriginalMissing, similarity)
 	}
 	fetched, err := os.Stat(path)
 	if err != nil {
 		return 0, "", err
 	}
 	err = u.guard(t.Platform, t.Username, func() error {
+		if err := u.originals.Set(ctx, id, store.OriginalPending); err != nil {
+			return err
+		}
 		if err := t.Replace(path, name, examined); err != nil {
 			return err
 		}
-		if err := t.RefreshThumbnail(name); err != nil {
-			slog.Warn("Failed to refresh a preview", "user", t.Username, "platform", t.Platform, "file", name, "error", err)
-		}
-		if err := u.originals.Set(context.WithoutCancel(ctx), id, store.OriginalSaved); err != nil {
-			slog.Warn("Failed to record a TikTok original", "user", t.Username, "platform", t.Platform, "file", name, "error", err)
-		}
+		finish()
 		return nil
 	})
 	if err != nil {

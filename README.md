@@ -85,7 +85,7 @@ TikTok's web page only offers compressed versions of a video. For each new video
 
 Originals are often H.265 and up to 4K, and IdolHub keeps them as they are. Safari plays H.265. Chrome and Firefox play it only if the system or the graphics card supports it.
 
-To replace the videos you already have, back up `configs` and `downloads`, set `TIKTOK_UPGRADE=1` and restart. IdolHub replaces a file only when the original is complete, matches the old video and has better quality. It continues after a restart and does not check finished videos again. Remove the variable when the log says `TikTok original migration finished`.
+To replace the videos you already have, back up `configs` and `downloads`, set `TIKTOK_UPGRADE=1` and restart. IdolHub replaces a file only when the original is complete, matches the old video and has better quality. It continues after a restart and does not check finished videos again. Videos that failed are tried again at the next two starts. Remove the variable when the log says `TikTok original migration finished`.
 
 ## Data
 

@@ -17,12 +17,11 @@ const dsnOptions = "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragm
 
 // Store is the SQLite-backed persistence layer.
 type Store struct {
-	DB       *sql.DB
-	Accounts *AccountStore
-	Settings *SettingsStore
-	Posts    *PostStore
-	Runs     *RunStore
-	// Originals remembers the TikTok videos whose original upload was looked up.
+	DB        *sql.DB
+	Accounts  *AccountStore
+	Settings  *SettingsStore
+	Posts     *PostStore
+	Runs      *RunStore
 	Originals *OriginalStore
 }
 

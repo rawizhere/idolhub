@@ -179,7 +179,6 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		}
 	}
 
-	// A TikTok sync only lists the new videos first: their originals come from tikwm, and yt-dlp downloads the rest.
 	listing := cmd
 	if t.SaveText {
 		// yt-dlp resolves this name inside Paths
@@ -202,7 +201,6 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		cmd = listing
 	}
 
-	// Snapshot existing filenames before yt-dlp downloads so only its videos are probed; originals keep their codec.
 	before := make(map[string]bool)
 	for _, name := range files.Names() {
 		before[name] = true
@@ -259,7 +257,6 @@ func runYTDLP(ctx context.Context, cmd *ytdlp.Command, urls ...string) (*ytdlp.R
 	return cmd.SetExecutable(ytExecutable).Run(ctx, urls...)
 }
 
-// ytdlpError logs why a run failed. It returns nil when yt-dlp only stopped early or skipped unavailable videos.
 func ytdlpError(t Target, result *ytdlp.Result, runErr error) error {
 	log := slog.With("platform", t.Platform, "user", t.Username)
 	switch {
@@ -281,7 +278,6 @@ func ytdlpError(t Target, result *ytdlp.Result, runErr error) error {
 	return fmt.Errorf("yt-dlp exited with code %d: %s", result.ExitCode, reason)
 }
 
-// listedVideos reads the TikTok video ids that a listing run printed, one per line.
 func listedVideos(stdout string) []string {
 	var ids []string
 	for line := range strings.Lines(stdout) {

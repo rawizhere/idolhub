@@ -359,7 +359,6 @@ func main() {
 		}
 		background.Go(func() { library.MigrateThumbnails(thumbsDir, guard) })
 		background.Go(func() { scraper.MigrateVideoCodecs(migCtx, st.Originals, thumbsDir, guard) })
-		// opt-in: it sends the link of every archived video to tikwm.com and needs more disk space
 		if os.Getenv("TIKTOK_UPGRADE") == "1" {
 			background.Go(func() {
 				scraper.MigrateTikTokOriginals(migCtx, st.Originals, thumbsDir, guard, func(platform, username string) {

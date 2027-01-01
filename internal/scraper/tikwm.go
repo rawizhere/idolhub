@@ -24,10 +24,8 @@ import (
 )
 
 var (
-	// errOriginalMissing means tikwm answered but has no usable file for this video.
 	errOriginalMissing = errors.New("no original")
-	// errTikwmLimit means the request quota of this host is used up.
-	errTikwmLimit = errors.New("tikwm request limit reached")
+	errTikwmLimit      = errors.New("tikwm request limit reached")
 )
 
 var (
@@ -43,7 +41,6 @@ const (
 	tikwmReady = 2
 )
 
-// tikwm finds the original uploads of TikTok videos. It gets only the public link of a video, never cookies.
 type tikwm struct {
 	api, files *http.Client
 	// remaining is the quota left today, -1 while unknown.
@@ -69,7 +66,6 @@ func newTikwm() *tikwm {
 
 func (c *tikwm) close() { c.files.CloseIdleConnections() }
 
-// find asks for the original of a video and waits until its link is ready.
 func (c *tikwm) find(ctx context.Context, username, id string) (tikwmFile, error) {
 	form := url.Values{"url": {tiktokVideoURL(username, id)}, "web": {"1"}}
 	var task struct {
@@ -96,7 +92,7 @@ func (c *tikwm) find(ctx context.Context, username, id string) (tikwmFile, error
 			return tikwmFile{}, fmt.Errorf("%w: tikwm task ended with status %d", errOriginalMissing, result.Status)
 		}
 	}
-	return tikwmFile{}, fmt.Errorf("%w: tikwm task is not ready in time", errOriginalMissing)
+	return tikwmFile{}, errors.New("tikwm task is not ready in time")
 }
 
 func (c *tikwm) call(ctx context.Context, method, path string, form url.Values, out any) error {
@@ -136,7 +132,7 @@ func (c *tikwm) callOnce(ctx context.Context, method, path string, form url.Valu
 		c.remaining.Store(n)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return true, errTikwmLimit
+		return c.remaining.Load() != 0, errTikwmLimit
 	}
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode >= 500, fmt.Errorf("tikwm: %w", download.StatusError(resp.StatusCode))
@@ -152,9 +148,12 @@ func (c *tikwm) callOnce(ctx context.Context, method, path string, form url.Valu
 	if body.Code != 0 {
 		msg := strings.ToLower(body.Msg)
 		if strings.Contains(msg, "limit") {
-			return true, fmt.Errorf("%w: %s", errTikwmLimit, body.Msg)
+			return c.remaining.Load() != 0, fmt.Errorf("%w: %s", errTikwmLimit, body.Msg)
 		}
-		return strings.Contains(msg, "try again"), fmt.Errorf("%w: tikwm: %s", errOriginalMissing, body.Msg)
+		if strings.Contains(msg, "try again") {
+			return true, fmt.Errorf("tikwm: %s", body.Msg)
+		}
+		return false, fmt.Errorf("%w: tikwm: %s", errOriginalMissing, body.Msg)
 	}
 	if err := json.Unmarshal(body.Data, out); err != nil {
 		return false, fmt.Errorf("tikwm: read the answer: %w", err)
@@ -162,7 +161,6 @@ func (c *tikwm) callOnce(ctx context.Context, method, path string, form url.Valu
 	return false, nil
 }
 
-// fetch downloads the file to dir and checks that it is whole.
 func (c *tikwm) fetch(ctx context.Context, file tikwmFile, dir string) (path string, info videoInfo, err error) {
 	path = filepath.Join(dir, "original.mp4")
 	if _, err := download.File(ctx, c.files, file.URL, path, download.FileOpts{Header: http.Header{"User-Agent": {browser.UA}}}); err != nil {
@@ -188,7 +186,6 @@ func (c *tikwm) fetch(ctx context.Context, file tikwmFile, dir string) (path str
 	return path, info, nil
 }
 
-// saveNew downloads a video that the account does not have yet.
 func (c *tikwm) saveNew(ctx context.Context, files library.Target, id string) error {
 	file, err := c.find(ctx, files.Username, id)
 	if err != nil {

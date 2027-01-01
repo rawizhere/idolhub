@@ -11,6 +11,8 @@ import (
 type OriginalState string
 
 const (
+	// OriginalPending: the original is about to take its place, a crash may have come before or after that.
+	OriginalPending OriginalState = "pending"
 	// OriginalSaved: the file on disk is the original.
 	OriginalSaved OriginalState = "saved"
 	// OriginalNotBetter: the file on disk is at least as good as the one offered.

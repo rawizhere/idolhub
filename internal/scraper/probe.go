@@ -21,6 +21,7 @@ type videoInfo struct {
 	Bitrate       float64
 	Duration      float64
 	Audio         bool
+	AudioDuration float64
 }
 
 func probeVideo(ctx context.Context, path string) (videoInfo, error) {
@@ -40,6 +41,7 @@ func parseProbe(raw []byte) (videoInfo, error) {
 			Height      int               `json:"height"`
 			FPS         string            `json:"avg_frame_rate"`
 			Bitrate     string            `json:"bit_rate"`
+			Duration    string            `json:"duration"`
 			Tags        map[string]string `json:"tags"`
 			Disposition struct {
 				Cover int `json:"attached_pic"`
@@ -58,6 +60,7 @@ func parseProbe(raw []byte) (videoInfo, error) {
 		switch {
 		case s.Type == "audio":
 			v.Audio = true
+			v.AudioDuration = max(v.AudioDuration, cmp.Or(number(s.Duration), number(p.Format.Duration)))
 		case s.Type == "video" && s.Disposition.Cover == 0 && v.Codec == "":
 			v.Codec, v.Encoder, v.Width, v.Height = s.Codec, s.Tags["encoder"], s.Width, s.Height
 			num, den, _ := strings.Cut(s.FPS, "/")
@@ -65,9 +68,9 @@ func parseProbe(raw []byte) (videoInfo, error) {
 				v.FPS = number(num) / d
 			}
 			v.Bitrate = cmp.Or(number(s.Bitrate), number(p.Format.Bitrate))
+			v.Duration = cmp.Or(number(s.Duration), number(p.Format.Duration))
 		}
 	}
-	v.Duration = number(p.Format.Duration)
 	if v.Codec == "" || v.Width <= 0 || v.Height <= 0 || v.Duration <= 0 {
 		return v, errors.New("the file has no playable video")
 	}
@@ -79,8 +82,7 @@ func number(s string) float64 {
 	return f
 }
 
-// sameVideo returns why the candidate cannot stand in for the old file, or an empty string.
-func sameVideo(old, candidate videoInfo) string {
+func videoMismatch(old, candidate videoInfo) string {
 	shape := func(v videoInfo) float64 {
 		return float64(min(v.Width, v.Height)) / float64(max(v.Width, v.Height))
 	}
@@ -89,15 +91,16 @@ func sameVideo(old, candidate videoInfo) string {
 		return "it has no sound"
 	case math.Abs(old.Duration-candidate.Duration) > 0.5:
 		return fmt.Sprintf("it lasts %.1f s instead of %.1f s", candidate.Duration, old.Duration)
+	case old.AudioDuration-candidate.AudioDuration > 0.5:
+		return fmt.Sprintf("its sound lasts %.1f s instead of %.1f s", candidate.AudioDuration, old.AudioDuration)
 	case math.Abs(shape(old)-shape(candidate)) > 0.02:
 		return "it has another aspect ratio"
 	}
 	return ""
 }
 
-// betterVideo reports whether the candidate clearly has more picture quality than the old file of the same video.
 func betterVideo(old, candidate videoInfo) bool {
-	if candidate.FPS < old.FPS*0.95 {
+	if candidate.FPS < old.FPS*0.95 || h264Bitrate(candidate) < h264Bitrate(old)*minBitrateShare {
 		return false
 	}
 	before, after := float64(old.Width*old.Height), float64(candidate.Width*candidate.Height)
@@ -111,15 +114,45 @@ func betterVideo(old, candidate videoInfo) bool {
 	if reencoded(old) != reencoded(candidate) {
 		return reencoded(old)
 	}
-	return weightedBitrate(candidate) > weightedBitrate(old)*1.1
+	return h264Bitrate(candidate) > h264Bitrate(old)*1.1
 }
 
 func reencoded(v videoInfo) bool { return strings.Contains(v.Encoder, "libx264") }
 
-// weightedBitrate makes codecs comparable: HEVC needs about two thirds of the H.264 bitrate.
-func weightedBitrate(v videoInfo) float64 {
+const (
+	hevcBitrateGain = 1.5
+	// minBitrateShare: real originals had at least 0.48 of the bitrate of our re-encoded copies.
+	minBitrateShare = 0.25
+	// minSimilarity: copies of one video scored 0.70 and more, different videos of one account 0.29 and less.
+	minSimilarity = 0.5
+)
+
+// compareContent decodes both files to the end and returns the average SSIM of their frames, two per second.
+func compareContent(ctx context.Context, old, candidate string) (float64, error) {
+	const frames = "fps=2,scale=240:240,format=gray"
+	out, err := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", old, "-i", candidate,
+		"-filter_complex", "[0:v:0]"+frames+"[a];[1:v:0]"+frames+"[b];[a][b]ssim=stats_file=-:shortest=1[v]",
+		"-map", "[v]", "-map", "1:a?", "-f", "null", "-").Output()
+	if err != nil {
+		return 0, fmt.Errorf("decode the videos: %w", err)
+	}
+	sum, count := 0.0, 0
+	for line := range strings.Lines(string(out)) {
+		if _, score, ok := strings.Cut(line, "All:"); ok {
+			score, _, _ = strings.Cut(score, " ")
+			sum += number(score)
+			count++
+		}
+	}
+	if count == 0 {
+		return 0, errors.New("the videos have no frames to compare")
+	}
+	return sum / float64(count), nil
+}
+
+func h264Bitrate(v videoInfo) float64 {
 	if incompatibleCodec(v.Codec) {
-		return v.Bitrate * 1.5
+		return v.Bitrate * hevcBitrateGain
 	}
 	return v.Bitrate
 }

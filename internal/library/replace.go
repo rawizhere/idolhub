@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const tempDirPrefix = ".original-"
+const tempDirPrefix = ".idolhub-original-"
 
 // ErrChanged means the file is not the one that was examined before.
 var ErrChanged = errors.New("the file changed meanwhile")

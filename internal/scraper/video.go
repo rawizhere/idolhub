@@ -165,9 +165,12 @@ func MigrateVideoCodecs(ctx context.Context, originals *store.OriginalStore, thu
 	failed := 0
 	for i, j := range jobs {
 		progress := fmt.Sprintf("%d/%d", i+1, len(jobs))
+		keep := false
 		err := guard(j.target.Platform, j.target.Username, func() error {
 			if id, _, ok := library.VideoID(j.target.Platform, j.name); ok {
-				if known, err := originals.Get(ctx, id); err != nil || known.State == store.OriginalSaved {
+				known, err := originals.Get(ctx, id)
+				keep = known.State == store.OriginalSaved || known.State == store.OriginalPending
+				if err != nil || keep {
 					return err
 				}
 			}
@@ -181,7 +184,7 @@ func MigrateVideoCodecs(ctx context.Context, originals *store.OriginalStore, thu
 		if err != nil {
 			failed++
 			slog.Warn("Failed to transcode video", "user", j.target.Username, "platform", j.target.Platform, "file", j.name, "progress", progress, "error", err)
-		} else {
+		} else if !keep {
 			slog.Info("Transcoded video to H.264", "user", j.target.Username, "platform", j.target.Platform, "file", j.name, "progress", progress)
 		}
 	}
