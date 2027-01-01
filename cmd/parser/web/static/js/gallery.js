@@ -122,7 +122,7 @@ function showNotice(text, action, label) {
 }
 
 function showNothingDownloaded() {
-  if (activeTarget()?.auth_error) showNotice("Nothing downloaded for this target yet. The platform rejected the saved session.", "fix-cookies", "Fix cookies");
+  if (activeTarget()?.auth_error) showNotice("Nothing downloaded for this target yet. It has no working session.", "fix-cookies", "Fix cookies");
   else showNotice("Nothing downloaded for this target yet.", "sync-active", "Sync now");
 }
 

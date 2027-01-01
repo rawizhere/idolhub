@@ -51,14 +51,23 @@ type Options struct {
 	Since time.Time
 	// MaxPosts caps the number of posts taken; the orchestrator only sets it when there is no watermark.
 	MaxPosts int
+	// Resume continues an interrupted sync; OnPage reports each new place to continue from.
+	Resume Progress
+	OnPage func(Progress)
 }
+
+// lateBy is how far behind the watermark a sync still looks: a post can show up in the feed after its own timestamp.
+const lateBy = 10 * time.Minute
 
 // cutoff is the date before which a scrape stops: the later of the watermark and the account's Since bound.
 func (o Options) cutoff() time.Time {
-	if o.Since.After(o.LastSync) {
+	if o.LastSync.IsZero() {
 		return o.Since
 	}
-	return o.LastSync
+	if last := o.LastSync.Add(-lateBy); last.After(o.Since) {
+		return last
+	}
+	return o.Since
 }
 
 func openFiles(t Target, opts Options) (library.Target, error) {

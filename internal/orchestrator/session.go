@@ -66,6 +66,11 @@ func (o *Orchestrator) ResetSessionBlock(platform, username string) {
 	defer o.unlockAndPersist()
 	delete(o.blockUntil, key)
 	o.saveBlocksLocked()
+	for _, t := range o.targets {
+		if sessionKey(t.Platform, t.Username) == key {
+			t.AuthError = false
+		}
+	}
 }
 
 func hintSessionRefresh(log *slog.Logger, err error) {

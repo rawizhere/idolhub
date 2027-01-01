@@ -61,8 +61,17 @@ export async function syncAll() {
   }
 }
 
+async function syncPlatform(platform) {
+  const targets = state.cachedProgress.filter(t => t.platform === platform && !t.paused);
+  const results = await Promise.allSettled(targets.map(t => startSyncApi(t.username, false, platform)));
+  const failed = results.find(r => r.status === "rejected");
+  if (failed) toastSyncError(failed.reason, () => syncPlatform(platform));
+  else toast(`Sync started for ${platformLabel(platform)}`, "success", 2500);
+}
+
 onClick({
   "sync-all": () => syncAll(),
+  "sync-platform": (el) => syncPlatform(el.dataset.platform),
   "retry-search": () => renderGlobalSearchResults(state.query),
   "retry-overview": () => renderOverviewDashboard()
 });
@@ -172,11 +181,44 @@ function sessionPills() {
     const h = cookieHealth(p) || { tone: "muted", text: "Loading…" };
     const authErrors = state.cachedProgress.filter(t => t.platform === p && t.auth_error).length;
     const tone = authErrors ? "bad" : h.tone;
-    const text = authErrors ? `${authErrors} target${authErrors > 1 ? "s" : ""} rejected — refresh cookies` : h.text;
+    const text = authErrors ? `${authErrors} target${authErrors > 1 ? "s" : ""} without a session, update cookies` : h.text;
     const label = tone === "ok" ? platformLabel(p) : `${platformLabel(p)} · ${text}`;
     return `<button data-action="fix-cookies" data-platform="${p}" title="${escapeHtml(text)}" class="text-xs font-semibold px-2.5 py-1 rounded-full border cursor-pointer hover:brightness-110 ${tones[tone]}">${escapeHtml(label)}</button>`;
   }).join("");
   return `<div class="flex items-center gap-2 flex-wrap"><span class="text-xs font-semibold text-slate-500 dark:text-zinc-400">Sessions</span>${pills}</div>`;
+}
+
+// stalePlatforms lists the platforms where no target finished a sync for a day; a daily round may run a few hours late.
+export function stalePlatforms(targets, intervalHours, now = Date.now()) {
+  const limit = Math.max(24, intervalHours + 6) * 3600000;
+  return platforms.flatMap(({ name }) => {
+    const used = targets.filter(t => t.platform === name && !t.paused);
+    const failed = used.find(t => t.auth_error) || used.find(t => t.error);
+    const last = Math.max(0, ...used.map(t => new Date(t.last_success).getTime() || 0));
+    if (!used.length || now - last < limit || (!failed && last === 0)) return [];
+    return [{ name, last, auth: Boolean(failed?.auth_error), username: failed?.username || "", reason: failed?.error || "", syncing: used.some(t => t.status === "running" || t.status === "queued") }];
+  });
+}
+
+function staleNotices() {
+  return stalePlatforms(state.cachedProgress, state.autoSyncInterval).map(s => {
+    const label = escapeHtml(platformLabel(s.name));
+    const since = s.last ? `has not synced since ${escapeHtml(new Date(s.last).toLocaleString())}` : "has never synced";
+    const reason = s.reason || (s.auth ? "The platform rejected the saved session." : (state.autoSyncInterval > 0 ? "No sync has finished since then." : "Auto-sync is off."));
+    const button = s.syncing
+      ? '<button class="btn btn-secondary" disabled>Syncing…</button>'
+      : s.auth
+        ? `<button data-action="fix-cookies" data-platform="${s.name}" data-username="${escapeHtml(s.username)}" class="btn btn-primary">Update cookies</button>`
+        : `<button data-action="sync-platform" data-platform="${s.name}" class="btn btn-primary">Sync now</button>`;
+    return `
+      <div role="status" class="card px-4 py-3 flex items-center justify-between gap-4 flex-wrap text-sm">
+        <div class="min-w-0">
+          <p class="font-semibold text-rose-600 dark:text-rose-400">${label} ${since}</p>
+          <p class="text-xs text-slate-500 dark:text-zinc-400 break-words">${escapeHtml(reason)}</p>
+        </div>
+        ${button}
+      </div>`;
+  }).join("");
 }
 
 let lastRecentSig = "";
@@ -258,7 +300,7 @@ export function renderOverviewDashboard() {
         </td>
         <td class="px-5 py-3 whitespace-nowrap">
           ${statusBadge(t)}
-          ${t.auth_error ? `<button data-action="fix-cookies" data-username="${u}" data-platform="${p}" class="ml-2 text-xs text-rose-500 font-bold hover:underline cursor-pointer">Cookies rejected — fix</button>` : ""}
+          ${t.auth_error ? `<button data-action="fix-cookies" data-username="${u}" data-platform="${p}" class="ml-2 text-xs text-rose-500 font-bold hover:underline cursor-pointer">Fix cookies</button>` : ""}
         </td>
         <td class="px-5 py-3 whitespace-nowrap text-xs text-slate-500 dark:text-zinc-400 font-mono">${timeAgo(t.updated_at) || "Never"}</td>
         <td class="px-5 py-3 whitespace-nowrap text-xs font-mono font-bold">
@@ -274,6 +316,7 @@ export function renderOverviewDashboard() {
   const stat = (value, label) => `<span><span class="text-xl font-semibold font-mono text-slate-900 dark:text-zinc-100">${value}</span> <span class="text-slate-500 dark:text-zinc-400">${label}</span></span>`;
 
   container.innerHTML = `
+    ${staleNotices()}
     <section aria-label="Library status" class="card px-4 py-3 flex items-center justify-between gap-4 flex-wrap text-sm">
       <div class="flex items-baseline gap-x-7 gap-y-1 flex-wrap">
         ${stat(state.cachedProgress.length, "targets")}

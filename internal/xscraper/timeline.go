@@ -3,6 +3,7 @@ package xscraper
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 )
@@ -19,17 +20,25 @@ func parseTimeline(body []byte) ([]*Tweet, string, error) {
 	}
 
 	instructions := resp.Data.User.Result.Timeline.Timeline.Instructions
-	if len(instructions) == 0 {
+	if instructions == nil {
 		instructions = resp.Data.User.Result.TimelineV2.Timeline.Instructions
+	}
+
+	if instructions == nil {
+		return nil, "", errors.New("x.com answered without a timeline")
 	}
 
 	var tweets []*Tweet
 	cursor := ""
+	hasEntries := false
 	for _, instruction := range instructions {
 		for _, e := range instruction.Entries {
 			if e.Content.CursorType == "Bottom" {
 				cursor = e.Content.Value
 				continue
+			}
+			if e.Content.CursorType == "" {
+				hasEntries = true
 			}
 			if tw := e.Content.ItemContent.TweetResults.Result.parse(); tw != nil {
 				tweets = append(tweets, tw)
@@ -40,11 +49,16 @@ func parseTimeline(body []byte) ([]*Tweet, string, error) {
 				}
 			}
 		}
+		hasEntries = hasEntries || len(instruction.ModuleItems) > 0
 		for _, it := range instruction.ModuleItems {
 			if tw := it.Item.ItemContent.TweetResults.Result.parse(); tw != nil {
 				tweets = append(tweets, tw)
 			}
 		}
+	}
+	if !hasEntries {
+		// X keeps sending a cursor after the last post
+		cursor = ""
 	}
 	return tweets, cursor, nil
 }

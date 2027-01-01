@@ -55,7 +55,7 @@ func lookupTwitter(ctx context.Context, sess Session, username string) (Profile,
 
 func checkTwitter(ctx context.Context, sess Session) (string, error) {
 	if sess.Cookies == "" {
-		return "", errors.New("no x.com cookies saved")
+		return "", fmt.Errorf("%w: no x.com cookies saved", ErrNoSession)
 	}
 	s, err := xscraper.New(sess.Cookies)
 	if err != nil {
@@ -78,17 +78,14 @@ func lookupInstagramProfile(ctx context.Context, sess Session, username string) 
 
 func checkInstagram(ctx context.Context, sess Session) (string, error) {
 	if sess.SidecarURL != "" {
-		st, err := igbrowser.New(sess.SidecarURL).Status(ctx)
+		st, err := sidecarSession(ctx, igbrowser.New(sess.SidecarURL), sess.Cookies)
 		if err != nil {
-			return "", fmt.Errorf("sidecar unreachable: %w", err)
-		}
-		if st.Session != "ok" {
-			return "", fmt.Errorf("%w: sidecar session is %s", ErrAuthExpired, st.Session)
+			return "", err
 		}
 		return "user id " + st.DsUserID, nil
 	}
 	if sess.Cookies == "" {
-		return "", errors.New("no instagram.com cookies saved")
+		return "", fmt.Errorf("%w: no instagram.com cookies saved", ErrNoSession)
 	}
 	c, err := getIGClient(sess.Cookies)
 	if err != nil {
@@ -105,13 +102,15 @@ func checkInstagram(ctx context.Context, sess Session) (string, error) {
 func instagramFetcher(ctx context.Context, sess Session) (igFetcher, error) {
 	if sess.SidecarURL != "" {
 		bc := newIGBrowserClient(sess.SidecarURL)
-		if err := bc.OwnID(ctx); err != nil {
+		st, err := sidecarSession(ctx, bc.sc, sess.Cookies)
+		if err != nil {
 			return nil, err
 		}
+		bc.ownID = st.DsUserID
 		return bc, nil
 	}
 	if sess.Cookies == "" {
-		return nil, errors.New("instagram session is not configured")
+		return nil, fmt.Errorf("%w: paste an instagram.com cookie export in settings", ErrNoSession)
 	}
 	c, err := getIGClient(sess.Cookies)
 	if err != nil {

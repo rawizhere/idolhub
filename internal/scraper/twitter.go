@@ -23,6 +23,7 @@ type twitterItem struct {
 	File    string
 	TweetID string
 	Kind    string
+	page    *feedPage
 }
 
 func snowflakeToTime(tweetIDStr string) (time.Time, error) {
@@ -33,6 +34,16 @@ func snowflakeToTime(tweetIDStr string) (time.Time, error) {
 	const epoch int64 = 1288834974657
 	return time.UnixMilli((tweetID >> 22) + epoch).UTC(), nil
 }
+
+type tweetSource interface {
+	GetTweets(ctx context.Context, screenName, cursor string, max int) <-chan *xscraper.TweetResult
+	GetMediaTweets(ctx context.Context, screenName, cursor string, max int) <-chan *xscraper.TweetResult
+}
+
+var (
+	newTweetSource = func(cookies string) (tweetSource, error) { return xscraper.New(cookies) }
+	twitterJitter  = 2 * time.Second
+)
 
 // twitterTimelineMax caps tweets read per sync.
 const twitterTimelineMax = 20000
@@ -48,7 +59,7 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 	log.Info("Scraping Twitter target user", "save_text", saveText, "skip_retweets", t.SkipRetweets, "filters", t.Filters, "download_photos", t.DownloadPhotos, "download_videos", t.DownloadVideos, "last_sync", lastSync)
 
 	if opts.Session.Cookies == "" {
-		err := fmt.Errorf("twitter session is not configured: paste an x.com cookie export in settings")
+		err := fmt.Errorf("%w: paste an x.com cookie export in settings", ErrNoSession)
 		log.Error("Scraper aborted", "error", err)
 		return err
 	}
@@ -59,7 +70,7 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 		return err
 	}
 
-	s, err := xscraper.New(opts.Session.Cookies)
+	s, err := newTweetSource(opts.Session.Cookies)
 	if err != nil {
 		return fmt.Errorf("failed to init twitter client: %w", err)
 	}
@@ -71,17 +82,20 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 	transport.ResponseHeaderTimeout = 45 * time.Second
 	client := &http.Client{Transport: transport, Timeout: 20 * time.Minute}
 	defer client.CloseIdleConnections()
+	pages := &feedPages{report: opts.OnPage}
 	pool := download.Start(ctx, jobs, numWorkers, func(ctx context.Context, item twitterItem) download.Result {
-		return downloadTwitterMedia(ctx, item, files, client)
+		res := downloadTwitterMedia(ctx, item, files, client)
+		pages.finish(item.page, res != download.Failed)
+		return res
 	})
 
 	tlCtx, cancelTimeline := context.WithCancel(ctx)
 	defer cancelTimeline()
 	var ch <-chan *xscraper.TweetResult
 	if saveText {
-		ch = s.GetTweets(tlCtx, username, twitterTimelineMax)
+		ch = s.GetTweets(tlCtx, username, opts.Resume.Cursor, twitterTimelineMax)
 	} else {
-		ch = s.GetMediaTweets(tlCtx, username, twitterTimelineMax)
+		ch = s.GetMediaTweets(tlCtx, username, opts.Resume.Cursor, twitterTimelineMax)
 	}
 	received := 0
 	// stopTimeline cancels the fetch and drains the channel so its goroutine can exit.
@@ -102,10 +116,17 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 	queued := make(map[string]string)
 	postsSaved := 0
 	saveErrors := 0
-	taken := 0
+	taken := opts.Resume.Taken
 	consecutiveOld := 0
+	page := pages.begin()
+	nextCursor := ""
 
 	for result := range ch {
+		if nextCursor != "" {
+			pages.end(page, Progress{Cursor: nextCursor, Taken: taken})
+			page = pages.begin()
+		}
+		nextCursor = result.Next
 		if result.Error != nil {
 			err := result.Error
 			// a cancelled or partial timeline is never a success: the caller would advance the watermark past unseen tweets
@@ -157,6 +178,8 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 				queued[item.URL] = file
 			}
 			if !seen && t.wants(item.Kind != "photo") {
+				item.page = page
+				pages.add(page)
 				select {
 				case jobs <- item:
 				case <-ctx.Done():
@@ -180,14 +203,11 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 			}); err != nil {
 				log.Warn("Failed to save tweet to store", "tweet_id", tw.ID, "error", err)
 				saveErrors++
+				pages.fail(page)
 			} else {
 				postsSaved++
 			}
 		}
-	}
-
-	if received >= twitterTimelineMax {
-		log.Warn("Twitter timeline hit the per-sync tweet cap; older tweets were not fetched", "cap", twitterTimelineMax)
 	}
 
 	close(jobs)
@@ -198,6 +218,11 @@ func scrapeTwitter(ctx context.Context, t Target, opts Options) error {
 	}
 	if counts.Failed > 0 || saveErrors > 0 {
 		return fmt.Errorf("twitter: %d media downloads failed, %d posts failed to save; keeping watermark for retry", counts.Failed, saveErrors)
+	}
+
+	if received >= twitterTimelineMax && nextCursor != "" {
+		pages.end(page, Progress{Cursor: nextCursor, Taken: taken})
+		return fmt.Errorf("twitter: read %d tweets, the limit for one sync; the next sync continues from here", received)
 	}
 
 	log.Info("Twitter sync completed successfully", "downloaded", counts.Downloaded, "skipped_existing", counts.Skipped, "posts_saved", postsSaved)
@@ -259,7 +284,7 @@ func downloadTwitterMedia(ctx context.Context, item twitterItem, files library.T
 	log.Info("Starting Twitter media download")
 	downloaded, err := download.File(ctx, client, item.URL, files.Path(item.File), download.FileOpts{
 		Header: http.Header{"User-Agent": []string{browser.UA}},
-		Jitter: 2 * time.Second,
+		Jitter: twitterJitter,
 	})
 	if err != nil {
 		log.Warn("Failed to download media", "error", err)
