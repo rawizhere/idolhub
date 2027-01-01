@@ -1,8 +1,9 @@
 import { state } from "./state.js";
 import { onClick } from "./actions.js";
-import { toast, escapeHtml, withLoading, openDialog, closeDialog, confirmDialog, formatBytes, platformBadgeClass } from "./utils.js";
+import { toast, toastError, escapeHtml, withLoading, openDialog, closeDialog, confirmDialog, formatBytes, platformBadgeClass } from "./utils.js";
 import { fetchConfig, postConfig, startSyncApi, fetchIgSession, checkSession, listAccounts, fetchStorage, clearQuarantine, importAccounts } from "./api.js";
 import { loadProgress } from "./sse.js";
+import { goTarget } from "./nav.js";
 import { cookieHealth } from "./overview.js";
 import { platforms } from "./platforms.js";
 import { syncScaleButtons, syncThemeButtons } from "./theme-toggle.js";
@@ -159,7 +160,7 @@ async function loadStorage() {
       </tr>`).join("") || `<tr><td colspan="4" class="py-3 text-slate-400">No targets.</td></tr>`;
     $("btn-clear-quarantine").disabled = !st.quarantine.files;
   } catch (err) {
-    $("storage-summary").innerHTML = `<p class="text-xs text-rose-500 col-span-full">${escapeHtml(err.message)}</p>`;
+    $("storage-summary").innerHTML = `<p class="text-xs text-rose-500 col-span-full">Could not measure the storage: ${escapeHtml(err.message)} <button type="button" data-action="retry-storage" class="btn-link">Retry</button></p>`;
   }
 }
 
@@ -172,7 +173,7 @@ async function doClearQuarantine(btn) {
       toast("Quarantine cleared", "success");
       loadStorage();
     } catch (err) {
-      toast(err.message, "error");
+      toastError(`Could not clear the quarantine: ${err.message}`, "Retry", () => doClearQuarantine(btn));
     }
   });
 }
@@ -303,7 +304,7 @@ export async function loadConfig() {
     fillForm(data);
     syncFooter();
   } catch (err) {
-    toast(`Failed to load settings: ${err.message}`, "error");
+    toastError(`Could not load the settings: ${err.message}`, "Retry", loadConfig);
   }
 }
 
@@ -343,15 +344,39 @@ async function saveSettings(e) {
       await loadConfig();
       loadProgress();
     } catch (err) {
-      toast(`Failed to save settings: ${err.message}`, "error");
+      toastError(`Could not save the settings: ${err.message}`, "Retry", () => form.requestSubmit());
     }
   });
   // withLoading restores the pre-click disabled state; recompute it from the saved form
   syncFooter();
 }
 
-async function fullResyncAll() {
-  const ok = await confirmDialog({
+// fixCookies opens the settings that hold the rejected session: the account's own ones, or the shared ones.
+export async function fixCookies(platform, username) {
+  let accounts = [];
+  try {
+    if (username) accounts = await listAccounts();
+  } catch (err) {
+    toastError(`Could not look up the session: ${err.message}`, "Retry", () => fixCookies(platform, username));
+    return;
+  }
+  if (!accounts.some(a => a.platform === platform && a.username === username && a.cookies)) {
+    openSettings(platform);
+    return;
+  }
+  if (!(await closeSettings())) return;
+  await goTarget(username, platform, { view: "settings" });
+  $("ts-cookies").focus();
+}
+
+// toastSyncError offers new cookies when the session was rejected, otherwise another try.
+export function toastSyncError(err, retry) {
+  if (err.platform) toastError(`Sync did not start: ${err.message}`, "Fix cookies", () => fixCookies(err.platform, err.username));
+  else toastError(`Sync did not start: ${err.message}`, "Retry", retry);
+}
+
+async function fullResyncAll(confirmed = false) {
+  const ok = confirmed || await confirmDialog({
     title: "Force Full Resync of All Targets",
     message: "Every configured target is rescanned from the beginning of its feed. Existing files are preserved.",
     confirmText: "Start Full Resync",
@@ -362,7 +387,7 @@ async function fullResyncAll() {
     await startSyncApi("all", true);
     toast("Full resync started for all targets.", "success", 2500);
   } catch (err) {
-    toast(`Failed to start full resync: ${err.message}`, "error");
+    toastSyncError(err, () => fullResyncAll(true));
   }
 }
 
@@ -380,7 +405,8 @@ onClick({
     if (customInterval) $("auto-sync-interval").focus();
   },
   "clear-quarantine": doClearQuarantine,
-  "full-resync-all": fullResyncAll
+  "full-resync-all": () => fullResyncAll(),
+  "retry-storage": loadStorage
 });
 
 const form = $("settings-form");
@@ -412,14 +438,21 @@ $("settings-tabs").addEventListener("keydown", (e) => {
 });
 $("import-file").addEventListener("change", (e) => { if (e.target.files[0]) doImport(e.target.files[0]); });
 
-// Esc, the backdrop and the close button all arrive as "cancel"; hold it while edits are unsaved
-dialog().addEventListener("cancel", async (e) => {
-  if (!isDirty()) return;
-  e.preventDefault();
-  const ok = await confirmDialog({ title: "Discard unsaved settings?", message: "Your changes have not been saved.", confirmText: "Discard", cancelText: "Keep editing", tone: "danger" });
-  if (ok) {
+// closeSettings resolves to false when the user keeps editing.
+async function closeSettings() {
+  const ok = !dialog().open || !isDirty() || await confirmDialog({ title: "Discard unsaved settings?", message: "Your changes have not been saved.", confirmText: "Discard", cancelText: "Keep editing", tone: "danger" });
+  if (!ok) return false;
+  if (isDirty()) {
     fillForm(loaded);
     syncFooter();
-    closeDialog("settings-dialog");
   }
+  closeDialog("settings-dialog");
+  return true;
+}
+
+// Esc, the backdrop and the close button all arrive as "cancel"; hold it while edits are unsaved
+dialog().addEventListener("cancel", (e) => {
+  if (!isDirty()) return;
+  e.preventDefault();
+  closeSettings();
 });

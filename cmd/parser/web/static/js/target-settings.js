@@ -1,6 +1,6 @@
-import { state, findTarget } from "./state.js";
+import { state, findTarget, targetKey } from "./state.js";
 import { onClick } from "./actions.js";
-import { toast, escapeHtml, confirmDialog, withLoading, timeAgo, formatDuration, debounce } from "./utils.js";
+import { toast, toastError, escapeHtml, confirmDialog, withLoading, timeAgo, formatDuration, debounce } from "./utils.js";
 import { listAccounts, patchAccount, fetchRuns, fetchFilterPreview, checkSession } from "./api.js";
 import { chipLists, renderChips } from "./accounts.js";
 import { loadProgress } from "./sse.js";
@@ -149,24 +149,22 @@ export function renderPauseState() {
 export async function renderTargetSettings() {
   const t = state.target;
   if (!t) return;
-  try {
-    const [accounts, runs] = await Promise.all([listAccounts(), fetchRuns(t.platform, t.username)]);
-    account = accounts.find(a => a.platform === t.platform && a.username.toLowerCase() === t.username.toLowerCase()) || null;
-    if (!account) return;
-    fillForm(account);
-    baseline = JSON.stringify(readForm());
-    showPlatformFields($("target-settings"), [account.platform]);
-    $("ts-username").value = account.username;
-    $("ts-rename-btn").disabled = true;
-    $("ts-rename-error").classList.add("hidden");
-    renderSession();
-    renderPauseState();
-    renderRuns(runs);
-    syncSaveBar();
-    refreshPreview();
-  } catch (err) {
-    toast(`Failed to load target settings: ${err.message}`, "error");
-  }
+  account = null;
+  const [accounts, runs] = await Promise.all([listAccounts(), fetchRuns(t.platform, t.username)]);
+  if (state.target !== t) return;
+  account = accounts.find(a => a.platform === t.platform && a.username.toLowerCase() === t.username.toLowerCase()) || null;
+  if (!account) throw new Error("the target is not configured any more");
+  fillForm(account);
+  baseline = JSON.stringify(readForm());
+  showPlatformFields($("target-settings"), [account.platform]);
+  $("ts-username").value = account.username;
+  $("ts-rename-btn").disabled = true;
+  $("ts-rename-error").classList.add("hidden");
+  renderSession();
+  renderPauseState();
+  renderRuns(runs);
+  syncSaveBar();
+  refreshPreview();
 }
 
 // confirmLeave asks before navigation drops unsaved edits; it resolves true when leaving is fine.
@@ -186,8 +184,20 @@ export async function confirmLeave() {
   return ok;
 }
 
+const isOpen = (acc) => !!account && targetKey(account) === targetKey(acc);
+
+// patchOpen saves a change; it returns false if another target was opened meanwhile, whose form must stay as it is.
+async function patchOpen(acc, patch) {
+  const updated = await patchAccount(acc.platform, acc.username, patch);
+  if (!isOpen(acc)) return false;
+  account = updated;
+  return true;
+}
+
 async function save(e) {
   e.preventDefault();
+  if (!account) return;
+  const acc = account;
   const values = readForm();
   if (Object.keys(validate(values)).length) return;
   const before = JSON.parse(baseline);
@@ -197,33 +207,41 @@ async function save(e) {
   }
   await withLoading($("ts-save"), async () => {
     try {
-      account = await patchAccount(account.platform, account.username, patch);
-      fillForm(account);
-      baseline = JSON.stringify(readForm());
-      syncSaveBar();
+      if (await patchOpen(acc, patch)) {
+        fillForm(account);
+        baseline = JSON.stringify(readForm());
+        syncSaveBar();
+      }
       const rescan = CONTENT_FIELDS.some(k => k in patch);
       toast(rescan ? "Saved. The next sync re-scans the whole feed so older posts match the new settings." : "Saved.", "success", rescan ? 6000 : 2500);
       loadProgress();
     } catch (err) {
-      toast(`Failed to save: ${err.message}`, "error");
+      toastError(`Could not save the settings of @${acc.username}: ${err.message}`, "Retry", () => {
+        if (isOpen(acc) && isDirty()) form().requestSubmit();
+        else toast("Those edits were discarded when you left the settings.", "info");
+      });
     }
   });
   // withLoading restores the pre-click disabled state; recompute it from the saved form
   syncSaveBar();
 }
 
-async function togglePause() {
+function togglePause() {
   const t = state.target && findTarget(state.target.username, state.target.platform);
   if (!t) return;
   document.querySelectorAll("[popover]:popover-open").forEach(p => p.hidePopover());
+  setPaused(t, !t.paused);
+}
+
+async function setPaused(t, paused) {
   try {
-    await patchAccount(t.platform, t.username, { paused: !t.paused });
-    t.paused = !t.paused;
+    await patchAccount(t.platform, t.username, { paused });
+    t.paused = paused;
     renderPauseState();
-    toast(t.paused ? `Paused auto-sync for @${t.username}` : `Resumed auto-sync for @${t.username}`, "info", 2000);
+    toast(paused ? `Paused auto-sync for @${t.username}` : `Resumed auto-sync for @${t.username}`, "info", 2000);
     loadProgress();
   } catch (err) {
-    toast(`Failed: ${err.message}`, "error");
+    toastError(`Could not ${paused ? "pause" : "resume"} auto-sync for @${t.username}: ${err.message}`, "Retry", () => setPaused(t, paused));
   }
 }
 
@@ -265,8 +283,7 @@ async function saveCookies(btn) {
   }
   await withLoading(btn, async () => {
     try {
-      account = await patchAccount(account.platform, account.username, { cookies: raw });
-      renderSession();
+      if (await patchOpen(account, { cookies: raw })) renderSession();
       toast("Own session saved for this target.", "success");
     } catch (err) {
       $("ts-cookies-result").className = "text-xs font-mono text-rose-600 dark:text-rose-400";
@@ -282,12 +299,15 @@ async function removeCookies() {
     confirmText: "Remove",
     tone: "danger"
   });
-  if (!ok) return;
+  if (ok) await dropCookies(account);
+}
+
+async function dropCookies(acc) {
   try {
-    account = await patchAccount(account.platform, account.username, { cookies: "" });
-    renderSession();
+    if (await patchOpen(acc, { cookies: "" })) renderSession();
+    toast(`@${acc.username} uses the shared session now.`, "success");
   } catch (err) {
-    toast(`Failed: ${err.message}`, "error");
+    toastError(`Could not remove the session of @${acc.username}: ${err.message}`, "Retry", () => dropCookies(acc));
   }
 }
 

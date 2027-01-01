@@ -4,7 +4,7 @@ import { updateAutoUpdateStatus, updateGlobalSyncBadge, renderOverviewDashboard 
 import { renderDashboardSidebar, updateDashboardDetails, updateTargetCard } from "./sidebar.js";
 import { updateTerminal, appendTerminalLine } from "./dock.js";
 import { refreshMeta, renderGallery } from "./gallery.js";
-import { toast } from "./utils.js";
+import { toastError } from "./utils.js";
 
 let routeApplied = false;
 let onFirstLoad = null;
@@ -128,6 +128,6 @@ export async function loadProgress() {
     }
     updateTerminal();
   } catch (err) {
-    toast(`Failed to load progress: ${err.message}`, "error");
+    toastError(`Could not load the targets: ${err.message}`, "Retry", loadProgress);
   }
 }

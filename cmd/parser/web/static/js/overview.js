@@ -2,7 +2,8 @@ import { state } from "./state.js";
 import { onClick } from "./actions.js";
 import { toast, escapeHtml, platformBadgeClass, safeUrl, timeAgo } from "./utils.js";
 import { startSyncApi, fetchGlobalSearch, fetchRecent } from "./api.js";
-import { initVideoHoverPreviews } from "./gallery.js";
+import { initVideoHoverPreviews, openOverviewSlide } from "./gallery.js";
+import { toastSyncError } from "./settings.js";
 import { platforms, platformLabel } from "./platforms.js";
 
 let searchAbort = null;
@@ -51,24 +52,29 @@ export function updateGlobalSyncBadge() {
   badge.classList.toggle("border-[#ff9900]/30", running > 0);
 }
 
-async function syncAll() {
+export async function syncAll() {
   try {
     await startSyncApi("all");
     toast("Sync started for all targets.", "success", 2500);
   } catch (err) {
-    toast(`Failed to trigger sync: ${err.message}`, "error");
+    toastSyncError(err, syncAll);
   }
 }
 
-async function syncPlatform({ dataset: { platform } }) {
+async function syncPlatform(platform) {
   const targets = state.cachedProgress.filter(t => t.platform === platform && !t.paused);
   const results = await Promise.allSettled(targets.map(t => startSyncApi(t.username, false, platform)));
   const failed = results.find(r => r.status === "rejected");
-  if (failed) toast(`Failed to start sync: ${failed.reason.message}`, "error");
+  if (failed) toastSyncError(failed.reason, () => syncPlatform(platform));
   else toast(`Sync started for ${platformLabel(platform)}`, "success", 2500);
 }
 
-onClick({ "sync-all": syncAll, "sync-platform": syncPlatform });
+onClick({
+  "sync-all": () => syncAll(),
+  "sync-platform": (el) => syncPlatform(el.dataset.platform),
+  "retry-search": () => renderGlobalSearchResults(state.query),
+  "retry-overview": () => renderOverviewDashboard()
+});
 
 const PLATFORM_DOTS = { instagram: "bg-pink-400", twitter: "bg-sky-400", tiktok: "bg-zinc-200", youtube: "bg-red-400" };
 
@@ -81,7 +87,7 @@ function mediaCard(f, { showCaption = true } = {}) {
   return `
     <div class="group relative flex flex-col overflow-hidden rounded-xl border border-slate-200 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 shadow-xs hover:border-[#ff9900]/50 transition-colors">
       <a class="gallery-item pswp-item block w-full relative aspect-square overflow-hidden bg-slate-100 dark:bg-zinc-950 video-preview-tile" href="${fileUrl}" title="${escapeHtml(f.filename)}"
-         data-filename="${escapeHtml(f.filename)}" data-date="${escapeHtml(f.date)}" data-caption="${escapeHtml(f.caption)}"
+         data-account="${escapeHtml(`${f.platform}/${f.username}`)}" data-filename="${escapeHtml(f.filename)}" data-date="${escapeHtml(f.date)}" data-caption="${escapeHtml(f.caption)}"
          ${isVideo ? `data-pswp-type="video" data-video-src="${fileUrl}"` : ""}>
         <img src="${thumbUrl}" alt="${escapeHtml(f.filename)}" loading="lazy" decoding="async" class="w-full h-full object-cover group-hover:scale-103 transition-transform duration-200 block"/>
         ${isVideo ? `<span class="absolute ${captioned ? "bottom-2" : "top-2"} right-2 z-20 w-6 h-6 rounded-full bg-black/65 text-white flex items-center justify-center" aria-label="Video"><svg viewBox="0 0 24 24" fill="currentColor" class="w-3 h-3"><path d="M8 5v14l11-7z"></path></svg></span>` : ""}
@@ -118,6 +124,7 @@ export async function renderGlobalSearchResults(query) {
           <p class="text-xs max-w-sm">${q.length < 2 ? "Type at least two characters." : "No file names, dates, captions or hashtags matched across your targets."}</p>
           <button data-action="clear-search" class="btn-link mt-2">Clear search</button>
         </div>`;
+      openOverviewSlide();
       return;
     }
     const total = data.total_files || files.length;
@@ -135,9 +142,10 @@ export async function renderGlobalSearchResults(query) {
         </div>
       </div>`;
     initVideoHoverPreviews(container);
+    openOverviewSlide();
   } catch (err) {
     if (err.name === "AbortError") return;
-    container.innerHTML = `<div class="py-12 text-center text-xs font-semibold text-rose-500">Search failed: ${escapeHtml(err.message)}</div>`;
+    container.innerHTML = `<div class="py-12 text-center text-xs font-semibold text-rose-500">Search failed: ${escapeHtml(err.message)} <button data-action="retry-search" class="btn-link ml-1">Retry</button></div>`;
   }
 }
 
@@ -188,7 +196,7 @@ export function stalePlatforms(targets, intervalHours, now = Date.now()) {
     const failed = used.find(t => t.auth_error) || used.find(t => t.error);
     const last = Math.max(0, ...used.map(t => new Date(t.last_success).getTime() || 0));
     if (!used.length || now - last < limit || (!failed && last === 0)) return [];
-    return [{ name, last, auth: Boolean(failed?.auth_error), reason: failed?.error || "", syncing: used.some(t => t.status === "running" || t.status === "queued") }];
+    return [{ name, last, auth: Boolean(failed?.auth_error), username: failed?.username || "", reason: failed?.error || "", syncing: used.some(t => t.status === "running" || t.status === "queued") }];
   });
 }
 
@@ -200,7 +208,7 @@ function staleNotices() {
     const button = s.syncing
       ? '<button class="btn btn-secondary" disabled>Syncing…</button>'
       : s.auth
-        ? `<button data-action="fix-cookies" data-platform="${s.name}" class="btn btn-primary">Update cookies</button>`
+        ? `<button data-action="fix-cookies" data-platform="${s.name}" data-username="${escapeHtml(s.username)}" class="btn btn-primary">Update cookies</button>`
         : `<button data-action="sync-platform" data-platform="${s.name}" class="btn btn-primary">Sync now</button>`;
     return `
       <div role="status" class="card px-4 py-3 flex items-center justify-between gap-4 flex-wrap text-sm">
@@ -229,6 +237,7 @@ async function loadRecentStrip() {
     if (!files.length) {
       lastRecentSig = sig;
       section?.classList.add("hidden");
+      openOverviewSlide();
       return;
     }
     lastRecentSig = sig;
@@ -237,8 +246,9 @@ async function loadRecentStrip() {
     const cols = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
     [...grid.children].slice(cols * 2).forEach(el => el.remove());
     initVideoHoverPreviews(grid);
+    openOverviewSlide();
   } catch (err) {
-    if (err.name !== "AbortError") document.getElementById("recent-section")?.classList.add("hidden");
+    if (err.name !== "AbortError") grid.innerHTML = `<p class="col-span-full text-xs text-rose-500">Could not load recent files: ${escapeHtml(err.message)} <button data-action="retry-overview" class="btn-link ml-1">Retry</button></p>`;
   }
 }
 
@@ -290,7 +300,7 @@ export function renderOverviewDashboard() {
         </td>
         <td class="px-5 py-3 whitespace-nowrap">
           ${statusBadge(t)}
-          ${t.auth_error ? `<button data-action="fix-cookies" data-platform="${p}" class="ml-2 text-xs text-rose-500 font-bold hover:underline cursor-pointer">Fix cookies</button>` : ""}
+          ${t.auth_error ? `<button data-action="fix-cookies" data-username="${u}" data-platform="${p}" class="ml-2 text-xs text-rose-500 font-bold hover:underline cursor-pointer">Fix cookies</button>` : ""}
         </td>
         <td class="px-5 py-3 whitespace-nowrap text-xs text-slate-500 dark:text-zinc-400 font-mono">${timeAgo(t.updated_at) || "Never"}</td>
         <td class="px-5 py-3 whitespace-nowrap text-xs font-mono font-bold">

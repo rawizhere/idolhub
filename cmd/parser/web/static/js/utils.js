@@ -72,9 +72,22 @@ export function formatDuration(ms) {
   return `${Math.floor(min / 60)}h ${min % 60}m`;
 }
 
-export function toast(message, type = "info", timeout = 3500) {
+// An open modal makes the rest of the page inert, so toasts move into it to stay visible and clickable.
+function hostToasts() {
   const container = document.getElementById("toast-container");
+  const host = [...document.querySelectorAll("dialog[open]")].at(-1) || document.body;
+  if (container && container.parentElement !== host) host.append(container);
+  return container;
+}
+document.addEventListener("close", hostToasts, true);
+
+// toastError keeps a failure on screen longer and offers the button that solves it.
+export const toastError = (message, label, run) => toast(message, "error", 15000, { label, run });
+
+export function toast(message, type = "info", timeout = 3500, action = null) {
+  const container = hostToasts();
   if (!container) return;
+  if (action) [...container.children].find(t => t.dataset.message === message)?.remove();
   const svgPaths = {
     success: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
     error: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
@@ -92,16 +105,19 @@ export function toast(message, type = "info", timeout = 3500) {
   el.innerHTML = `
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4 ${t.iconColor} mt-0.5 flex-shrink-0">${svgPaths[type] || svgPaths.info}</svg>
     <span class="flex-1 leading-relaxed">${escapeHtml(message)}</span>
-    <button class="text-slate-400 hover:text-slate-600 dark:hover:text-white cursor-pointer flex-shrink-0 -mt-0.5" aria-label="Dismiss">
+    ${action ? `<button data-toast-action class="font-bold underline whitespace-nowrap cursor-pointer">${escapeHtml(action.label)}</button>` : ""}
+    <button data-toast-close class="text-slate-400 hover:text-slate-600 dark:hover:text-white cursor-pointer flex-shrink-0 -mt-0.5" aria-label="Dismiss">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="w-3.5 h-3.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
     </button>`;
+  el.dataset.message = message;
   container.appendChild(el);
   requestAnimationFrame(() => el.classList.remove("translate-y-2", "opacity-0"));
   const close = () => {
     el.classList.add("translate-y-2", "opacity-0");
     setTimeout(() => el.remove(), 200);
   };
-  el.querySelector("button").addEventListener("click", close);
+  el.querySelector("[data-toast-close]").addEventListener("click", close);
+  el.querySelector("[data-toast-action]")?.addEventListener("click", () => { close(); action.run(); });
   setTimeout(close, timeout);
 }
 
@@ -151,7 +167,12 @@ const CONFIRM_ICONS = {
   primary: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>'
 };
 
-export function confirmDialog({ title = "Confirm", message = "", confirmText = "Confirm", cancelText = "Cancel", tone = "danger" } = {}) {
+let confirming = false;
+
+// confirmDialog resolves to null when another confirmation is open, because one click must not answer both.
+export async function confirmDialog({ title = "Confirm", message = "", confirmText = "Confirm", cancelText = "Cancel", tone = "danger" } = {}) {
+  if (confirming) return null;
+  confirming = true;
   const d = document.getElementById("confirm-dialog");
   const slot = (name) => d.querySelector(`[data-slot="${name}"]`);
   slot("title").textContent = title;
@@ -168,7 +189,10 @@ export function confirmDialog({ title = "Confirm", message = "", confirmText = "
   // destructive actions default to Cancel so a stray Enter is harmless
   (tone === "danger" ? slot("cancel") : confirmBtn).focus();
   return new Promise((resolve) => {
-    d.addEventListener("close", () => resolve(d.returnValue === "confirm"), { once: true });
+    d.addEventListener("close", () => {
+      confirming = false;
+      resolve(d.returnValue === "confirm");
+    }, { once: true });
   });
 }
 

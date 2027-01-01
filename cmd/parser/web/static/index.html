@@ -342,7 +342,8 @@
 
         <div class="flex-col items-center justify-center py-20 gap-3 text-slate-500 dark:text-zinc-400 text-xs font-medium hidden" id="gallery-empty">
           <svg class="w-10 h-10 opacity-30" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><line x1="1" x2="23" y1="1" y2="23"></line><path d="M21 21H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3m3-3h6l2 3h4a2 2 0 0 1 2 2v9.34m-7.72-2.06a2 2 0 0 1-2.812-2.832"></path></svg>
-          <p id="gallery-empty-text">Nothing downloaded for this target yet</p>
+          <p id="gallery-empty-text" class="max-w-md text-center break-words" role="status"></p>
+          <button type="button" id="gallery-empty-action" class="btn btn-primary"></button>
         </div>
       </div>
     </div>
@@ -353,7 +354,7 @@
 
 <div id="selection-bar" class="hidden fixed bottom-14 left-1/2 -translate-x-1/2 z-[70] items-center gap-2 bg-zinc-900 text-zinc-100 border border-zinc-700 rounded-xl shadow-2xl px-3 py-2 text-xs max-w-[calc(100vw-1.5rem)] overflow-x-auto">
   <span class="font-bold whitespace-nowrap"><span id="selection-count">0</span> selected</span>
-  <button class="btn-link whitespace-nowrap" data-action="select-all">Select loaded</button>
+  <button class="btn-link whitespace-nowrap" data-action="select-all">Select all</button>
   <span class="w-px h-4 bg-zinc-700"></span>
   <button class="btn btn-primary py-1" data-action="download-selected">
     <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
