@@ -4,14 +4,10 @@ templ externalIcon() {
 	<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-2.5 h-2.5"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
 }
 
-// loadMore is the infinite-scroll sentinel; gallery.js observes [data-next-url] and swaps it for the next page.
+// loadMore tells gallery.js where the next page is.
 templ loadMore(nextURL string) {
 	if nextURL != "" {
-		<div data-next-url={ nextURL } class="load-more col-span-full w-full flex items-center justify-center gap-3 py-6">
-			<div class="animate-spin rounded-full h-5 w-5 border-2 border-slate-200 dark:border-zinc-800 border-t-[#ff9900]"></div>
-			<span class="hidden text-xs font-semibold text-rose-500" role="alert"></span>
-			<button type="button" data-action="load-more" class="text-xs font-semibold text-[#ff9900] hover:underline cursor-pointer">Load more</button>
-		</div>
+		<div data-next-url={ nextURL }></div>
 	}
 }
 
@@ -73,13 +69,13 @@ templ GalleryPostCard(post GalleryPostData) {
 					href={ templ.SafeURL(post.SourceURL) }
 					target="_blank"
 					rel="noopener noreferrer"
-					class="text-xs font-medium text-[#ff9900] hover:text-[#e68a00] font-mono bg-slate-100 dark:bg-zinc-950 hover:bg-[#ff9900]/10 px-2 py-0.5 rounded border border-slate-200 dark:border-zinc-800/50 transition-all flex items-center gap-1"
+					class="tap text-xs font-medium text-brand font-mono bg-slate-100 dark:bg-zinc-950 hover:bg-[#ff9900]/10 px-2 py-0.5 rounded border border-slate-200 dark:border-zinc-800/50 transition-all flex items-center gap-1"
 				>
 					#{ post.TweetIDSuffix }
 					@externalIcon()
 				</a>
 			} else if post.TweetIDSuffix != "" {
-				<span class="text-xs font-mono text-slate-400 dark:text-zinc-500">#{ post.TweetIDSuffix }</span>
+				<span class="text-xs font-mono text-slate-600 dark:text-zinc-400">#{ post.TweetIDSuffix }</span>
 			}
 		</div>
 		if post.CleanText != "" {

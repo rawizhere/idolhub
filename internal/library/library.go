@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"syscall"
 )
@@ -161,24 +160,28 @@ type File struct {
 }
 
 func (t Target) Names() []string {
-	var out []string
-	for _, e := range t.entries() {
-		out = append(out, e.Name())
-	}
-	return out
+	names, _ := t.listNames()
+	return names
 }
 
-func (t Target) entries() []fs.DirEntry {
-	if t.checkDirs(Root, false) != nil {
-		return nil
+func (t Target) listNames() ([]string, error) {
+	if err := t.checkDirs(Root, false); err != nil {
+		return nil, err
 	}
 	entries, err := os.ReadDir(t.Dir())
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool { return !e.Type().IsRegular() || !VisibleName(e.Name()) })
+	var out []string
+	for _, e := range entries {
+		if e.Type().IsRegular() && VisibleName(e.Name()) {
+			out = append(out, e.Name())
+		}
+	}
+	return out, nil
 }
 
+// Clear deletes everything of the account except batches that an undo already claimed.
 func (t Target) Clear() error {
 	if err := CheckDisk(); err != nil {
 		return err
@@ -186,8 +189,18 @@ func (t Target) Clear() error {
 	if err := t.checkDirs(Root, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := os.RemoveAll(t.Dir()); err != nil {
+	entries, err := os.ReadDir(t.Dir())
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
+	}
+	for _, e := range entries {
+		remove := os.RemoveAll
+		if e.Name() == trashDir && e.IsDir() {
+			remove = clearTrash
+		}
+		if err := remove(t.Path(e.Name())); err != nil {
+			return err
+		}
 	}
 	// The disk may have vanished meanwhile, and then the files still exist.
 	if err := CheckDisk(); err != nil {
@@ -256,56 +269,6 @@ func (t Target) RenameFile(from, to string) error {
 		_ = os.Rename(p, newThumbs[i])
 	}
 	return nil
-}
-
-type DeleteResult struct {
-	Deleted int `json:"deleted"`
-	Absent  int `json:"absent"`
-	Failed  int `json:"failed"`
-	// Gone lists the files that no longer exist, and Thumbs counts their removed previews.
-	Gone   []string `json:"-"`
-	Thumbs Usage    `json:"-"`
-}
-
-func (t Target) Delete(names []string) (int, error) {
-	result, err := t.DeleteSelected(names)
-	return result.Deleted, err
-}
-
-func (t Target) DeleteSelected(names []string) (DeleteResult, error) {
-	var result DeleteResult
-	seen := map[string]bool{}
-	for _, name := range names {
-		if !VisibleName(name) {
-			return result, ErrInvalidName
-		}
-		seen[name] = true
-	}
-	if err := CheckDisk(); err != nil {
-		return result, err
-	}
-	for name := range seen {
-		f, err := t.OpenMedia(name)
-		if err == nil {
-			_ = f.Close()
-			err = os.Remove(t.Path(name))
-		}
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			if err := CheckDisk(); err != nil {
-				return result, err
-			}
-			result.Absent++
-		case err != nil:
-			result.Failed++
-			continue
-		default:
-			result.Deleted++
-		}
-		result.Thumbs.add(t.removeThumbs(name))
-		result.Gone = append(result.Gone, name)
-	}
-	return result, t.forget(result.Gone)
 }
 
 func (t Target) SetDuplicateAside(name string) error { return t.setAside(duplicatesDir, name) }

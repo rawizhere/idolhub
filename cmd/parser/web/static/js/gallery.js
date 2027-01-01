@@ -1,10 +1,11 @@
 import { state, targetKey, findTarget, activeTarget, filtersDirty } from "./state.js";
 import { onClick } from "./actions.js";
-import { toast, toastError, escapeHtml, safeUrl, confirmDialog, withLoading } from "./utils.js";
-import { fetchGalleryMeta, fetchGalleryNames, fetchHTML, deleteMediaApi, checkZip, mediaExists } from "./api.js";
+import { toast, toastError, hostToasts, escapeHtml, safeUrl, confirmDialog, withLoading } from "./utils.js";
+import { fetchGalleryMeta, fetchGalleryNames, fetchHTML, deleteMediaApi, undoDeleteApi, checkZip, mediaExists } from "./api.js";
 import { syncUrl, slideFromHash, setSlideHash, dropSlideHash, leaveSlide, ownsSlideEntry, adoptSlideEntry } from "./router.js";
 import { loadProgress } from "./sse.js";
 import { renderTargetSettings, confirmLeave } from "./target-settings.js";
+import { createFeed, feedOf, fromHTML } from "./feed.js";
 import PhotoSwipeLightbox from "/static/vendor/photoswipe-lightbox.esm.min.js";
 
 const $ = (id) => document.getElementById(id);
@@ -100,7 +101,6 @@ function resetFilterState() {
 }
 
 function showGalleryState(view) {
-  const grid = $("lg-container");
   const posts = $("gallery-posts-list");
   const show = (el, on, display = "flex") => {
     el.classList.toggle("hidden", !on);
@@ -109,10 +109,11 @@ function showGalleryState(view) {
   show($("target-settings"), view === "settings");
   show($("gallery-loading"), view === "loading");
   show($("gallery-empty"), view === "empty");
-  grid.classList.toggle("hidden", !(view === "content" && state.view === "grid"));
-  show(posts, view === "content" && state.view === "posts");
+  $("lg-container").classList.toggle("hidden", !(view === "content" && state.view === "grid"));
+  posts.classList.toggle("hidden", !(view === "content" && state.view === "posts"));
 }
 
+// showNotice replaces the gallery with a message and the button that leads out of it.
 function showNotice(text, action, label) {
   $("gallery-empty-text").textContent = text;
   const btn = $("gallery-empty-action");
@@ -148,7 +149,7 @@ function pageUrl(file) {
   return `${galleryBase(state.target)}${state.view === "posts" ? "/posts/page/1" : ""}?${p}`;
 }
 
-// renderGallery loads the first page, or every page up to the file that the URL links to or upTo names.
+// renderGallery loads the first page, or every page up to the file that upTo names or the URL links to.
 export async function renderGallery(upTo = "") {
   if (!state.target || !state.galleryMeta || state.view === "settings") return;
   generation++;
@@ -157,27 +158,33 @@ export async function renderGallery(upTo = "") {
     selectionScope = filterScope();
     clearSelection();
   }
-  const container = state.view === "grid" ? $("lg-container") : $("gallery-posts-list");
+  const isGrid = state.view === "grid";
+  const container = isGrid ? $("lg-container") : $("gallery-posts-list");
+  const feed = feedOf(container);
   if (pageAbort) pageAbort.abort();
   pageAbort = new AbortController();
   const gen = generation;
+  const linked = slideFromHash();
+  // a linked file that is not loaded yet can sit on a later page than upTo
+  const last = upTo && (!linked || findSlide(slidesOf(container), linked)) ? upTo : linked;
   try {
-    const html = await fetchHTML(pageUrl(slideFromHash() || upTo), pageAbort.signal);
+    const html = await fetchHTML(pageUrl(last), pageAbort.signal);
+    // cards measured with a fallback font would get the wrong height
+    await document.fonts.ready;
     if (gen !== generation) return;
-    container.innerHTML = html;
+    shownPage = parsePage(html);
+    const found = shownPage.items.length > 0;
+    if (found) showGalleryState("content");
+    else if (filtersDirty()) showNotice("No media matches your filters.", "reset-filters", "Clear filters");
+    else showNothingDownloaded();
+    feed.set(shownPage.items, Boolean(shownPage.nextUrl));
     tilesStale = false;
-    if (container.querySelector(".gallery-item, .post-card")) {
-      showGalleryState("content");
-      afterInsert(container);
-    } else if (filtersDirty()) {
-      showNotice("No media matches your filters.", "reset-filters", "Clear filters");
-    } else {
-      showNothingDownloaded();
-    }
+    const pswp = openViewer();
+    if (pswp?.options.dataSource.gallery === container) extendViewer(pswp);
     openLinkedSlide(container);
   } catch (err) {
     if (err.name === "AbortError") return;
-    container.replaceChildren();
+    feed.set([], false);
     tilesStale = false;
     showNotice(`Could not load this gallery: ${err.message}`, "retry-gallery", "Retry");
   }
@@ -185,91 +192,41 @@ export async function renderGallery(upTo = "") {
 
 const dayLabel = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
 
-// labelDays heads each run of same-day tiles with its date. When startFrom is passed (infinite scroll append),
-// only newly inserted items are walked.
-function labelDays(grid, startFrom = null) {
-  if (!state.groupByDay) {
-    grid.querySelectorAll(".day-header").forEach(h => h.remove());
-    return;
-  }
-  grid.querySelectorAll(".day-header").forEach(h => {
-    if (!h.nextElementSibling?.classList.contains("gallery-item")) h.remove();
-  });
-  let prev = null;
-  let item = startFrom;
-  if (item) {
-    let cursor = item.previousElementSibling;
-    while (cursor && !cursor.classList.contains("gallery-item")) cursor = cursor.previousElementSibling;
-    if (cursor) prev = cursor.dataset.date || "";
-  } else {
-    item = grid.firstElementChild;
-  }
-  for (; item; item = item.nextElementSibling) {
-    if (!item.classList.contains("gallery-item")) continue;
-    const date = item.dataset.date || "";
-    if (date !== prev && !item.previousElementSibling?.classList.contains("day-header")) {
-      const d = new Date(`${date}T00:00:00Z`);
-      const h = document.createElement("h3");
-      h.className = "day-header col-span-full text-sm font-bold pt-3 pb-1.5 border-b border-slate-200 dark:border-zinc-800 first:pt-0";
-      h.textContent = isNaN(d) ? "Undated" : dayLabel.format(d);
-      item.before(h);
-    }
-    prev = date;
-  }
+const grid = createFeed($("lg-container"), {
+  heading: (item) => (state.groupByDay ? item.day ||= dayText(item.slides[0].date) : ""),
+  loadMore: loadNextPage,
+  onDraw: afterInsert
+});
+createFeed($("gallery-posts-list"), { loadMore: loadNextPage, onDraw: afterInsert, measured: true });
+let shownPage = { items: [], nextUrl: "" };
+
+function dayText(date) {
+  const d = new Date(`${date}T00:00:00Z`);
+  return isNaN(d) ? "Undated" : dayLabel.format(d);
 }
 
-function afterInsert(container, startFrom = null) {
-  if (container.id === "lg-container") labelDays(container, startFrom);
-  container.querySelectorAll("[data-next-url]").forEach(s => scrollObserver.observe(s));
+function parsePage(html) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  return {
+    items: [...tpl.content.querySelectorAll(".gallery-item, .post-card")].map(el => ({
+      html: el.outerHTML,
+      slides: (el.matches("a") ? [el] : tilesOf(el)).map(slideOf)
+    })),
+    nextUrl: tpl.content.querySelector("[data-next-url]")?.dataset.nextUrl || ""
+  };
+}
+
+async function loadNextPage() {
+  const page = shownPage;
+  const { items, nextUrl } = parsePage(await fetchHTML(page.nextUrl));
+  page.nextUrl = nextUrl;
+  return { items, more: Boolean(nextUrl) };
+}
+
+function afterInsert(container) {
   initVideoHoverPreviews(container);
-  if (state.selecting) markSelected(container);
-  const pswp = openViewer();
-  if (pswp?.options.dataSource.gallery === container) extendViewer(pswp);
-}
-
-/* ---------- infinite scroll ---------- */
-
-const scrollObserver = new IntersectionObserver((entries) => {
-  entries.forEach(e => { if (e.isIntersecting) loadNext(e.target); });
-}, { rootMargin: "800px 0px" });
-
-function showLoadError(sentinel, message) {
-  const [spinner, error, button] = sentinel.children;
-  spinner.classList.toggle("hidden", Boolean(message));
-  error.classList.toggle("hidden", !message);
-  error.textContent = message;
-  button.textContent = message ? "Retry" : "Load more";
-}
-
-const pageLoads = new WeakMap();
-
-function loadNext(sentinel) {
-  if (!pageLoads.has(sentinel)) pageLoads.set(sentinel, loadPage(sentinel));
-  return pageLoads.get(sentinel);
-}
-
-async function loadPage(sentinel) {
-  scrollObserver.unobserve(sentinel);
-  showLoadError(sentinel, "");
-  const gen = generation;
-  try {
-    const html = await fetchHTML(sentinel.dataset.nextUrl);
-    if (gen !== generation || !sentinel.isConnected) {
-      pageLoads.delete(sentinel);
-      return "stale";
-    }
-    const parent = sentinel.parentElement;
-    const tpl = document.createElement("template");
-    tpl.innerHTML = html;
-    const firstNew = tpl.content.firstElementChild;
-    sentinel.replaceWith(tpl.content);
-    afterInsert(parent, firstNew);
-    return "loaded";
-  } catch (err) {
-    pageLoads.delete(sentinel);
-    showLoadError(sentinel, `Could not load more: ${err.message}`);
-    return "failed";
-  }
+  if (state.selecting) markSelected();
 }
 
 /* ---------- filter UI ---------- */
@@ -297,7 +254,7 @@ export function syncFilterUI() {
   const years = meta.years || [];
   $("year-dropdown-list").innerHTML = years.length
     ? years.map(y => `<button type="button" class="pill" data-action="toggle-year" data-value="${escapeHtml(y)}" aria-pressed="${state.years.has(y)}">${escapeHtml(y)}</button>`).join("")
-    : `<span class="text-xs text-slate-400">No dated media</span>`;
+    : `<span class="text-xs text-slate-600 dark:text-zinc-400">No dated media</span>`;
   $("month-dropdown-list").innerHTML = MONTHS.map((name, i) => {
     const v = String(i + 1).padStart(2, "0");
     return `<button type="button" class="pill justify-center" data-action="toggle-month" data-value="${v}" aria-pressed="${state.months.has(v)}">${name}</button>`;
@@ -313,7 +270,7 @@ export function syncFilterUI() {
     <button type="button" class="menu-item ${state.tags.has(t.tag) ? "bg-[#ff9900]/15" : ""}" data-action="toggle-tag" data-value="${escapeHtml(t.tag)}" aria-pressed="${state.tags.has(t.tag)}">
       <span class="w-3.5 h-3.5 rounded border flex items-center justify-center text-xs ${state.tags.has(t.tag) ? "bg-[#ff9900] border-[#ff9900] text-black" : "border-slate-300 dark:border-zinc-600"}">${state.tags.has(t.tag) ? "✓" : ""}</span>
       <span class="truncate flex-1">${escapeHtml(t.tag)}</span>
-      <span class="text-xs bg-slate-100 dark:bg-zinc-800 text-slate-500 px-1.5 rounded-full">${t.count}</span>
+      <span class="text-xs bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400 px-1.5 rounded-full">${t.count}</span>
     </button>`).join("");
 
   // sort
@@ -328,9 +285,8 @@ export function syncFilterUI() {
   document.body.classList.toggle("show-tile-dates", !state.groupByDay);
   $("btn-reset-filters").classList.toggle("hidden", !filtersDirty());
 
-  const grid = $("lg-container");
-  grid.classList.toggle("density-compact", state.gridDensity === "compact");
-  grid.classList.toggle("density-relaxed", state.gridDensity !== "compact");
+  $("lg-container").classList.toggle("density-compact", state.gridDensity === "compact");
+  $("lg-container").classList.toggle("density-relaxed", state.gridDensity !== "compact");
 }
 
 // filtersChanged re-renders after any filter tweak and records it in the URL without a history entry.
@@ -410,15 +366,14 @@ onClick({
     state.gridDensity = state.gridDensity === "relaxed" ? "compact" : "relaxed";
     try { localStorage.setItem("idolhub-density", state.gridDensity); } catch (_) {}
     syncFilterUI();
+    grid.refresh();
   },
   "toggle-day-groups": () => {
     state.groupByDay = !state.groupByDay;
     try { localStorage.setItem("idolhub-day-groups", state.groupByDay ? "on" : "off"); } catch (_) {}
     syncFilterUI();
-    const grid = $("lg-container");
-    if (grid) labelDays(grid);
+    grid.refresh();
   },
-  "load-more": (el) => loadNext(el.closest("[data-next-url]")),
   "toggle-select": () => setSelecting(!state.selecting),
   "select-all": (el) => withLoading(el, selectAll),
   "download-selected": (el) => withLoading(el, downloadSelected),
@@ -427,7 +382,7 @@ onClick({
 
 /* ---------- selection ---------- */
 
-let anchorItem = null;
+let anchorFile = "";
 let selectionScope = "";
 
 // the filters a selection was made under; the order does not change which files match
@@ -439,38 +394,55 @@ function filterScope() {
 
 function clearSelection() {
   state.selected.clear();
-  anchorItem = null;
-  markSelected($("lg-container"));
+  anchorFile = "";
+  markSelected();
 }
 
 export function setSelecting(on) {
   state.selecting = on;
   if (on) stopHoverPreview(activePreview);
   $("lg-container").classList.toggle("selecting", on);
-  if (on) markSelected($("lg-container"));
+  if (on) markSelected();
   else clearSelection();
   setPressed($("btn-select-mode"), on);
 }
 
-function markSelected(container) {
-  container.querySelectorAll(".gallery-item").forEach(i => i.classList.toggle("is-selected", state.selected.has(i.dataset.filename)));
+function markSelected() {
+  $("lg-container").querySelectorAll(".gallery-item").forEach(i => {
+    const on = state.selected.has(i.dataset.filename);
+    i.classList.toggle("is-selected", on);
+    if (state.selecting) {
+      i.setAttribute("role", "checkbox");
+      i.setAttribute("aria-checked", on);
+    } else {
+      i.removeAttribute("role");
+      i.removeAttribute("aria-checked");
+    }
+  });
   const bar = $("selection-bar");
   bar.classList.toggle("hidden", !state.selecting);
   bar.classList.toggle("flex", state.selecting);
   $("selection-count").textContent = state.selected.size.toLocaleString();
 }
 
-function selectItem(item, range) {
+$("lg-container").addEventListener("keydown", (e) => {
+  if (e.key !== " " || !state.selecting || !e.target.matches(".gallery-item")) return;
+  e.preventDefault();
+  selectItem(e.target.dataset.filename, e.shiftKey);
+});
+
+function selectItem(file, range) {
   if (tilesStale) return;
-  const items = [...$("lg-container").querySelectorAll(".gallery-item")];
-  if (range && anchorItem && anchorItem.isConnected) {
-    const [a, b] = [items.indexOf(anchorItem), items.indexOf(item)].sort((x, y) => x - y);
-    items.slice(a, b + 1).forEach(i => state.selected.add(i.dataset.filename));
+  const files = grid.items.map(i => slidesIn(i)[0].filename);
+  const from = files.indexOf(anchorFile);
+  if (range && from >= 0) {
+    const [a, b] = [from, files.indexOf(file)].sort((x, y) => x - y);
+    files.slice(a, b + 1).forEach(f => state.selected.add(f));
   } else {
-    toggleIn(state.selected, item.dataset.filename);
-    anchorItem = item;
+    toggleIn(state.selected, file);
+    anchorFile = file;
   }
-  markSelected($("lg-container"));
+  markSelected();
 }
 
 async function selectAll() {
@@ -480,7 +452,7 @@ async function selectAll() {
     const files = await fetchGalleryNames(`${galleryBase(state.target)}/names?${filterParams()}`);
     if (!state.selecting || scope !== filterScope()) return;
     state.selected = new Set(files);
-    markSelected($("lg-container"));
+    markSelected();
     toast(`Selected all ${countFiles(files.length)}${filtersDirty() ? " that match the filters" : ""}`, "info");
   } catch (err) {
     toastError(`Could not select all files: ${err.message}`, "Retry", selectAll);
@@ -532,7 +504,7 @@ async function deleteSelected() {
 async function confirmDelete(target, files) {
   const ok = await confirmDialog({
     title: `Delete ${countFiles(files.length)}`,
-    message: `The selected files of @${target.username} and their thumbnails are removed from disk. A full resync may download them again.`,
+    message: `You can undo this for 10 seconds. After that the selected files of @${target.username} and their thumbnails are gone from disk. A full resync may download them again.`,
     confirmText: `Delete ${countFiles(files.length)}`,
     tone: "danger"
   });
@@ -540,32 +512,72 @@ async function confirmDelete(target, files) {
   else if (ok === null) toastError(`${countFiles(files.length)} of @${target.username} not deleted: another confirmation was open.`, "Retry", () => retryDelete(target, files));
 }
 
-async function deleteFiles(target, files) {
+const UNDO_MS = 10000;
+const undos = [];
+const UNDO_KEY = "idolhub-undo";
+
+function savedUndos() {
+  try { return JSON.parse(sessionStorage.getItem(UNDO_KEY) || "[]").filter(u => u.until > Date.now()); } catch (_) { return []; }
+}
+
+function saveUndos(list) {
+  try { sessionStorage.setItem(UNDO_KEY, JSON.stringify(list)); } catch (_) {}
+}
+
+const forgetUndo = (token) => saveUndos(savedUndos().filter(u => u.token !== token));
+
+// the server refuses two changes of one target at the same time
+const fileChanges = new Map();
+function inOrder(target, run) {
+  const change = (fileChanges.get(targetKey(target)) || Promise.resolve()).then(run, run);
+  fileChanges.set(targetKey(target), change);
+  return change;
+}
+
+const isShown = (target) => state.target && targetKey(state.target) === targetKey(target);
+
+// hide takes the files off the screen at once and returns a function that puts them back.
+async function deleteFiles(target, files, hide = null) {
+  const putBack = hide?.() || (() => {});
   let problem = "";
+  let res;
   try {
-    const res = await deleteMediaApi(target.platform, target.username, files);
-    if (res.failed) problem = `${countFiles(res.failed)} could not be removed`;
-    else toast(`Deleted ${countFiles(res.deleted)}`, "success");
+    res = await inOrder(target, () => deleteMediaApi(target.platform, target.username, files));
   } catch (err) {
     problem = err.message;
+    res = err.data;
   }
-  if (problem) toastError(`Delete failed: ${problem}`, "Retry", () => retryDelete(target, files));
+  if (res?.failed) problem = `${countFiles(res.failed)} could not be removed`;
+  if (res?.undo) {
+    const entry = { target, token: res.undo, count: res.deleted, until: Date.now() + UNDO_MS };
+    saveUndos([...savedUndos(), entry]);
+    offerUndo(entry, putBack);
+  } else if (!problem) {
+    toast("These files were already deleted.", "info");
+  }
+  if (problem) {
+    if (!res?.undo) putBack();
+    toastError(`Delete failed: ${problem}`, "Retry", () => retryDelete(target, files, hide));
+  }
   loadProgress();
+  // a failed delete may still have removed some files, so ask the server what is left
   dropDeletedTiles(target, problem ? await findDeletedFiles(target, files).catch(() => new Set()) : new Set(files));
 }
 
-async function retryDelete(target, files) {
+// retryDelete deletes what is left of files; only the viewer passes hide, and its single file needs no confirmation.
+async function retryDelete(target, files, hide = null) {
   let gone;
   try {
     gone = await findDeletedFiles(target, files);
   } catch (err) {
-    toastError(`Could not check which files are left: ${err.message}`, "Retry", () => retryDelete(target, files));
+    toastError(`Could not check which files are left: ${err.message}`, "Retry", () => retryDelete(target, files, hide));
     return;
   }
   dropDeletedTiles(target, gone);
   const left = files.filter(f => !gone.has(f));
-  if (left.length) await confirmDelete(target, left);
-  else toast("These files are already deleted.", "info");
+  if (!left.length) toast("These files are already deleted.", "info");
+  else if (hide) await deleteFiles(target, left, hide);
+  else await confirmDelete(target, left);
 }
 
 async function findDeletedFiles(target, files) {
@@ -574,19 +586,70 @@ async function findDeletedFiles(target, files) {
 }
 
 function dropDeletedTiles(target, gone) {
-  if (!gone.size || !state.target || targetKey(state.target) !== targetKey(target)) return;
+  if (!gone.size || !isShown(target)) return;
   gone.forEach(f => state.selected.delete(f));
-  if (!state.selected.size) setSelecting(false);
-  markSelected($("lg-container"));
-  refreshMeta();
-  const lastTile = [...$("lg-container").querySelectorAll(".gallery-item")].findLast(i => !gone.has(i.dataset.filename));
-  renderGallery(lastTile?.dataset.filename);
+  if (state.selecting && !state.selected.size) {
+    setSelecting(false);
+    $("btn-select-mode").focus({ preventScroll: true });
+  }
+  markSelected();
+  reloadShown(gone);
 }
+
+function reloadShown(gone = new Set()) {
+  refreshMeta();
+  const gallery = visibleGallery();
+  if (gallery) renderGallery(slidesOf(gallery).findLast(s => !gone.has(s.filename))?.filename);
+}
+
+function offerUndo(entry, putBack = () => {}) {
+  const undo = () => {
+    if (!undos.includes(undo)) return;
+    undos.splice(undos.indexOf(undo), 1);
+    close();
+    undoDelete(entry, putBack);
+  };
+  undos.push(undo);
+  const left = entry.until - Date.now();
+  const close = toast(`Deleted ${countFiles(entry.count)}`, "success", left, { label: "Undo", run: undo });
+  setTimeout(() => { if (undos.includes(undo)) undos.splice(undos.indexOf(undo), 1); }, left);
+}
+
+async function undoDelete(entry, putBack) {
+  const { target, token } = entry;
+  try {
+    const { pending } = await inOrder(target, () => undoDeleteApi(token));
+    forgetUndo(token);
+    if (pending) {
+      toast(`The files come back when the sync of @${target.username} ends.`, "info", 6000);
+      return;
+    }
+  } catch (err) {
+    if (err.status === 410) forgetUndo(token);
+    if (err.status === 410) toast("Too late to undo. The files are already deleted.", "error", 6000);
+    else toastError(`Could not undo the delete: ${err.message}`, "Retry", () => undoDelete(entry, putBack));
+    return;
+  }
+  putBack();
+  toast("Files restored", "success");
+  loadProgress();
+  if (isShown(target)) reloadShown();
+}
+
+window.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== "z" || !undos.length) return;
+  if (e.target.closest?.("input, textarea, select, dialog")) return;
+  e.preventDefault();
+  undos.at(-1)();
+});
+
+savedUndos().forEach(entry => offerUndo(entry));
 
 /* ---------- lightbox ---------- */
 
 const ICONS = {
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+  delete: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>',
   source: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>'
 };
 const toolbarIcon = (name) => `<svg viewBox="0 0 24 24" width="22" height="22" style="fill:none;stroke:#fff;stroke-width:2;stroke-linecap:round;stroke-linejoin:round">${ICONS[name]}</svg>`;
@@ -594,6 +657,7 @@ const toolbarIcon = (name) => `<svg viewBox="0 0 24 24" width="22" height="22" s
 const lightbox = new PhotoSwipeLightbox({
   children: "a.pswp-item",
   showHideAnimationType: "none",
+  returnFocus: false,
   bgOpacity: 0.92,
   pswpModule: () => import("/static/vendor/photoswipe.esm.min.js").catch(err => {
     leaveSlide();
@@ -602,32 +666,18 @@ const lightbox = new PhotoSwipeLightbox({
   })
 });
 
-function addItemData(lb) {
-  lb.addFilter("domItemData", (itemData, element, linkEl) => {
-    const el = linkEl || element;
-    const img = el.querySelector("img");
-    if (img) {
-      itemData.msrc = img.src;
-      if (img.naturalWidth && img.naturalHeight) {
+function addSlideData(lb) {
+  lb.addFilter("itemData", (itemData) => {
+    if (!itemData.w && itemData.type !== "video") {
+      const img = tileOf(lb.options.dataSource.gallery, itemData)?.querySelector("img");
+      if (img?.naturalWidth) {
         itemData.w = img.naturalWidth * 2;
         itemData.h = img.naturalHeight * 2;
       }
     }
-    if (!itemData.w || !itemData.h) {
-      itemData.w = 1920;
-      itemData.h = 1080;
-    }
-    itemData.slideId = slideId(el);
-    itemData.caption = el.dataset.caption || "";
-    itemData.date = el.dataset.date || "";
-    itemData.source = safeUrl(el.dataset.source);
-    return itemData;
-  });
-
-  lb.addFilter("itemData", (itemData) => {
+    itemData.w ||= 1920;
+    itemData.h ||= 1080;
     if (itemData.type === "video" && itemData.src) {
-      itemData.w = 1920;
-      itemData.h = 1080;
       const src = escapeHtml(itemData.src);
       itemData.html = `
         <div class="pswp-video-container" style="display:flex;flex-direction:column;align-items:center;justify-content:center;width:100%;height:100%;padding:20px;box-sizing:border-box;pointer-events:auto;">
@@ -669,6 +719,14 @@ function addToolbar(lb) {
         el.innerHTML = `<span>Could not load more files.</span><button type="button" class="btn btn-primary">Retry</button>`;
         el.querySelector("button").addEventListener("click", () => extendViewer(pswp));
       }
+    });
+    ui.registerElement({
+      name: "delete-button",
+      title: "Delete (Del)",
+      order: 7,
+      isButton: true,
+      html: toolbarIcon("delete"),
+      onClick: (e, el, pswp) => deleteOpenSlide(pswp)
     });
     ui.registerElement({
       name: "download-button",
@@ -721,10 +779,8 @@ function addToolbar(lb) {
   });
 }
 
-function addVideoHandling(lb) {
-  const resize = (content, video) => {
-    const vw = video.videoWidth;
-    const vh = video.videoHeight;
+function addMediaSizing(lb) {
+  const resize = (content, vw, vh) => {
     if (!vw || !vh || !content) return;
     content.width = vw;
     content.height = vh;
@@ -749,71 +805,100 @@ function addVideoHandling(lb) {
     // the error may already have fired before activation; inline onerror is blocked by the CSP
     if (v.error) showFallback(v);
     else v.addEventListener("error", () => showFallback(v), { once: true });
-    if (v.readyState >= 1) resize(content, v);
-    else v.addEventListener("loadedmetadata", () => resize(content, v), { once: true });
+    if (v.readyState >= 1) resize(content, v.videoWidth, v.videoHeight);
+    else v.addEventListener("loadedmetadata", () => resize(content, v.videoWidth, v.videoHeight), { once: true });
     v.play().catch(() => {});
   };
+  const fitImage = ({ content }) => {
+    const { naturalWidth: w, naturalHeight: h } = content?.element || {};
+    if (w && Math.abs(content.width / content.height - w / h) > 0.02) resize(content, w, h);
+  };
+  lb.on("loadComplete", fitImage);
+  lb.on("contentAppendImage", fitImage);
   lb.on("contentActivate", (e) => activate(e.content));
   lb.on("contentDeactivate", (e) => e.content?.element?.querySelector?.("video")?.pause());
   lb.on("close", () => lb.pswp?.element?.querySelectorAll("video").forEach(v => v.pause()));
 }
 
-// a tile on the overview names its account too, because two accounts can hold the same file name
-const slideId = (tile) => [tile.dataset.account, tile.dataset.filename].filter(Boolean).join("/");
-const findTile = (tiles, id) => tiles.find(t => slideId(t) === id) || tiles.find(t => t.dataset.filename === id);
 const tilesOf = (gallery) => [...gallery.querySelectorAll("a.pswp-item")];
+const findSlide = (slides, id) => slides.find(s => s.slideId === id) || slides.find(s => s.filename === id);
+const tileOf = (gallery, slide) => tilesOf(gallery).find(a => a.getAttribute("href") === slide.src);
+
+function slideOf(tile) {
+  const { pswpType, account, filename = "", caption = "", date = "", source } = tile.dataset;
+  return {
+    src: tile.getAttribute("href"),
+    msrc: tile.querySelector("img")?.getAttribute("src"),
+    alt: filename,
+    type: pswpType || "image",
+    filename,
+    // a tile on the overview names its account too, because two accounts can hold the same file name
+    slideId: [account, filename].filter(Boolean).join("/"),
+    caption,
+    date,
+    source: safeUrl(source)
+  };
+}
+
+const slidesIn = (item) => (item.slides ||= tilesOf(fromHTML(`<div>${item.html}</div>`)).map(slideOf));
+const holds = (slide) => (item) => slidesIn(item).some(s => s.src === slide.src);
+
+const slidesOf = (gallery) => feedOf(gallery)?.items.flatMap(slidesIn) || tilesOf(gallery).map(slideOf);
+
+function showTile(gallery, slide) {
+  const feed = feedOf(gallery);
+  if (feed) feed.reveal(feed.items.findIndex(holds(slide)));
+  const tile = tileOf(gallery, slide);
+  if (!feed) tile?.scrollIntoView({ block: "nearest" });
+  return tile;
+}
+
 const openViewer = () => (lightbox.pswp?.isDestroying ? null : lightbox.pswp);
 
-function openLightbox(gallery, item) {
+function openLightbox(gallery, src) {
   if (lightbox.pswp) {
     // the viewer that is closing blocks a new one for a few frames
-    if (lightbox.pswp.isDestroying) lightbox.pswp.on("destroy", () => openLightbox(gallery, item));
+    if (lightbox.pswp.isDestroying) lightbox.pswp.on("destroy", () => openLightbox(gallery, src));
     return;
   }
   // the tile under the cursor may be previewing the same video; it would keep decoding and downloading behind the viewer
   stopHoverPreview(activePreview);
-  const items = tilesOf(gallery);
-  const idx = items.indexOf(item);
+  const items = slidesOf(gallery);
+  const idx = items.findIndex(s => s.src === src);
   if (idx < 0) return;
-  setSlideHash(slideId(item));
-  lightbox.options.loop = !gallery.querySelector("[data-next-url]");
+  setSlideHash(items[idx].slideId);
+  lightbox.options.loop = !feedOf(gallery)?.more;
   lightbox.loadAndOpen(idx, { gallery, items });
 }
 
 const VIEWER_LOOKAHEAD = 5;
 const extending = new WeakSet();
 
-function findLastViewerTile(tiles, items) {
-  const at = tiles.indexOf(items.at(-1));
-  if (at >= 0) return at;
-  const known = new Set(items.map(slideId));
-  return tiles.findLastIndex(t => known.has(slideId(t)));
-}
-
+// extendViewer loads the next gallery pages while the open slide is near the last known one.
 async function extendViewer(pswp) {
   if (extending.has(pswp)) return;
   extending.add(pswp);
   const { gallery, items } = pswp.options.dataSource;
   let failed = false;
-  while (!pswp.isDestroying && items.length - pswp.currIndex <= VIEWER_LOOKAHEAD) {
-    const tiles = tilesOf(gallery);
-    const at = findLastViewerTile(tiles, items);
-    const fresh = at < 0 ? [] : tiles.slice(at + 1);
+  while (!failed && !pswp.isDestroying && items.length - pswp.currIndex <= VIEWER_LOOKAHEAD) {
+    const slides = slidesOf(gallery);
+    const known = new Set(items.map(s => s.src));
+    const at = slides.findLastIndex(s => known.has(s.src));
+    // none of these files are in the gallery any more, so no page can continue them
+    if (at < 0) break;
+    const fresh = slides.slice(at + 1);
     if (fresh.length) {
       const next = items.length;
       items.push(...fresh);
       pswp.refreshSlideContent(next);
       continue;
     }
-    const sentinel = gallery.querySelector("[data-next-url]");
-    if (!sentinel) {
+    const feed = feedOf(gallery);
+    if (!feed?.more) {
       allowLoop(pswp);
       break;
     }
-    const result = await loadNext(sentinel);
-    failed = result === "failed";
-    // a stale page that is still on screen is about to be re-rendered, and that resumes the viewer
-    if (failed || (result === "stale" && sentinel.isConnected)) break;
+    failed = !(await feed.next());
   }
   extending.delete(pswp);
   const error = pswp.element?.querySelector(".pswp__page-error");
@@ -826,6 +911,66 @@ function allowLoop(pswp) {
   pswp.options.loop = true;
   pswp.element?.querySelectorAll(".pswp__button--arrow").forEach(b => { b.disabled = false; });
   [0, pswp.getNumItems() - 1].filter(i => i !== pswp.currIndex).forEach(i => pswp.refreshSlideContent(i));
+}
+
+// refreshAround redraws the open slide and its neighbours after items changed; PhotoSwipe caches slides by index.
+function refreshAround(pswp) {
+  const count = pswp.getNumItems();
+  for (let i = 0; i <= count; i++) pswp.contentLoader.removeByIndex(i);
+  const at = pswp.currIndex;
+  [at - 1, at + 1, at].forEach(i => pswp.refreshSlideContent(pswp.canLoop() ? pswp.getLoopedIndex(i) : i));
+}
+
+function dropSlide(pswp, slide) {
+  const { items } = pswp.options.dataSource;
+  const at = items.indexOf(slide);
+  if (at < 0 || pswp.isDestroying) return () => {};
+  if (items.length === 1) {
+    pswp.close();
+    return () => {};
+  }
+  if (at === pswp.currIndex && at === items.length - 1) pswp.goTo(at - 1);
+  items.splice(at, 1);
+  refreshAround(pswp);
+  return () => {
+    if (pswp.isDestroying) return;
+    items.splice(at, 0, slide);
+    refreshAround(pswp);
+    pswp.goTo(items.indexOf(slide));
+  };
+}
+
+function dropTile(gallery, slide) {
+  const feed = feedOf(gallery);
+  if (feed) {
+    const at = feed.items.findIndex(holds(slide));
+    // a post keeps its text when a file goes, and the reload after the delete redraws it
+    if (at < 0 || gallery.id === "gallery-posts-list") return () => {};
+    const item = feed.items[at];
+    const target = state.target;
+    const gen = generation;
+    feed.set(feed.items.filter(i => i !== item), feed.more);
+    return () => {
+      // the grid is shared, so by now it may show another target or a newer list
+      if (target && (gen !== generation || !isShown(target))) return;
+      if (!feed.items.some(holds(slide))) feed.set(feed.items.toSpliced(at, 0, item), feed.more);
+    };
+  }
+  const tile = tileOf(gallery, slide)?.closest(".group");
+  if (!tile) return () => {};
+  const { parentElement, nextSibling } = tile;
+  tile.remove();
+  return () => parentElement.insertBefore(tile, nextSibling?.parentElement === parentElement ? nextSibling : null);
+}
+
+function deleteOpenSlide(pswp) {
+  const { gallery, items } = pswp.options.dataSource;
+  const slide = items[pswp.currIndex];
+  const [, , platform, username] = slide.src.split("/").map(decodeURIComponent);
+  deleteFiles({ platform, username }, [slide.filename], () => {
+    const back = [dropTile(gallery, slide), dropSlide(pswp, slide)];
+    return () => back.forEach(putBack => putBack());
+  });
 }
 
 let closingSilently = false;
@@ -846,7 +991,7 @@ export function syncViewer() {
     return;
   }
   const items = openViewer()?.options.dataSource.items || [];
-  const at = items.indexOf(findTile(items, file));
+  const at = items.indexOf(findSlide(items, file));
   if (at >= 0) {
     openViewer().goTo(at);
     return;
@@ -857,28 +1002,34 @@ export function syncViewer() {
     openOverviewSlide();
     return;
   }
-  if (state.view === "settings") return;
-  const gallery = state.view === "grid" ? $("lg-container") : $("gallery-posts-list");
-  const tile = findTile(tilesOf(gallery), file);
-  if (tile) openLightbox(gallery, tile);
+  const gallery = visibleGallery();
+  if (!gallery) return;
+  const slide = findSlide(slidesOf(gallery), file);
+  if (slide) openLightbox(gallery, slide.src);
   else renderGallery();
 }
 
+function visibleGallery() {
+  if (!state.target) return $("dashboard-empty").querySelector(".pswp-gallery");
+  if (state.view === "settings") return null;
+  return state.view === "grid" ? $("lg-container") : $("gallery-posts-list");
+}
+
 export function openOverviewSlide() {
-  if (!state.target) openLinkedSlide($("dashboard-empty"));
+  if (!state.target) openLinkedSlide(visibleGallery());
 }
 
 // openLinkedSlide opens the #f=<filename> link once the gallery is on the page.
 function openLinkedSlide(gallery) {
   const file = slideFromHash();
   if (!file || openViewer()) return;
-  const tile = findTile(tilesOf(gallery), file);
+  const slide = gallery && findSlide(slidesOf(gallery), file);
   const [platform, username, name] = file.split("/");
-  if (tile) {
+  if (slide) {
     // put the gallery behind the photo in the history, so Back closes a shared link too
     if (!ownsSlideEntry()) dropSlideHash();
-    tile.scrollIntoView({ block: "center" });
-    openLightbox(gallery, tile);
+    showTile(gallery, slide);
+    openLightbox(gallery, slide.src);
   } else if (state.target) {
     showMissingFile(file);
   } else if (name && findTarget(username, platform)) {
@@ -904,10 +1055,10 @@ async function showMissingFile(file) {
   else showNotice(`${file} is no longer in this library. It was probably deleted.`, "leave-linked-file", "Back to the gallery");
 }
 
-addItemData(lightbox);
+addSlideData(lightbox);
 addErrorHandling(lightbox);
 addToolbar(lightbox);
-addVideoHandling(lightbox);
+addMediaSizing(lightbox);
 lightbox.on("change", () => {
   const { pswp } = lightbox;
   if (slideFromHash() && !pswp.isDestroying) setSlideHash(pswp.currSlide.data.slideId);
@@ -916,6 +1067,17 @@ lightbox.on("change", () => {
 // Back pressed while the viewer was still opening could not close it yet
 lightbox.on("openingAnimationEnd", () => { if (!slideFromHash()) closeViewer(); });
 lightbox.on("close", () => { if (!closingSilently && slideFromHash()) leaveSlide(); });
+lightbox.on("keydown", ({ originalEvent: e }) => {
+  if (!["Delete", "Backspace"].includes(e.key) || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!e.target.closest?.("input, textarea, dialog")) deleteOpenSlide(lightbox.pswp);
+});
+lightbox.on("afterInit", () => hostToasts());
+lightbox.on("destroy", () => {
+  hostToasts(document.body);
+  const { currSlide, options } = lightbox.pswp;
+  const { gallery } = options.dataSource;
+  if (currSlide && gallery.clientWidth) showTile(gallery, currSlide.data)?.focus({ preventScroll: true });
+});
 lightbox.init();
 
 document.addEventListener("click", (e) => {
@@ -926,13 +1088,13 @@ document.addEventListener("click", (e) => {
   if (galleryEl.id === "lg-container" && (state.selecting || e.shiftKey)) {
     e.preventDefault();
     if (!state.selecting) setSelecting(true);
-    selectItem(item, e.shiftKey);
+    selectItem(item.dataset.filename, e.shiftKey);
     return;
   }
   // modifier clicks keep the browser's open-in-new-tab behaviour
   if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.button === 1) return;
   e.preventDefault();
-  openLightbox(galleryEl, item);
+  openLightbox(galleryEl, item.getAttribute("href"));
 });
 
 /* ---------- hover previews ---------- */
@@ -967,7 +1129,7 @@ const tileObserver = new IntersectionObserver(entries => {
 });
 
 export function initVideoHoverPreviews(root = document) {
-  if (!window.matchMedia("(hover: hover)").matches) return;
+  if (!window.matchMedia("(hover: hover) and (prefers-reduced-motion: no-preference)").matches) return;
   root.querySelectorAll(".video-preview-tile[data-video-src]").forEach(tile => {
     if (hoverPreviews.has(tile)) return;
     tileObserver.observe(tile);

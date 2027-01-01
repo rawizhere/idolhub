@@ -374,6 +374,9 @@ func (a *App) renameAccount(platform, from, toRaw string) (string, int, error) {
 	case err != nil:
 		return "", http.StatusInternalServerError, err
 	}
+	if renamed, err := library.Open(platform, to, cfg.ThumbnailsDir); err == nil && renamed.HasTrash() {
+		go a.settleTrash(renamed)
+	}
 	slog.Info("Renamed target", "platform", platform, "from", from, "to", to)
 	return to, http.StatusOK, nil
 }

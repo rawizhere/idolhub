@@ -1,6 +1,7 @@
 package library
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -32,6 +33,14 @@ func CheckDisk() error {
 		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	return nil
+}
+
+// orUnavailable returns ErrUnavailable instead of err when the disk is gone, because then a missing file is not a deleted one.
+func orUnavailable(err error) error {
+	if err == nil {
+		return nil
+	}
+	return cmp.Or(CheckDisk(), err)
 }
 
 // FileKey names a media file for MarkDisk and ignores case.

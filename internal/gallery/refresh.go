@@ -88,6 +88,7 @@ func (x *Index) open(platform, username string) (*snapshot, error) {
 		slog.Warn("Failed to list posts from store", "platform", platform, "user", username, "error", err)
 		return &snapshot{}, nil
 	}
+	s.unscanned = true
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	// Names without posts are not kept, because a request can ask for any name.
@@ -112,6 +113,33 @@ func (x *Index) Count(platform, username string) int {
 		return len(s.files)
 	}
 	return 0
+}
+
+// CountOf counts the named files that still exist.
+func (x *Index) CountOf(platform, username string, names []string) int {
+	s, n := x.get(platform, username), 0
+	if s == nil {
+		return 0
+	}
+	for _, name := range names {
+		if _, ok := slices.BinarySearchFunc(s.files, fileEntry{name: name, date: nameDate(name)}, newestFirst); ok {
+			n++
+		}
+	}
+	return n
+}
+
+// Sizes returns the size of every known file by name. It reports false when the folder was never scanned.
+func (x *Index) Sizes(platform, username string) (map[string]int64, bool) {
+	s := x.get(platform, username)
+	if s == nil || s.unscanned {
+		return nil, false
+	}
+	sizes := make(map[string]int64, len(s.files))
+	for _, f := range s.files {
+		sizes[f.name] = f.size
+	}
+	return sizes, true
 }
 
 // Usage reports an account's media and previews as of its last scan.
@@ -285,6 +313,23 @@ func (x *Index) Removed(platform, username string, r library.DeleteResult) {
 	})
 }
 
+// Settled puts restored files back into an account's view and drops removed previews from its usage, without a scan.
+func (x *Index) Settled(platform, username string, done library.Settled) {
+	x.change(platform, username, username, func(scan *library.Scan) {
+		for _, f := range done.Restored {
+			// A scan that ran after the restore already has the file.
+			if slices.ContainsFunc(scan.Files, func(known library.File) bool { return known.Name == f.Name }) {
+				continue
+			}
+			scan.Files = append(scan.Files, f)
+			scan.Media.Files++
+			scan.Media.Bytes += f.Size
+		}
+		scan.Thumbs.Files = max(0, scan.Thumbs.Files-done.Thumbs.Files)
+		scan.Thumbs.Bytes = max(0, scan.Thumbs.Bytes-done.Thumbs.Bytes)
+	})
+}
+
 // Cleared empties an account's view without a scan.
 func (x *Index) Cleared(platform, username string) {
 	x.change(platform, username, username, func(scan *library.Scan) { *scan = library.Scan{} })
@@ -306,7 +351,7 @@ func (x *Index) tryChange(platform, from, to string, edit func(*library.Scan)) e
 	s := x.get(platform, from)
 	sameKey := keyOf(platform, from) == keyOf(platform, to)
 	// A refresh during a rename finds the old folder already gone and leaves a view without files.
-	if s == nil || from != to && len(s.files) == 0 {
+	if s == nil || s.unscanned || from != to && len(s.files) == 0 {
 		x.publishing.Unlock()
 		err := x.Invalidate(platform, to)
 		if s != nil && !sameKey {

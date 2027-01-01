@@ -7,6 +7,7 @@ async function request(url, opts = {}, fallback = "Request failed") {
     const err = new Error(body?.error || text || fallback);
     err.files = body?.files;
     err.status = res.status;
+    err.data = body;
     throw err;
   }
   return res;
@@ -50,6 +51,7 @@ export const clearFolderApi = (platform, username) =>
 
 export const deleteMediaApi = (platform, username, files) =>
   postJSON("/api/media/delete", { platform, username, files }, "Failed to delete files");
+export const undoDeleteApi = (token) => postJSON("/api/media/undo", { undo: token }, "Failed to restore files");
 
 // checkZip validates a ZIP request first, because a failed form post would replace the page; err.files lists unreadable files.
 export const checkZip = (fields) =>
@@ -67,8 +69,8 @@ export const fetchGalleryMeta = (platform, username, signal) =>
 export const fetchGlobalSearch = (query, signal) =>
   request(`/api/search?q=${encodeURIComponent(query)}`, { signal }, "Failed to perform global search").then(r => r.json());
 
-export const fetchRecent = (limit, signal) =>
-  request(`/api/recent?limit=${limit}`, { signal }, "Failed to load recent media").then(r => r.json());
+export const fetchRecent = (params, signal) =>
+  request(`/api/recent?${new URLSearchParams(params)}`, { signal }, "Failed to load recent media").then(r => r.json());
 
 export const fetchHTML = (url, signal) => request(url, { signal }).then(r => r.text());
 

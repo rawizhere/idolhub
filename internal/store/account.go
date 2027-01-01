@@ -165,6 +165,38 @@ func (s *AccountStore) SetSyncInfo(ctx context.Context, platform, username, stat
 	return nil
 }
 
+// NewFiles names the files that the last completed sync added, and those of the unfinished syncs since then.
+func (s *AccountStore) NewFiles(ctx context.Context, platform, username string) (added, unfinished []string, err error) {
+	var rawAdded, rawUnfinished string
+	err = s.db.QueryRowContext(ctx, `SELECT new_files, unfinished_files FROM accounts WHERE platform = ? AND username = ?`, platform, username).Scan(&rawAdded, &rawUnfinished)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, nil
+	}
+	if err == nil {
+		err = errors.Join(json.Unmarshal([]byte(rawAdded), &added), json.Unmarshal([]byte(rawUnfinished), &unfinished))
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("store: new files get: %w", err)
+	}
+	return added, unfinished, nil
+}
+
+func (s *AccountStore) SetNewFiles(ctx context.Context, platform, username string, added, unfinished []string) error {
+	rawAdded, err := json.Marshal(added)
+	if err != nil {
+		return fmt.Errorf("store: new files set: %w", err)
+	}
+	rawUnfinished, err := json.Marshal(unfinished)
+	if err != nil {
+		return fmt.Errorf("store: new files set: %w", err)
+	}
+	query := `UPDATE accounts SET new_files = ?, unfinished_files = ? WHERE platform = ? AND username = ?`
+	if _, err := s.db.ExecContext(ctx, query, string(rawAdded), string(rawUnfinished), platform, username); err != nil {
+		return fmt.Errorf("store: new files set: %w", err)
+	}
+	return nil
+}
+
 // Rename moves an account and everything keyed by its handle (posts, sync history) to a new username in one transaction.
 func (s *AccountStore) Rename(ctx context.Context, platform, from, to string) error {
 	tx, err := s.db.BeginTx(ctx, nil)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"idolhub/internal/config"
 	"idolhub/internal/library"
@@ -157,7 +159,11 @@ type mediaDeleteRequest struct {
 	Files    []string `json:"files"`
 }
 
-// handleMediaDelete removes selected files and their thumbnails. A later full resync may fetch them again.
+const (
+	undoWindow  = 15 * time.Second
+	settleRetry = time.Minute
+)
+
 func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 	var req mediaDeleteRequest
 	if err := decodeJSONUpTo(maxBulkBodyBytes, w, r, &req); err != nil {
@@ -169,11 +175,15 @@ func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	var result library.DeleteResult
+	resp := struct {
+		library.DeleteResult
+		Undo  string `json:"undo,omitempty"`
+		Error string `json:"error,omitempty"`
+	}{}
 	err = a.orch.WhileIdle(t.Platform, t.Username, func() (err error) {
-		result, err = t.DeleteSelected(req.Files)
-		if len(result.Gone) > 0 {
-			a.mediaIndex.Removed(t.Platform, t.Username, result)
+		resp.DeleteResult, resp.Undo, err = t.Trash(req.Files, undoWindow)
+		if len(resp.Gone) > 0 {
+			a.mediaIndex.Removed(t.Platform, t.Username, resp.DeleteResult)
 		}
 		return err
 	})
@@ -182,17 +192,107 @@ func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, library.ErrUnavailable) {
+		// Some files may be in the trash already; settling brings them back.
+		time.AfterFunc(settleRetry, func() { a.settleTrash(t) })
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	slog.Info("Deleted selected media", "user", t.Username, "platform", t.Platform, "count", resp.Deleted)
+	if resp.Undo != "" {
+		time.AfterFunc(undoWindow, func() { a.settleTrash(t) })
+	}
+	status := http.StatusOK
+	if err != nil {
+		slog.Warn("Failed to finish deleting media", "user", t.Username, "platform", t.Platform, "error", err)
+		status, resp.Error = http.StatusInternalServerError, "Failed to finish deleting the files"
+	}
+	writeJSON(w, status, resp)
+}
+
+func (a *App) handleMediaUndo(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Undo string `json:"undo"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// claimed before the account is idle: the claim touches no media and keeps a purge or a restart from ending an accepted undo
+	t, err := library.ClaimUndo(req.Undo, config.GetConfig().ThumbnailsDir)
+	switch {
+	case errors.Is(err, library.ErrInvalidName):
+		http.Error(w, "invalid undo token", http.StatusBadRequest)
+		return
+	case errors.Is(err, fs.ErrNotExist):
+		http.Error(w, "the files are already deleted for good", http.StatusGone)
+		return
+	case errors.Is(err, library.ErrUnavailable):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	err = a.orch.WhileIdle(t.Platform, t.Username, func() error {
+		_, err := a.settleNow(t)
+		return err
+	})
+	if errors.Is(err, orchestrator.ErrBusy) {
+		go a.settleTrash(t)
+		writeJSON(w, http.StatusAccepted, map[string]bool{"pending": true})
+		return
+	}
+	if errors.Is(err, library.ErrUnavailable) {
+		time.AfterFunc(settleRetry, func() { a.settleTrash(t) })
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
 	if err != nil {
-		slog.Warn("Failed to update the download archive", "user", t.Username, "platform", t.Platform, "error", err)
-	}
-	slog.Info("Deleted selected media", "user", t.Username, "platform", t.Platform, "count", result.Deleted)
-
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"deleted": result.Deleted, "absent": result.Absent, "failed": result.Failed, "error": "Failed to update the download archive"})
+		slog.Error("Failed to restore deleted media", "user", t.Username, "platform", t.Platform, "error", err)
+		http.Error(w, "some files could not be restored; they are kept and retried at the next start", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, result)
+	slog.Info("Restored deleted media", "user", t.Username, "platform", t.Platform)
+	writeJSON(w, http.StatusOK, map[string]bool{"pending": false})
+}
+
+// settleNow settles an idle account and shows the result in the gallery at once.
+func (a *App) settleNow(t library.Target) (library.Settled, error) {
+	done, err := t.SettleTrash()
+	if err == nil || len(done.Restored) > 0 {
+		a.mediaIndex.Settled(t.Platform, t.Username, done)
+	}
+	return done, err
+}
+
+func (a *App) settleTrash(t library.Target) {
+	var done library.Settled
+	err := a.orch.WhenIdle(context.Background(), t.Platform, t.Username, func() (err error) {
+		done, err = a.settleNow(t)
+		return err
+	})
+	if errors.Is(err, library.ErrUnavailable) {
+		slog.Warn("Deleted media waits for the media disk", "user", t.Username, "platform", t.Platform, "retry_in", settleRetry)
+		time.AfterFunc(settleRetry, func() { a.settleTrash(t) })
+		return
+	}
+	if err != nil {
+		slog.Error("Failed to settle deleted media, retrying at the next start", "user", t.Username, "platform", t.Platform, "error", err)
+	}
+	if !done.Next.IsZero() {
+		time.AfterFunc(time.Until(done.Next), func() { a.settleTrash(t) })
+	}
+}
+
+// recoverTrash settles what the last run left in the trash, once the media disk is there.
+func (a *App) recoverTrash(thumbsDir string) {
+	accounts := library.TrashAccounts(thumbsDir)
+	// Checked after the listing, because without the disk it is empty.
+	if library.CheckDisk() != nil {
+		time.AfterFunc(settleRetry, func() { a.recoverTrash(thumbsDir) })
+		return
+	}
+	for _, t := range accounts {
+		go a.settleTrash(t)
+	}
 }

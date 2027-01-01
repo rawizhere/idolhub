@@ -47,6 +47,8 @@ type snapshot struct {
 	posts              []postEntry
 	text               textIndex
 	media, thumbs      library.Usage
+	// unscanned marks a view made from posts alone, before the first scan of the folder.
+	unscanned bool
 }
 
 type fileEntry struct {

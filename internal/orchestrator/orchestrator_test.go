@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -431,7 +432,12 @@ func TestCancel(t *testing.T) {
 	if f.CancelScrape("twitter", "idol") {
 		t.Error("cancelled an idle target")
 	}
-	runs, err := f.st.Runs.List(context.Background(), "twitter", "idol", 10)
+	// the run is saved after the status changes
+	var runs []store.Run
+	var err error
+	for deadline := time.Now().Add(5 * time.Second); err == nil && len(runs) < 2 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		runs, err = f.st.Runs.List(context.Background(), "twitter", "idol", 10)
+	}
 	if err != nil || len(runs) != 2 || runs[0].Status != "cancelled" {
 		t.Errorf("runs = %+v, %v", runs, err)
 	}
@@ -607,4 +613,98 @@ func TestOverflowDisconnectsEventStream(t *testing.T) {
 	default:
 		t.Fatal("stream still connected")
 	}
+}
+
+func TestNewFilesIncludeUnfinishedSyncs(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "idol"))
+	dir := filepath.Join("downloads", "tiktok", "idol")
+	start := func(file string) call {
+		t.Helper()
+		f.StartScrape("tiktok", "idol", false)
+		c := f.next()
+		if err := errors.Join(os.MkdirAll(dir, 0o755), os.WriteFile(filepath.Join(dir, file), nil, 0o600)); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	check := func(o *Orchestrator, want ...string) {
+		t.Helper()
+		got := o.NewFiles("tiktok", "idol")
+		count := o.GetAllProgress(config.GetConfig().Accounts)[0].NewCount
+		if !slices.Equal(got, want) || count != len(want) {
+			t.Errorf("new files = %v, count %d, want %v", got, count, want)
+		}
+	}
+	finish := func(c call, result error, status string) {
+		t.Helper()
+		c.result <- result
+		f.waitStatus("tiktok", "idol", status)
+	}
+	finish(start("first.mp4"), nil, statusCompleted)
+	finish(start("failed.mp4"), errors.New("network"), statusFailed)
+	finish(start("deleted.mp4"), errors.New("network"), statusFailed)
+	start("cancelled.mp4")
+	check(f.Orchestrator, "first.mp4")
+	f.CancelScrape("tiktok", "idol")
+	f.waitStatus("tiktok", "idol", statusIdle)
+	check(f.Orchestrator, "first.mp4")
+	if err := os.Remove(filepath.Join(dir, "deleted.mp4")); err != nil {
+		t.Fatal(err)
+	}
+
+	f.Orchestrator = New(gallery.NewIndex(f.st.Posts), f.st, f.scrape)
+	f.Open()
+	if err := f.mediaIndex.Invalidate("tiktok", "idol"); err != nil {
+		t.Fatal(err)
+	}
+	check(f.Orchestrator, "first.mp4")
+	finish(start("last.mp4"), nil, statusCompleted)
+	check(f.Orchestrator, "cancelled.mp4", "failed.mp4", "last.mp4")
+
+	finish(start("next.mp4"), nil, statusCompleted)
+	check(f.Orchestrator, "next.mp4")
+
+	c := start("half.mp4")
+	c.opts.OnPage(scraper.Progress{Cursor: "page2"})
+	finish(c, errors.New("network"), statusFailed)
+	start("news.mp4").result <- errors.New("network")
+	finish(f.next(), nil, statusFailed)
+	check(f.Orchestrator, "next.mp4")
+	finish(start("rest.mp4"), nil, statusCompleted)
+	check(f.Orchestrator, "half.mp4", "news.mp4", "rest.mp4")
+
+	write := func(file, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("legacy.mp4", "old video")
+	if err := f.mediaIndex.Invalidate("tiktok", "idol"); err != nil {
+		t.Fatal(err)
+	}
+	finish(start("before.mp4"), nil, statusCompleted)
+	c = start("new.mp4")
+	if err := os.Rename(filepath.Join(dir, "legacy.mp4"), filepath.Join(dir, "renamed.mp4")); err != nil {
+		t.Fatal(err)
+	}
+	finish(c, errors.New("network"), statusFailed)
+
+	c = start("unseen.mp4")
+	if err := os.Rename("downloads", "elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("downloads", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	finish(c, nil, statusCompleted)
+	check(f.Orchestrator, "before.mp4")
+	if err := errors.Join(os.Remove("downloads"), os.Rename("elsewhere", "downloads")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.mediaIndex.Invalidate("tiktok", "idol"); err != nil {
+		t.Fatal(err)
+	}
+	finish(start("after.mp4"), nil, statusCompleted)
+	check(f.Orchestrator, "after.mp4", "new.mp4", "unseen.mp4")
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -55,7 +56,6 @@ func (o *Orchestrator) StartScrape(platform, username string, forceFull bool) Ad
 	}
 	t.forceFull = forceFull
 	t.Logs = []TaskLog{}
-	t.NewCount = 0
 	t.AuthError, t.Error = false, ""
 	o.setStatusLocked(t, statusQueued, 0)
 	o.pending = append(o.pending, t)
@@ -152,7 +152,17 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	}
 	log.Info("Starting sync", "full", full, "resumed", resumed)
 	key := taskKey(platform, username)
-	before := o.mediaIndex.Count(platform, username)
+	o.mu.RLock()
+	before := t.baseline
+	o.mu.RUnlock()
+	known := before != nil
+	if !known {
+		before, known = o.mediaIndex.Sizes(platform, username)
+	}
+	if !known {
+		known = o.mediaIndex.Invalidate(platform, username) == nil
+		before, _ = o.mediaIndex.Sizes(platform, username)
+	}
 
 	opts := scraper.Options{
 		Session:       SessionFor(cfg.Settings, acc),
@@ -184,11 +194,15 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	stop()
 	cancelled := err != nil && ctx.Err() != nil
 
-	if rerr := o.mediaIndex.Invalidate(platform, username); rerr != nil {
+	rerr := o.mediaIndex.Invalidate(platform, username)
+	if rerr != nil {
 		log.Warn("Failed to refresh the gallery", "error", rerr)
 	}
-	after := o.mediaIndex.Count(platform, username)
-	newFiles := max(0, after-before)
+	after, _ := o.mediaIndex.Sizes(platform, username)
+	var added []string
+	if known && rerr == nil {
+		added = addedFiles(before, after)
+	}
 
 	switch {
 	case cancelled:
@@ -197,7 +211,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		log.Error("Sync failed", "error", err)
 		hintSessionRefresh(log, err)
 	default:
-		log.Info("Sync completed", "new_files", newFiles, "total_files", after)
+		log.Info("Sync completed", "new_files", len(added), "total_files", o.mediaIndex.Count(platform, username))
 	}
 
 	o.mu.Lock()
@@ -208,7 +222,22 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		o.blockLocked(platform, username, opts.Session)
 	}
 	if o.targets[key] == t {
-		t.NewCount = newFiles
+		found := slices.Concat(t.unfinished, added)
+		slices.Sort(found)
+		found = slices.DeleteFunc(slices.Compact(found), func(name string) bool {
+			_, ok := after[name]
+			return !ok
+		})
+		switch {
+		case rerr != nil:
+			t.baseline = before
+		case err == nil:
+			t.baseline = nil
+			o.setNewLocked(t, found, nil)
+		default:
+			t.baseline = nil
+			o.setNewLocked(t, t.newFiles, found)
+		}
 		if feedDone {
 			o.dropCheckpointLocked(key)
 			if !t.resyncAgain {
@@ -235,9 +264,31 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 			}
 			o.setStatusLocked(t, statusCompleted, 100)
 		}
-		o.writes = append(o.writes, func() { o.recordRun(platform, username, started, full, newFiles, err, cancelled) })
+		o.writes = append(o.writes, func() { o.recordRun(platform, username, started, full, len(added), err, cancelled) })
 	}
 	o.dispatchLocked()
+}
+
+// addedFiles names the files that are only in after. A file that replaced one of the same size only got a new name.
+func addedFiles(before, after map[string]int64) []string {
+	renamed := map[int64]int{}
+	for name, size := range before {
+		if _, ok := after[name]; !ok {
+			renamed[size]++
+		}
+	}
+	added := []string{}
+	for _, name := range slices.Sorted(maps.Keys(after)) {
+		if _, ok := before[name]; ok {
+			continue
+		}
+		if size := after[name]; renamed[size] > 0 {
+			renamed[size]--
+			continue
+		}
+		added = append(added, name)
+	}
+	return added
 }
 
 func (o *Orchestrator) recordRun(platform, username string, started time.Time, full bool, newFiles int, err error, cancelled bool) {

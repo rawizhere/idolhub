@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 const ttID = "7677938415496662293"
@@ -73,24 +74,6 @@ func TestClearForgetsEverything(t *testing.T) {
 	}
 	if !exists(target.Dir()) {
 		t.Error("empty media folder missing")
-	}
-}
-
-func TestDeleteForgetsTheVideo(t *testing.T) {
-	target, video, previews := tiktokTarget(t)
-	if n, err := target.Delete([]string{video}); n != 1 || err != nil {
-		t.Fatalf("Delete = %d, %v", n, err)
-	}
-	for _, p := range append(previews, target.Path(video)) {
-		if exists(p) {
-			t.Errorf("%s left behind", p)
-		}
-	}
-	if got := archive(t, target); got != "tiktok 7000000000000000001\n" {
-		t.Errorf("archive = %q", got)
-	}
-	if _, err := target.Delete([]string{"../x"}); !errors.Is(err, ErrInvalidName) {
-		t.Errorf("traversal err = %v", err)
 	}
 }
 
@@ -183,7 +166,7 @@ func TestVisibilityAndDeleteCounts(t *testing.T) {
 	if names := target.Names(); len(names) != 1 || names[0] != video {
 		t.Fatalf("names %v", names)
 	}
-	result, err := target.DeleteSelected([]string{video, video, "missing.jpg", "link.jpg"})
+	result, _, err := target.Trash([]string{video, video, "missing.jpg", "link.jpg"}, time.Minute)
 	if err != nil || result.Deleted != 1 || result.Absent != 1 || result.Failed != 1 {
 		t.Fatalf("result %+v, error %v", result, err)
 	}

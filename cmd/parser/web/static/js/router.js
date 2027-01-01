@@ -1,6 +1,6 @@
 import { state } from "./state.js";
 
-// The URL is the source of truth for what is on screen:
+// The URL is the source of truth for what is on screen (view=new and view=recent show every target):
 //   /?t=twitter/name&view=posts&type=video&q=cat&sort=asc&year=2024,2025&month=01&tags=%23a
 // Target and view changes push history entries; filter tweaks replace the current one.
 
@@ -13,6 +13,7 @@ export function readRoute(search = location.search) {
   return {
     target: slash > 0 ? { platform: t.slice(0, slash), username: t.slice(slash + 1) } : null,
     view: ["posts", "settings"].includes(p.get("view")) ? p.get("view") : "grid",
+    feed: slash <= 0 && ["new", "recent"].includes(p.get("view")) ? p.get("view") : "",
     filter: ["image", "video"].includes(p.get("type")) ? p.get("type") : "all",
     query: p.get("q") || "",
     sortAsc: p.get("sort") === "asc",
@@ -32,7 +33,7 @@ function routeFromState() {
     if (state.years.size) p.set("year", [...state.years].join(","));
     if (state.months.size) p.set("month", [...state.months].join(","));
     if (state.tags.size) p.set("tags", [...state.tags].join(","));
-  }
+  } else if (state.feed) p.set("view", state.feed);
   if (state.query) p.set("q", state.query);
   const qs = p.toString();
   return qs ? `/?${qs}` : "/";

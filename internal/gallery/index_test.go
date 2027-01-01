@@ -440,7 +440,7 @@ func TestOwnChangesBeatARunningRefresh(t *testing.T) {
 	}{
 		{"sync", func() { x.file("twitter", "idol", "2024-05-02_10-00-00_b.jpg") }, []string{"2024-05-02_10-00-00_b.jpg", "2024-05-01_10-00-00_a.jpg"}},
 		{"delete", func() {
-			r, err := target.DeleteSelected([]string{"2024-05-01_10-00-00_a.jpg"})
+			r, _, err := target.Trash([]string{"2024-05-01_10-00-00_a.jpg"}, time.Minute)
 			if err != nil {
 				t.Fatal(err)
 			}

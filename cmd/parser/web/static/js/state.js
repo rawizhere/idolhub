@@ -30,6 +30,7 @@ export const state = {
 
   galleryMeta: null,
   view: "grid",
+  feed: "",
   filter: "all",
   query: "",
   sortAsc: false,

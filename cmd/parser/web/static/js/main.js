@@ -16,7 +16,7 @@ import "./theme-toggle.js";
 const scrollArea = document.getElementById("workspace-scroll-area");
 
 onClick({
-  "scroll-top": () => scrollArea.scrollTo({ top: 0, behavior: "smooth" }),
+  "scroll-top": () => scrollArea.scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }),
   "open-add": () => openAddDialog()
 });
 
@@ -81,6 +81,7 @@ scrollArea.addEventListener("scroll", () => {
   const btn = document.getElementById("btn-back-to-top");
   btn.classList.toggle("scale-0", !show);
   btn.classList.toggle("opacity-0", !show);
+  btn.classList.toggle("invisible", !show);
 }, { passive: true });
 
 whenReady(applyRoute);

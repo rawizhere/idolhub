@@ -172,6 +172,49 @@ func TestDeleteMediaWaitsForTheSync(t *testing.T) {
 	}
 }
 
+func TestUndoDuringASyncRestoresTheFileAfterIt(t *testing.T) {
+	h, started, finish := newServer(t)
+	w := do(h, "POST", "/api/media/delete", `{"platform":"twitter","username":"alice","files":["`+aliceFile+`"]}`)
+	var res struct{ Undo string }
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.Undo == "" || exists(filepath.Join(aliceDir, aliceFile)) {
+		t.Fatalf("delete = %d %s", w.Code, w.Body)
+	}
+	do(h, "POST", "/api/scrape/start", `{"platform":"twitter","username":"alice"}`)
+	<-started
+	if w := do(h, "POST", "/api/media/undo", `{"undo":"`+res.Undo+`"}`); w.Code != http.StatusAccepted {
+		t.Fatalf("undo during a sync = %d %s, want 202", w.Code, w.Body)
+	}
+	finish <- struct{}{}
+	for deadline := time.Now().Add(5 * time.Second); !exists(filepath.Join(aliceDir, aliceFile)); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the file never came back")
+		}
+	}
+	if w := do(h, "POST", "/api/media/undo", `{"undo":"`+res.Undo+`"}`); w.Code != http.StatusGone {
+		t.Errorf("second undo = %d, want 410", w.Code)
+	}
+}
+
+func TestRenameSettlesTheTrashUnderTheNewName(t *testing.T) {
+	h, _, _ := newServer(t)
+	do(h, "POST", "/api/media/delete", `{"platform":"twitter","username":"alice","files":["`+aliceFile+`"]}`)
+	batches, _ := filepath.Glob(filepath.Join(aliceDir, ".trash", "*"))
+	if len(batches) != 1 {
+		t.Fatalf("batches = %v", batches)
+	}
+	if err := os.Rename(batches[0], filepath.Join(aliceDir, ".trash", "0000000000001-ABCDEFGHIJKLMNOPQRSTUVWXYZ")); err != nil {
+		t.Fatal(err)
+	}
+	if w := do(h, "PATCH", "/api/accounts/twitter/alice", `{"username":"bob"}`); w.Code != http.StatusOK {
+		t.Fatalf("rename = %d %s", w.Code, w.Body)
+	}
+	for deadline := time.Now().Add(5 * time.Second); exists("downloads/twitter/bob/.trash"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the expired delete was never finished")
+		}
+	}
+}
+
 func TestConfigKeepsSecretsPrivate(t *testing.T) {
 	h, _, _ := newServer(t)
 	post := func(body string, want int) {
@@ -248,24 +291,33 @@ func TestViewsAreFreshAfterOwnWrites(t *testing.T) {
 	}
 	check("sync", "alice", 2, 8)
 
-	do(h, "POST", "/api/media/delete", `{"platform":"twitter","username":"alice","files":["`+aliceFile+`"]}`)
+	var res struct{ Undo string }
+	_ = json.Unmarshal(do(h, "POST", "/api/media/delete", `{"platform":"twitter","username":"alice","files":["`+aliceFile+`"]}`).Body.Bytes(), &res)
 	check("delete", "alice", 1, 4)
+	do(h, "POST", "/api/media/undo", `{"undo":"`+res.Undo+`"}`)
+	check("undo", "alice", 2, 8)
 	do(h, "PATCH", "/api/accounts/twitter/alice", `{"username":"Alice"}`)
-	check("case-only rename", "Alice", 1, 4)
+	check("case-only rename", "Alice", 2, 8)
 	do(h, "PATCH", "/api/accounts/twitter/Alice", `{"username":"bob"}`)
-	check("rename", "bob", 1, 4)
+	check("rename", "bob", 2, 8)
 	do(h, "POST", "/api/scrape/clear", `{"platform":"twitter","username":"bob"}`)
 	check("clear", "bob", 0, 0)
 }
 
 func TestUnavailableDiskRefusesChanges(t *testing.T) {
-	h, _, _ := newServer(t)
+	const trashed = "2024-01-01_03-04-05_0.jpg"
+	h, _, _ := newServer(t, trashed)
 	thumbs := t.TempDir()
 	if w := do(h, "POST", "/api/config", `{"thumbnails_dir":"`+thumbs+`"}`); w.Code != http.StatusOK {
 		t.Fatalf("set the preview folder: %d %s", w.Code, w.Body)
 	}
 	preview := filepath.Join(thumbs, "twitter", "alice", "thumbnails", strings.TrimSuffix(aliceFile, filepath.Ext(aliceFile))+".jpg")
 	writeFile(t, preview)
+	var res struct{ Undo string }
+	w := do(h, "POST", "/api/media/delete", `{"platform":"twitter","username":"alice","files":["`+trashed+`"]}`)
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.Undo == "" {
+		t.Fatalf("delete = %d %s", w.Code, w.Body)
+	}
 	if err := os.Rename(library.Root, "elsewhere"); err != nil {
 		t.Fatal(err)
 	}
@@ -274,6 +326,7 @@ func TestUnavailableDiskRefusesChanges(t *testing.T) {
 	}
 	for _, req := range [][3]string{
 		{"POST", "/api/media/delete", `{"platform":"twitter","username":"alice","files":["` + aliceFile + `"]}`},
+		{"POST", "/api/media/undo", `{"undo":"` + res.Undo + `"}`},
 		{"POST", "/api/scrape/clear", `{"platform":"twitter","username":"alice"}`},
 		{"PATCH", "/api/accounts/twitter/alice", `{"username":"bob"}`},
 	} {

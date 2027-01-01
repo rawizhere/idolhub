@@ -40,16 +40,18 @@ function enterTarget(target, route) {
   return shown;
 }
 
-export async function goOverview({ push = true, query = "" } = {}) {
+export async function goOverview({ push = true, query = "", feed = "" } = {}) {
   if (!(await confirmLeave())) return;
   closeViewer();
   setSelecting(false);
   state.target = null;
   state.query = query;
+  state.feed = query ? "" : feed;
   hideTargetChrome();
   setSearchBox(query);
   renderDashboardSidebar();
   updateTerminal();
+  $("workspace-scroll-area").scrollTop = 0;
   if (query) renderGlobalSearchResults(query);
   else renderOverviewDashboard();
   syncUrl({ push });
@@ -62,7 +64,7 @@ export function applyRoute() {
   if (target) enterTarget(target, route);
   else {
     if (route.target) toast(`@${route.target.username} is not in your targets any more.`, "info");
-    goOverview({ push: false, query: route.query });
+    goOverview({ push: false, query: route.query, feed: route.feed });
   }
 }
 
@@ -72,6 +74,7 @@ const runSearch = debounce((value) => {
     return;
   }
   state.query = value;
+  state.feed = "";
   syncUrl();
   if (value) renderGlobalSearchResults(value);
   else renderOverviewDashboard();
@@ -87,6 +90,7 @@ onInput({
 
 onClick({
   "go-overview": () => goOverview(),
+  "open-feed": (el) => goOverview({ feed: el.dataset.feed }),
   "clear-search": () => {
     setSearchBox("");
     runSearch("");
