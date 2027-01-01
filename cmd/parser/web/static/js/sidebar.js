@@ -4,7 +4,7 @@ import { timeAgo, toast, toastError, confirmDialog, escapeHtml, platformBadgeCla
 import { startSyncApi, cancelSyncApi, clearFolderApi, deleteAccountApi } from "./api.js";
 import { goTarget, goOverview } from "./nav.js";
 import { showTarget } from "./gallery.js";
-import { openSettings, toastSyncError } from "./settings.js";
+import { fixCookies, toastSyncError } from "./settings.js";
 import { renderPauseState } from "./target-settings.js";
 import { loadProgress } from "./sse.js";
 import { platforms } from "./platforms.js";
@@ -51,7 +51,7 @@ function cardHTML(target) {
        </button>`;
 
   const authFix = target.auth_error
-    ? `<button data-action="fix-cookies" data-platform="${p}" class="flex-shrink-0 text-xs font-bold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 px-1.5 py-1 rounded-md hover:bg-rose-100 dark:hover:bg-rose-950 cursor-pointer" title="Authentication error — update cookies">Fix cookies</button>`
+    ? `<button data-action="fix-cookies" data-username="${u}" data-platform="${p}" class="flex-shrink-0 text-xs font-bold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 px-1.5 py-1 rounded-md hover:bg-rose-100 dark:hover:bg-rose-950 cursor-pointer" title="Authentication error — update cookies">Fix cookies</button>`
     : "";
 
   const progress = prog
@@ -278,7 +278,7 @@ onClick({
   "select-target": (el) => goTarget(el.dataset.username, el.dataset.platform),
   "quick-sync": (el) => startSync(el.dataset.username, el.dataset.platform),
   "cancel-target": (el) => cancelSync(el.dataset.username, el.dataset.platform),
-  "fix-cookies": (el) => openSettings(el.dataset.platform),
+  "fix-cookies": (el) => fixCookies(el.dataset.platform, el.dataset.username),
   "sync-active": withActive(t => startSync(t.username, t.platform)),
   "cancel-active": withActive(t => cancelSync(t.username, t.platform)),
   "full-resync-active": withActive(t => fullResync(t.username, t.platform)),

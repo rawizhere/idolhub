@@ -22,8 +22,9 @@ export async function goTarget(username, platform, { push = true, view = "" } = 
   const target = findTarget(username, platform);
   if (!target || !(await confirmLeave())) return;
   closeSidebar();
-  enterTarget(target, view ? { ...readRoute(""), view } : null);
+  const shown = enterTarget(target, view ? { ...readRoute(""), view } : null);
   syncUrl({ push });
+  await shown;
 }
 
 function enterTarget(target, route) {
@@ -31,11 +32,12 @@ function enterTarget(target, route) {
   const wasOther = !state.target || state.target.username !== target.username || state.target.platform !== target.platform;
   state.target = state.target && !wasOther ? state.target : null;
   showTargetChrome(target);
-  showTarget(target, route).then(() => setSearchBox(state.query));
+  const shown = showTarget(target, route).then(() => setSearchBox(state.query));
   setSearchBox(route ? route.query : (wasOther ? "" : state.query));
   renderDashboardSidebar();
   updateTerminal();
   if (wasOther) $("workspace-scroll-area").scrollTop = 0;
+  return shown;
 }
 
 export async function goOverview({ push = true, query = "" } = {}) {

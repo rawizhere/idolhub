@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -75,8 +76,7 @@ func openSelection(platform, username string, names []string) (library.Target, e
 	return openTarget(platform, username)
 }
 
-// handleMediaZip streams the selected files as an uncompressed zip; media is already compressed.
-// It takes a regular form post so the browser handles the download natively. With check=1 it only validates the request.
+// handleMediaZip takes a form post and streams an uncompressed zip; with check=1 it only reports files it cannot read.
 func (a *App) handleMediaZip(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBulkBodyBytes)
 	if err := r.ParseForm(); err != nil {
@@ -94,6 +94,17 @@ func (a *App) handleMediaZip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.PostForm.Get("check") != "" {
+		unreadable := slices.DeleteFunc(names, func(name string) bool {
+			f, err := t.OpenMedia(name)
+			if err == nil {
+				_ = f.Close()
+			}
+			return err == nil
+		})
+		if len(unreadable) > 0 {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "Could not read " + strconv.Itoa(len(unreadable)) + " of the selected files", "files": unreadable})
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

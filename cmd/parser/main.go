@@ -34,8 +34,7 @@ import (
 var staticAssets embed.FS
 
 const (
-	maxBodyBytes = 1 << 20
-	// a bulk request names up to maxBulkFiles files
+	maxBodyBytes     = 1 << 20
 	maxBulkBodyBytes = 32 << 20
 )
 

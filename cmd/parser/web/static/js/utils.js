@@ -87,7 +87,6 @@ export const toastError = (message, label, run) => toast(message, "error", 15000
 export function toast(message, type = "info", timeout = 3500, action = null) {
   const container = hostToasts();
   if (!container) return;
-  // a failure that repeats, such as polling a stopped server, replaces its earlier toast
   if (action) [...container.children].find(t => t.dataset.message === message)?.remove();
   const svgPaths = {
     success: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
