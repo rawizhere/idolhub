@@ -182,6 +182,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 
 	o.mediaIndex.Invalidate(platform, username)
 	added := files.AddedSince(before)
+	onDisk := files.Infos()
 
 	switch {
 	case cancelled:
@@ -202,6 +203,14 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		o.blockLocked(platform, username, opts.Session)
 	}
 	if o.targets[key] == t {
+		found := slices.Concat(t.unfinished, added)
+		slices.Sort(found)
+		found = slices.DeleteFunc(slices.Compact(found), func(name string) bool { return onDisk[name] == nil })
+		if err == nil {
+			o.setNewLocked(t, found, nil)
+		} else {
+			o.setNewLocked(t, t.newFiles, found)
+		}
 		switch {
 		case cancelled:
 			t.UpdatedAt = t.watermark
@@ -212,7 +221,6 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 			o.setStatusLocked(t, statusFailed, 100)
 		default:
 			t.watermark, t.UpdatedAt = started, started
-			o.setNewLocked(t, added)
 			if full {
 				t.backfilled = acc.SaveText
 			}

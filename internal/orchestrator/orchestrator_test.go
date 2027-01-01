@@ -537,40 +537,49 @@ func TestOverflowDisconnectsEventStream(t *testing.T) {
 	}
 }
 
-func TestNewFilesStayUntilTheNextSyncCompletes(t *testing.T) {
+func TestNewFilesIncludeUnfinishedSyncs(t *testing.T) {
 	f := newFixture(t, acc("tiktok", "idol"))
-	sync := func(name string, result error, status string) {
+	dir := filepath.Join("downloads", "tiktok", "idol")
+	start := func(file string) call {
 		t.Helper()
 		f.StartScrape("tiktok", "idol", false)
 		c := f.next()
-		dir := filepath.Join("downloads", "tiktok", "idol")
-		if err := errors.Join(os.MkdirAll(dir, 0o755), os.WriteFile(filepath.Join(dir, name), nil, 0o600)); err != nil {
+		if err := errors.Join(os.MkdirAll(dir, 0o755), os.WriteFile(filepath.Join(dir, file), nil, 0o600)); err != nil {
 			t.Fatal(err)
 		}
-		c.result <- result
-		f.waitStatus("tiktok", "idol", status)
+		return c
 	}
-	check := func(o *Orchestrator, want string) {
+	check := func(o *Orchestrator, want ...string) {
 		t.Helper()
 		got := o.NewFiles("tiktok", "idol")
 		count := o.GetAllProgress(config.GetConfig().Accounts)[0].NewCount
-		if len(got) != 1 || got[0] != want || count != 1 {
-			t.Errorf("new files = %v, count %d, want %s", got, count, want)
+		if !slices.Equal(got, want) || count != len(want) {
+			t.Errorf("new files = %v, count %d, want %v", got, count, want)
 		}
 	}
-	sync("first.mp4", nil, statusCompleted)
-	sync("second.mp4", errors.New("network"), statusFailed)
-	check(f.Orchestrator, "first.mp4")
-	f.StartScrape("tiktok", "idol", false)
-	f.next()
+	finish := func(c call, result error, status string) {
+		t.Helper()
+		c.result <- result
+		f.waitStatus("tiktok", "idol", status)
+	}
+	finish(start("first.mp4"), nil, statusCompleted)
+	finish(start("failed.mp4"), errors.New("network"), statusFailed)
+	finish(start("deleted.mp4"), errors.New("network"), statusFailed)
+	start("cancelled.mp4")
 	check(f.Orchestrator, "first.mp4")
 	f.CancelScrape("tiktok", "idol")
 	f.waitStatus("tiktok", "idol", statusIdle)
+	check(f.Orchestrator, "first.mp4")
+	if err := os.Remove(filepath.Join(dir, "deleted.mp4")); err != nil {
+		t.Fatal(err)
+	}
 
-	restarted := New(gallery.NewIndex(f.st.Posts), f.st, nil)
-	restarted.Open()
-	check(restarted, "first.mp4")
+	f.Orchestrator = New(gallery.NewIndex(f.st.Posts), f.st, f.scrape)
+	f.Open()
+	check(f.Orchestrator, "first.mp4")
+	finish(start("last.mp4"), nil, statusCompleted)
+	check(f.Orchestrator, "cancelled.mp4", "failed.mp4", "last.mp4")
 
-	sync("third.mp4", nil, statusCompleted)
-	check(f.Orchestrator, "third.mp4")
+	finish(start("next.mp4"), nil, statusCompleted)
+	check(f.Orchestrator, "next.mp4")
 }

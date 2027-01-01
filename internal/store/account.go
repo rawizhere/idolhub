@@ -165,29 +165,33 @@ func (s *AccountStore) SetSyncInfo(ctx context.Context, platform, username, stat
 	return nil
 }
 
-// NewFiles names the files that the last completed sync added.
-func (s *AccountStore) NewFiles(ctx context.Context, platform, username string) ([]string, error) {
-	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT new_files FROM accounts WHERE platform = ? AND username = ?`, platform, username).Scan(&raw)
+// NewFiles names the files that the last completed sync added, and those of the unfinished syncs since then.
+func (s *AccountStore) NewFiles(ctx context.Context, platform, username string) (added, unfinished []string, err error) {
+	var rawAdded, rawUnfinished string
+	err = s.db.QueryRowContext(ctx, `SELECT new_files, unfinished_files FROM accounts WHERE platform = ? AND username = ?`, platform, username).Scan(&rawAdded, &rawUnfinished)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return nil, nil, nil
+	}
+	if err == nil {
+		err = errors.Join(json.Unmarshal([]byte(rawAdded), &added), json.Unmarshal([]byte(rawUnfinished), &unfinished))
 	}
 	if err != nil {
-		return nil, fmt.Errorf("store: new files get: %w", err)
+		return nil, nil, fmt.Errorf("store: new files get: %w", err)
 	}
-	var names []string
-	if err := json.Unmarshal([]byte(raw), &names); err != nil {
-		return nil, fmt.Errorf("store: new files get: %w", err)
-	}
-	return names, nil
+	return added, unfinished, nil
 }
 
-func (s *AccountStore) SetNewFiles(ctx context.Context, platform, username string, names []string) error {
-	raw, err := json.Marshal(names)
+func (s *AccountStore) SetNewFiles(ctx context.Context, platform, username string, added, unfinished []string) error {
+	rawAdded, err := json.Marshal(added)
 	if err != nil {
 		return fmt.Errorf("store: new files set: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE accounts SET new_files = ? WHERE platform = ? AND username = ?`, string(raw), platform, username); err != nil {
+	rawUnfinished, err := json.Marshal(unfinished)
+	if err != nil {
+		return fmt.Errorf("store: new files set: %w", err)
+	}
+	query := `UPDATE accounts SET new_files = ?, unfinished_files = ? WHERE platform = ? AND username = ?`
+	if _, err := s.db.ExecContext(ctx, query, string(rawAdded), string(rawUnfinished), platform, username); err != nil {
 		return fmt.Errorf("store: new files set: %w", err)
 	}
 	return nil
