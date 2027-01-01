@@ -46,6 +46,24 @@ func (s *PostStore) DeleteMediaScan(ctx context.Context, platform, username stri
 	return nil
 }
 
+// MediaFiles lists the platform, username and name of every media file that a post refers to.
+func (s *PostStore) MediaFiles(ctx context.Context) ([][3]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT p.platform, p.username, m.file FROM post_media m JOIN posts p ON p.id = m.post_id WHERE m.file <> ''`)
+	if err != nil {
+		return nil, fmt.Errorf("store: media file list: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out [][3]string
+	for rows.Next() {
+		var f [3]string
+		if err := rows.Scan(&f[0], &f[1], &f[2]); err != nil {
+			return nil, fmt.Errorf("store: media file list: %w", err)
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
 const mediaMarkerKey = "media_marker_recorded"
 
 // MediaMarkerRecorded reports whether the media disk ever got its marker file.

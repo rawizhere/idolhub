@@ -37,8 +37,12 @@ func newFixture(t *testing.T) fixture {
 	if err := config.LoadConfig(st); err != nil {
 		t.Fatal(err)
 	}
-	library.MarkerExpected.Store(false)
-	return fixture{NewIndex(st.Posts), st, t}
+	x := NewIndex(st.Posts)
+	x.Load(context.Background())
+	if err := x.MarkDisk(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return fixture{x, st, t}
 }
 
 func (f fixture) file(platform, username, name string) {
@@ -255,7 +259,23 @@ func TestSearchMatchesOldSearch(t *testing.T) {
 		x.snaps[keyOf(acc.Platform, acc.Username)] = newSnapshot(library.Target{Platform: acc.Platform, Username: acc.Username}, files, rows)
 	}
 
+	var long []string
+	for i := range maxCachedWords + 100 {
+		long = append(long, fmt.Sprintf("word%dend", i))
+	}
+	longFile := library.File{Name: "2024-04-01_10-00-00_long.jpg"}
+	accounts = append(accounts, Account{"twitter", "long"})
+	x.snaps[keyOf("twitter", "long")] = newSnapshot(library.Target{Platform: "twitter", Username: "long"}, []library.File{longFile},
+		[]store.Post{{ExternalID: "1", Text: strings.Join(long, " "), Media: []store.PostMedia{{File: longFile.Name}}}})
+
 	old := oldFiles(x.Index, accounts)
+	for _, last := range []string{"", " wrd599end", " missing"} {
+		query := strings.Join(long, " ") + last
+		got, total := x.Search(accounts, query)
+		if want, wantTotal := oldSearch(old, query); total != wantTotal || !reflect.DeepEqual(got, want) {
+			t.Errorf("long query ending in %q = %d files, want %d", last, total, wantTotal)
+		}
+	}
 	overLimit := 0
 	for range 10000 {
 		var parts []string
@@ -319,7 +339,6 @@ func TestUnavailableDiskKeepsTheLibrary(t *testing.T) {
 	}
 	check("empty mount point", x.Index)
 
-	library.MarkerExpected.Store(false)
 	restarted := NewIndex(x.st.Posts)
 	restarted.Load(context.Background())
 	check("restart", restarted)
@@ -330,12 +349,11 @@ func TestUnavailableDiskKeepsTheLibrary(t *testing.T) {
 		t.Fatal(err)
 	}
 	move("elsewhere", library.Root)
-	if err := os.Remove(filepath.Join(library.Root, ".idolhub")); err != nil {
-		t.Fatal(err)
+	move(filepath.Join(library.Root, ".idolhub"), "marker")
+	if err := x.Invalidate("twitter", "idol"); !errors.Is(err, library.ErrUnavailable) {
+		t.Errorf("media without the marker = %v, want ErrUnavailable", err)
 	}
-	if err := x.Invalidate("twitter", "idol"); err != nil {
-		t.Errorf("a backup restored without the marker: %v", err)
-	}
+	move("marker", filepath.Join(library.Root, ".idolhub"))
 	for _, acc := range accounts {
 		if err := os.RemoveAll(filepath.Join(library.Root, acc.Platform, acc.Username)); err != nil {
 			t.Fatal(err)
@@ -344,6 +362,66 @@ func TestUnavailableDiskKeepsTheLibrary(t *testing.T) {
 	x.Refresh(context.Background())
 	if got := x.Recent(accounts, 24); len(got) != 0 {
 		t.Errorf("folders deleted outside the app still show %v", names(got))
+	}
+}
+
+func TestFirstMarkNeedsAKnownFile(t *testing.T) {
+	x := newFixture(t)
+	x.post("idol", "1", "2024-05-01 10:00", "stage", "2024-05-01_10-00-00_a.jpg")
+	if _, err := x.st.DB.Exec(`DELETE FROM settings`); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(library.Root, ".idolhub")
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string) {
+		t.Helper()
+		dir := filepath.Join(library.Root, "twitter", "idol")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("2020-01-01_10-00-00_leftover.jpg")
+	if err := x.MarkDisk(context.Background()); !errors.Is(err, library.ErrUnavailable) {
+		t.Errorf("a wrong folder = %v, want ErrUnavailable", err)
+	}
+	if recorded, err := x.st.Posts.MediaMarkerRecorded(context.Background()); recorded || err != nil {
+		t.Errorf("a wrong folder was recorded: %v, %v", recorded, err)
+	}
+	write("2024-05-01_10-00-00_a.jpg")
+	if err := x.MarkDisk(context.Background()); err != nil {
+		t.Errorf("the mounted library: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestRefreshDuringARenameLosesNoFiles(t *testing.T) {
+	x := newFixture(t)
+	x.file("twitter", "idol", "2024-05-01_10-00-00_a.jpg")
+	x.post("idol", "1", "2024-05-01 10:00", "stage", "2024-05-01_10-00-00_a.jpg")
+	target, err := library.Open("twitter", "idol", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.Rename("star"); err != nil {
+		t.Fatal(err)
+	}
+	x.Refresh(context.Background())
+	if err := x.st.Accounts.Rename(context.Background(), "twitter", "idol", "star"); err != nil {
+		t.Fatal(err)
+	}
+	x.Renamed("twitter", "idol", "star")
+	if got := x.Recent([]Account{{"twitter", "star"}}, 24); len(got) != 1 || got[0].Caption != "stage" {
+		t.Errorf("after the rename: %+v, want the file with its post", got)
+	}
+	if x.get("twitter", "idol") != nil {
+		t.Error("the old name still has a view")
 	}
 }
 

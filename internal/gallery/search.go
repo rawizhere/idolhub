@@ -9,8 +9,8 @@ import (
 	"github.com/agnivade/levenshtein"
 )
 
-// maxQueryWords is above the number of words in any real caption; later words are ignored.
-const maxQueryWords = 500
+// maxCachedWords bounds the memory of one query; later words are compared every time.
+const maxCachedWords = 500
 
 const (
 	wordUnknown uint8 = iota
@@ -52,6 +52,7 @@ type queryWord struct {
 	text  string
 	runes int
 	typos int
+	cache bool
 	seen  []uint8
 }
 
@@ -62,12 +63,9 @@ func (x *textIndex) matcher(query string) matcher {
 		if used[w] {
 			continue
 		}
-		if len(used) == maxQueryWords {
-			break
-		}
 		used[w] = true
 		n := utf8.RuneCountInString(w)
-		m.query = append(m.query, queryWord{text: w, runes: n, typos: typosAllowed(n)})
+		m.query = append(m.query, queryWord{text: w, runes: n, typos: typosAllowed(n), cache: len(m.query) < maxCachedWords})
 	}
 	return m
 }
@@ -100,19 +98,26 @@ func (m matcher) near(w *queryWord, st searchText) bool {
 	if w.typos == 0 {
 		return false
 	}
-	if w.seen == nil {
+	if w.cache && w.seen == nil {
 		w.seen = make([]uint8, len(m.index.vocab))
 	}
 	for _, id := range m.index.words[st.from:st.to] {
-		if w.seen[id] == wordUnknown {
-			w.seen[id] = wordFar
+		state := wordUnknown
+		if w.cache {
+			state = w.seen[id]
+		}
+		if state == wordUnknown {
+			state = wordFar
 			word := m.index.vocab[id]
 			diff := utf8.RuneCountInString(word) - w.runes
 			if max(diff, -diff) <= w.typos && levenshtein.ComputeDistance(word, w.text) <= w.typos {
-				w.seen[id] = wordNear
+				state = wordNear
+			}
+			if w.cache {
+				w.seen[id] = state
 			}
 		}
-		if w.seen[id] == wordNear {
+		if state == wordNear {
 			return true
 		}
 	}

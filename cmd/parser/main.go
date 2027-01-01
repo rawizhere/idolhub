@@ -280,19 +280,36 @@ func main() {
 	// Before any sync: a scrape of an unmigrated account would adopt and rename the same files concurrently.
 
 	thumbsDir := cfg.ThumbnailsDir
-	for _, u := range scraper.MigrateInstagramVideoNames(migCtx, st.Posts, thumbsDir) {
-		refreshGallery(mediaIndex, "instagram", u)
+	diskErr := mediaIndex.MarkDisk(migCtx)
+	for _, migrate := range []func(){
+		func() {
+			for _, u := range scraper.MigrateInstagramVideoNames(migCtx, st.Posts, thumbsDir) {
+				refreshGallery(mediaIndex, "instagram", u)
+			}
+		},
+		func() {
+			for _, u := range scraper.MigrateTikTokNames(thumbsDir) {
+				refreshGallery(mediaIndex, "tiktok", u)
+			}
+		},
+		func() { scraper.LinkPostFiles(migCtx, st.Posts, thumbsDir, orch.RequestFullResync) },
+	} {
+		if diskErr == nil {
+			diskErr = library.CheckDisk()
+		}
+		if diskErr == nil {
+			migrate()
+		}
 	}
-	for _, u := range scraper.MigrateTikTokNames(thumbsDir) {
-		refreshGallery(mediaIndex, "tiktok", u)
-	}
-	scraper.LinkPostFiles(migCtx, st.Posts, thumbsDir, orch.RequestFullResync)
 	var background sync.WaitGroup
 	background.Go(func() { mediaIndex.Run(migCtx) })
-	integrityFailed, migrate := false, true
-	if migCtx.Err() == nil {
+	integrityFailed := false
+	if migCtx.Err() == nil && diskErr == nil {
 		affected, err := library.QuarantineIncomplete(thumbsDir, func(platform, user string, fn func() error) error {
 			if err := migCtx.Err(); err != nil {
+				return err
+			}
+			if err := library.CheckDisk(); err != nil {
 				return err
 			}
 			if err := orch.RequireFullResync(platform, user); err != nil {
@@ -304,23 +321,30 @@ func main() {
 			refreshGallery(mediaIndex, t.Platform, t.Username)
 		}
 		if errors.Is(err, library.ErrUnavailable) {
-			slog.Error("Skipping the media migrations until the next start", "error", err)
-			migrate = false
+			diskErr = err
 		} else if err != nil {
 			slog.Error("Media integrity check failed", "error", err)
 			integrityFailed = true
 			migCancel()
 		}
 	}
+	if diskErr != nil && migCtx.Err() == nil {
+		slog.Error("Skipping the media migrations until the next start", "error", diskErr)
+	}
 	if migCtx.Err() == nil {
 		orch.Open()
 	}
 
 	guard := func(platform, username string, fn func() error) error {
-		return orch.WhenIdle(migCtx, platform, username, fn)
+		return orch.WhenIdle(migCtx, platform, username, func() error {
+			if err := library.CheckDisk(); err != nil {
+				return err
+			}
+			return fn()
+		})
 	}
 	background.Go(func() {
-		if migCtx.Err() != nil || !migrate {
+		if migCtx.Err() != nil || diskErr != nil {
 			return
 		}
 		background.Go(func() { library.MigrateThumbnails(thumbsDir, guard) })
@@ -365,7 +389,7 @@ func main() {
 
 func refreshGallery(index *gallery.Index, platform, username string) {
 	if err := index.Invalidate(platform, username); err != nil {
-		slog.Warn("Failed to refresh the gallery, keeping the last known files", "platform", platform, "user", username, "error", err)
+		slog.Warn("Failed to refresh the gallery", "platform", platform, "user", username, "error", err)
 	}
 }
 

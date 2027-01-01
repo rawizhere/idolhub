@@ -178,7 +178,7 @@ func MigrateVideoCodecs(ctx context.Context, thumbsDir string, guard library.Gua
 			slog.Info("Transcoded video to H.264", "user", j.target.Username, "platform", j.target.Platform, "file", j.name, "progress", progress)
 		}
 	}
-	if ctx.Err() == nil && probeFailed == 0 && failed == 0 {
+	if ctx.Err() == nil && probeFailed == 0 && failed == 0 && library.CheckDisk() == nil {
 		if err := os.MkdirAll(library.Root, 0755); err == nil {
 			_ = os.WriteFile(marker, []byte("2\n"), 0644)
 		}

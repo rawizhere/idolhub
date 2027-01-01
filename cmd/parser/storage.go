@@ -56,7 +56,7 @@ func (a *App) handleQuarantineClear(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, status, err.Error())
 		return
 	}
-	a.mediaIndex.RefreshVolume()
+	a.mediaIndex.QuarantineCleared()
 	slog.Info("Cleared quarantined media")
 	w.WriteHeader(http.StatusNoContent)
 }

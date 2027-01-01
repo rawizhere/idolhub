@@ -57,8 +57,9 @@ func newServer(t *testing.T) (h http.Handler, started chan scraper.Options, fini
 	if w := do(h, "POST", "/api/accounts", `{"platform":"twitter","username":"alice"}`); w.Code != http.StatusCreated {
 		t.Fatalf("create account: %d %s", w.Code, w.Body)
 	}
-	writeFile(t, filepath.Join(aliceDir, aliceFile))
 	index.Load(context.Background())
+	writeFile(t, filepath.Join(aliceDir, aliceFile))
+	index.Refresh(context.Background())
 	return h, started, finish
 }
 

@@ -69,6 +69,10 @@ func MigrateTwitterOrigPhotos(ctx context.Context, settings *store.SettingsStore
 		}
 
 		jobs := collectTwitterOrigJobs(t)
+		if library.CheckDisk() != nil {
+			allDone = false
+			break
+		}
 		if len(jobs) == 0 {
 			doneAccounts[username] = true
 			saveTwitterOrigProgress(ctx, settings, doneAccounts)
@@ -133,7 +137,7 @@ func MigrateTwitterOrigPhotos(ctx context.Context, settings *store.SettingsStore
 		}
 	}
 
-	if allDone && ctx.Err() == nil {
+	if allDone && ctx.Err() == nil && library.CheckDisk() == nil {
 		if err := settings.Set(ctx, twitterOrigMigrationKey, "done"); err != nil {
 			slog.Warn("Twitter orig migration: failed to mark done", "error", err)
 		} else {

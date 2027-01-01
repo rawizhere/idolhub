@@ -93,6 +93,7 @@ func BenchmarkGallery(b *testing.B) {
 			st, accounts := newBenchLibrary(b, scale)
 			x := NewIndex(st.Posts)
 			x.Load(context.Background())
+			x.Refresh(context.Background())
 			requests := []struct {
 				name string
 				run  func()

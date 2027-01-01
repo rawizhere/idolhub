@@ -21,7 +21,6 @@ import (
 
 const (
 	refreshEvery  = 9 * time.Minute
-	firstScanWait = 30 * time.Second
 	restoreAtOnce = 4
 )
 
@@ -31,9 +30,8 @@ type Index struct {
 	scan  func(context.Context, library.Target) (library.Scan, error)
 	// ctx stops the scans that Invalidate starts; Load sets it.
 	ctx       context.Context
-	firstScan sync.WaitGroup
-	measuring sync.Mutex
 	tickets   atomic.Uint64
+	volumeDue chan struct{}
 
 	// publishing keeps the saved scans and the views in the same order.
 	publishing sync.Mutex
@@ -56,6 +54,7 @@ func NewIndex(posts *store.PostStore) *Index {
 		posts:     posts,
 		scan:      func(ctx context.Context, t library.Target) (library.Scan, error) { return t.Scan(ctx) },
 		ctx:       context.Background(),
+		volumeDue: make(chan struct{}, 1),
 		snaps:     map[string]*snapshot{},
 		published: map[string]uint64{},
 	}
@@ -131,11 +130,7 @@ func (x *Index) Volume() Volume {
 
 func (x *Index) Load(ctx context.Context) {
 	x.ctx = ctx
-	recorded, err := x.posts.MediaMarkerRecorded(ctx)
-	if err != nil {
-		slog.Warn("Failed to read whether the media disk is marked", "error", err)
-	}
-	library.MarkerExpected.Store(recorded)
+	library.MarkerExpected.Store(true)
 	scans, err := x.posts.MediaScans(ctx)
 	if err != nil {
 		slog.Warn("Failed to load the saved media scans", "error", err)
@@ -151,20 +146,36 @@ func (x *Index) Load(ctx context.Context) {
 		})
 	}
 	_ = group.Wait()
-	if len(scans) > 0 {
-		return
+}
+
+// MarkDisk checks the media disk and gives a library that never had a marker file its first one.
+func (x *Index) MarkDisk(ctx context.Context) error {
+	recorded, err := x.posts.MediaMarkerRecorded(ctx)
+	if err != nil {
+		return err
 	}
-	done := make(chan struct{})
-	x.firstScan.Go(func() {
-		defer close(done)
-		x.Refresh(ctx)
-	})
-	select {
-	case <-done:
-	case <-ctx.Done():
-	case <-time.After(firstScanWait):
-		slog.Warn("The media disk is slow, starting without a complete gallery")
+	if recorded {
+		return library.CheckDisk()
 	}
+	files, err := x.posts.MediaFiles(ctx)
+	if err != nil {
+		return err
+	}
+	known := map[string]bool{}
+	for _, f := range files {
+		known[library.FileKey(f[0], f[1], f[2])] = true
+	}
+	x.mu.RLock()
+	for _, s := range x.snaps {
+		for _, f := range s.files {
+			known[library.FileKey(s.platform, s.username, f.name)] = true
+		}
+	}
+	x.mu.RUnlock()
+	if err := library.MarkDisk(known); err != nil {
+		return err
+	}
+	return x.posts.RecordMediaMarker(ctx)
 }
 
 func (x *Index) restore(m store.MediaScan) error {
@@ -186,9 +197,20 @@ func (x *Index) restore(m store.MediaScan) error {
 	return nil
 }
 
-// Run rescans the library now and then every refreshEvery. It returns when ctx ends and no scan of its own or of Load is left.
+// Run rescans the library now and then every refreshEvery. It returns when ctx ends and its scans stopped.
 func (x *Index) Run(ctx context.Context) {
-	x.firstScan.Wait()
+	var measuring sync.WaitGroup
+	defer measuring.Wait()
+	measuring.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-x.volumeDue:
+				x.measureVolume(ctx)
+			}
+		}
+	})
 	next := time.NewTicker(refreshEvery)
 	defer next.Stop()
 	for ctx.Err() == nil {
@@ -202,11 +224,11 @@ func (x *Index) Run(ctx context.Context) {
 
 // Refresh rescans every known account, one after another.
 func (x *Index) Refresh(ctx context.Context) {
-	if err := library.CheckDisk(); err != nil {
+	if err := x.MarkDisk(ctx); err != nil {
 		slog.Warn("Skipping the gallery refresh, keeping the last known files", "error", err)
 		return
 	}
-	x.RefreshVolume()
+	x.volumeChanged()
 	seen := map[string]bool{}
 	for _, acc := range x.accounts() {
 		key := keyOf(acc.Platform, acc.Username)
@@ -215,7 +237,7 @@ func (x *Index) Refresh(ctx context.Context) {
 		}
 		seen[key] = true
 		if err := x.rescan(ctx, acc.Platform, acc.Username); err != nil && ctx.Err() == nil {
-			slog.Warn("Failed to refresh the gallery, keeping the last known files", "platform", acc.Platform, "user", acc.Username, "error", err)
+			slog.Warn("Failed to refresh the gallery", "platform", acc.Platform, "user", acc.Username, "error", err)
 		}
 	}
 }
@@ -237,11 +259,10 @@ func (x *Index) accounts() []Account {
 	return out
 }
 
-// Invalidate rescans an account after its files changed. On an error the old view stays.
+// Invalidate rescans an account after its files changed. The old view stays unless only saving the new one failed.
 func (x *Index) Invalidate(platform, username string) error {
-	err := x.rescan(x.ctx, platform, username)
-	x.RefreshVolume()
-	return err
+	x.volumeChanged()
+	return x.rescan(x.ctx, platform, username)
 }
 
 // Removed takes deleted files out of an account's view and reads its posts again, without a scan.
@@ -276,18 +297,24 @@ func (x *Index) Renamed(platform, from, to string) {
 
 func (x *Index) change(platform, from, to string, edit func(*library.Scan)) {
 	if err := x.tryChange(platform, from, to, edit); err != nil {
-		slog.Warn("Failed to update the gallery, keeping the last known files", "platform", platform, "user", to, "error", err)
+		slog.Warn("Failed to update the gallery", "platform", platform, "user", to, "error", err)
 	}
 }
 
 func (x *Index) tryChange(platform, from, to string, edit func(*library.Scan)) error {
 	x.publishing.Lock()
 	s := x.get(platform, from)
-	if s == nil {
+	sameKey := keyOf(platform, from) == keyOf(platform, to)
+	// A refresh during a rename finds the old folder already gone and leaves a view without files.
+	if s == nil || from != to && len(s.files) == 0 {
 		x.publishing.Unlock()
-		return x.Invalidate(platform, to)
+		err := x.Invalidate(platform, to)
+		if s != nil && !sameKey {
+			err = errors.Join(err, x.Invalidate(platform, from))
+		}
+		return err
 	}
-	defer x.RefreshVolume()
+	defer x.volumeChanged()
 	defer x.publishing.Unlock()
 	t, err := library.Open(platform, configured(platform, to), "")
 	if err != nil {
@@ -296,26 +323,42 @@ func (x *Index) tryChange(platform, from, to string, edit func(*library.Scan)) e
 	scan := s.scan()
 	edit(&scan)
 	ticket := x.tickets.Add(1)
-	if err := x.publishLocked(ticket, t, &scan); err != nil || keyOf(platform, from) == keyOf(platform, to) {
+	err = x.publishLocked(ticket, t, &scan)
+	if sameKey {
 		return err
 	}
-	old, err := library.Open(platform, from, "")
-	if err != nil {
-		return err
+	old, oerr := library.Open(platform, from, "")
+	if oerr != nil {
+		return errors.Join(err, oerr)
 	}
-	return x.publishLocked(ticket, old, nil)
+	return errors.Join(err, x.publishLocked(ticket, old, nil))
 }
 
-// RefreshVolume measures the quarantine folder and the free space.
-func (x *Index) RefreshVolume() {
-	x.measuring.Lock()
-	defer x.measuring.Unlock()
+// QuarantineCleared shows an empty quarantine folder at once.
+func (x *Index) QuarantineCleared() {
+	x.mu.Lock()
+	x.volume.Quarantine = library.Usage{}
+	x.mu.Unlock()
+	x.volumeChanged()
+}
+
+// volumeChanged lets Run measure the disk, because the walk through the quarantine folder can be slow.
+func (x *Index) volumeChanged() {
+	select {
+	case x.volumeDue <- struct{}{}:
+	default:
+	}
+}
+
+func (x *Index) measureVolume(ctx context.Context) {
 	if library.CheckDisk() != nil {
 		return
 	}
-	quarantine, err := library.QuarantineUsage(x.ctx)
-	if err != nil {
+	quarantine, err := library.QuarantineUsage(ctx)
+	if err != nil && ctx.Err() == nil {
 		slog.Warn("Failed to measure the quarantine folder", "error", err)
+	}
+	if err != nil {
 		return
 	}
 	v := Volume{FreeBytes: library.FreeBytes(), Quarantine: quarantine}
@@ -354,16 +397,10 @@ func (x *Index) rescan(ctx context.Context, platform, username string) error {
 	if missing {
 		return x.publishLocked(ticket, t, nil)
 	}
-	if len(scan.Files) > 0 && !library.MarkerExpected.Load() {
-		if err := x.posts.RecordMediaMarker(context.Background()); err != nil {
-			return err
-		}
-		library.MarkerExpected.Store(true)
-	}
 	return x.publishLocked(ticket, t, &scan)
 }
 
-// publishLocked replaces an account's view and its saved scan. A nil scan means that the account has no folder.
+// publishLocked replaces an account's view and its saved scan, and a failed save still shows the new view. A nil scan means no folder.
 func (x *Index) publishLocked(ticket uint64, t library.Target, scan *library.Scan) error {
 	ctx, key := context.Background(), keyOf(t.Platform, t.Username)
 	if ticket < x.published[key] {
@@ -382,9 +419,6 @@ func (x *Index) publishLocked(ticket uint64, t library.Target, scan *library.Sca
 	} else {
 		err = x.saveScan(ctx, t, known)
 	}
-	if err != nil {
-		slog.Warn("Failed to save a media scan", "platform", t.Platform, "user", t.Username, "error", err)
-	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.published[key] = ticket
@@ -393,7 +427,7 @@ func (x *Index) publishLocked(ticket uint64, t library.Target, scan *library.Sca
 	} else {
 		x.snaps[key] = s
 	}
-	return nil
+	return err
 }
 
 func (x *Index) saveScan(ctx context.Context, t library.Target, scan library.Scan) error {
