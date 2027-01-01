@@ -1,7 +1,10 @@
 package scraper
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -113,6 +116,13 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		return fmt.Errorf("update download archive: %w", err)
 	}
 
+	postLog := files.Path(ytdlpPostLog)
+	if t.SaveText {
+		if _, err := saveLoggedPosts(ctx, t, opts, files, postLog); err != nil {
+			return err
+		}
+	}
+
 	// Snapshot existing filenames before yt-dlp runs so only newly downloaded videos are probed.
 	before := make(map[string]bool)
 	for _, name := range files.Names() {
@@ -153,8 +163,12 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		}
 	}
 
+	if t.SaveText {
+		cmd = cmd.PrintToFile("video:%(.{id,title,description,upload_date})j", postLog)
+	}
+
 	if !lastSync.IsZero() {
-		cmd = cmd.PlaylistItems(":50")
+		cmd = cmd.PlaylistItems(ytdlpRecentItems(time.Since(lastSync)))
 	} else if opts.MaxPosts > 0 {
 		cmd = cmd.PlaylistItems(fmt.Sprintf(":%d", opts.MaxPosts))
 	}
@@ -188,23 +202,12 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		slog.Warn("Failed to update the download archive", "platform", platform, "user", username, "error", err)
 	}
 
-	saveErrors := 0
-	if t.SaveText && result != nil && ctx.Err() == nil {
-		infos, perr := result.GetExtractedInfo()
-		if perr != nil {
-			slog.Warn("failed to parse yt-dlp JSON output", "platform", platform, "user", username, "error", perr)
-		} else if posts := collectYTDLPPosts(infos, videoFiles(files)); len(posts) > 0 {
-			saved := 0
-			for _, p := range posts {
-				if err := opts.savePost(ctx, t, p); err != nil {
-					slog.Warn("Failed to save post to store", "platform", platform, "user", username, "external_id", p.ExternalID, "error", err)
-					saveErrors++
-				} else {
-					saved++
-				}
-			}
-			slog.Info("Saved video posts metadata", "platform", platform, "user", username, "count", saved)
-		}
+	// The archive already skips the finished videos next time, so their posts are saved even when the sync was cancelled.
+	var saveErr error
+	if t.SaveText {
+		saved, err := saveLoggedPosts(context.WithoutCancel(ctx), t, opts, files, postLog)
+		saveErr = err
+		slog.Info("Saved video posts metadata", "platform", platform, "user", username, "count", saved)
 	}
 
 	files.EnsureVideoThumbnails()
@@ -231,13 +234,54 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 			return fmt.Errorf("yt-dlp exited with code %d: %s", result.ExitCode, reason)
 		}
 	}
-	if saveErrors > 0 {
-		return fmt.Errorf("yt-dlp: %d posts failed to save, keeping watermark for retry", saveErrors)
+	if saveErr != nil {
+		return saveErr
 	}
 
 	slog.Info("yt-dlp video scraping completed successfully", "platform", platform, "user", username)
 	opts.OnProgress(90)
 	return nil
+}
+
+// shortcut: more new videos than this between two syncs need a full sync, raise it when an account posts that much
+func ytdlpRecentItems(sinceLastSync time.Duration) string {
+	if sinceLastSync > 3*24*time.Hour {
+		return ":500"
+	}
+	return ":50"
+}
+
+// ytdlpPostLog is where yt-dlp writes the text of each video before it downloads the file, so a crash cannot lose it.
+const ytdlpPostLog = ".posts.jsonl"
+
+func saveLoggedPosts(ctx context.Context, t Target, opts Options, files library.Target, path string) (int, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read the yt-dlp post log: %w", err)
+	}
+	var infos []*ytdlp.ExtractedInfo
+	for line := range bytes.Lines(raw) {
+		var info ytdlp.ExtractedInfo
+		if err := json.Unmarshal(line, &info); err != nil {
+			slog.Warn("Skipping an unreadable line of the yt-dlp post log", "platform", t.Platform, "user", t.Username)
+			continue
+		}
+		infos = append(infos, &info)
+	}
+	saved := 0
+	for _, p := range collectYTDLPPosts(infos, videoFiles(files)) {
+		if err := opts.savePost(ctx, t, p); err != nil {
+			return saved, fmt.Errorf("yt-dlp: a post failed to save, it will be retried: %w", err)
+		}
+		saved++
+	}
+	if err := os.Remove(path); err != nil {
+		return saved, fmt.Errorf("remove the yt-dlp post log: %w", err)
+	}
+	return saved, nil
 }
 
 // ytdlpDateAfter formats cutoff as UTC minus 1 day to avoid timezone edge misses; the archive deduplicates overlap.

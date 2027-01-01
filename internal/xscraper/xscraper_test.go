@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -174,7 +175,7 @@ func TestSendGivesUpOnCancel(t *testing.T) {
 func TestTimelineClosesAfterCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	ch := testScraper(t).GetTweets(ctx, "idol", 10)
+	ch := testScraper(t).GetTweets(ctx, "idol", "", 10)
 	timeout := time.After(5 * time.Second)
 	for {
 		select {
@@ -184,6 +185,58 @@ func TestTimelineClosesAfterCancel(t *testing.T) {
 			}
 		case <-timeout:
 			t.Fatal("the channel stayed open after the cancel")
+		}
+	}
+}
+
+func TestTimelinePages(t *testing.T) {
+	tweets := func(ids ...string) (out []*Tweet) {
+		for _, id := range ids {
+			out = append(out, &Tweet{ID: id})
+		}
+		return out
+	}
+	pages := map[string]struct {
+		tweets []*Tweet
+		next   string
+	}{
+		"":  {tweets("5", "4"), "a"},
+		"a": {nil, "b"},
+		"b": {tweets("3"), "c"},
+		"c": {nil, "d"},
+		"d": {nil, "e"},
+		"e": {nil, "f"},
+		"f": {nil, "g"},
+		"g": {nil, "h"},
+		"h": {tweets("never read"), ""},
+	}
+	read := func(cursor string, max int) (got []string) {
+		vars := map[string]any{}
+		if cursor != "" {
+			vars["cursor"] = cursor
+		}
+		ch := make(chan *TweetResult, 10)
+		readPages(t.Context(), ch, vars, max, func() ([]*Tweet, string, error) {
+			cursor, _ := vars["cursor"].(string)
+			return pages[cursor].tweets, pages[cursor].next, nil
+		})
+		close(ch)
+		for r := range ch {
+			got = append(got, r.ID+">"+r.Next)
+		}
+		return got
+	}
+	for _, c := range []struct {
+		cursor string
+		max    int
+		want   []string
+	}{
+		{"", 10, []string{"5>", "4>a", "3>c"}},
+		{"a", 10, []string{"3>c"}},
+		{"", 1, []string{"5>", "4>a"}},
+	} {
+		if got := read(c.cursor, c.max); !slices.Equal(got, c.want) {
+			t.Errorf("from %q, max %d: %v, want %v", c.cursor, c.max, got, c.want)
 		}
 	}
 }

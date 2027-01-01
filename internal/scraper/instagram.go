@@ -52,6 +52,7 @@ type igDirectItem struct {
 	// SoleVideo marks the only video of its post. Its MediaID is then the post id, so the startup migration, which
 	// knows posts but not carousel slides, names it the same way, and a legacy CDN-token file can be adopted as it.
 	SoleVideo bool
+	page      *feedPage
 }
 
 // igRendition is one size of an image or video.
@@ -103,6 +104,9 @@ func bestURL(rs []igRendition) string {
 	return slices.MaxFunc(rs, func(a, b igRendition) int { return cmp.Compare(a.Width*a.Height, b.Width*b.Height) }).URL
 }
 
+// igMaxPinned is how many old posts a profile can pin above its new ones.
+const igMaxPinned = 3
+
 func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 	username, lastSync, maxPosts := t.Username, opts.cutoff(), opts.MaxPosts
 	numWorkers := 5
@@ -138,9 +142,12 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 	jobs := make(chan igDirectItem, 1000)
 	postsSaved := 0
 	saveErrors := 0
+	pages := &feedPages{report: opts.OnPage}
 
 	pool := download.Start(ctx, jobs, numWorkers, func(ctx context.Context, item igDirectItem) download.Result {
-		return downloadInstagramDirectMedia(ctx, item, fileIdx, cdnClient)
+		res := downloadInstagramDirectMedia(ctx, item, fileIdx, cdnClient)
+		pages.finish(item.page, res != download.Failed)
+		return res
 	})
 	// abort drains the workers; a feed that stopped early is never a success, or the caller advances the watermark past unseen posts.
 	abort := func(err error) error {
@@ -149,11 +156,11 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 		return err
 	}
 
-	var nextMaxID string
+	nextMaxID := opts.Resume.Cursor
 	page := 0
 	reachedOldPosts := false
 	consecutiveOldPosts := 0
-	taken := 0
+	taken := opts.Resume.Taken
 	for {
 		if ctx.Err() != nil {
 			return abort(ctx.Err())
@@ -182,6 +189,7 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 
 		log.Info("Instagram feed page parsed", "page", page, "items", len(feedPage.Edges), "has_next_page", feedPage.PageInfo.HasNextPage)
 		opts.OnProgress(50)
+		current := pages.begin()
 
 		for _, edge := range feedPage.Edges {
 			item := edge.Node
@@ -202,8 +210,7 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 
 			if isOlderThanLastSync {
 				consecutiveOldPosts++
-				// Require 3 consecutive older posts to bypass up to 3 pinned posts at the top of the grid.
-				if consecutiveOldPosts >= 3 {
+				if consecutiveOldPosts > igMaxPinned {
 					reachedOldPosts = true
 					break
 				}
@@ -226,6 +233,8 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 				if !t.wants(entry.IsVideo) {
 					continue
 				}
+				entry.page = current
+				pages.add(current)
 				select {
 				case jobs <- entry:
 				case <-ctx.Done():
@@ -242,6 +251,7 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 				}); err != nil {
 					log.Warn("Failed to save post to store", "media_id", item.ID, "error", err)
 					saveErrors++
+					pages.fail(current)
 				} else {
 					postsSaved++
 				}
@@ -259,6 +269,7 @@ func scrapeInstagram(ctx context.Context, t Target, opts Options) error {
 			break
 		}
 		nextMaxID = pageInfo.EndCursor
+		pages.end(current, Progress{Cursor: nextMaxID, Taken: taken})
 
 		// Rate-limit with jitter between pages
 		if err := igLimiter.Wait(ctx); err != nil {

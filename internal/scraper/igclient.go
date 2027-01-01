@@ -375,6 +375,11 @@ func isIGStaleBody(body []byte) bool {
 	return strings.HasPrefix(trimmed, "<") || strings.HasPrefix(trimmed, "for (;;);")
 }
 
+func isIGRejection(body []byte) bool {
+	text := strings.ToLower(string(body))
+	return strings.Contains(text, "login") || strings.HasPrefix(strings.TrimSpace(text), "for (;;);")
+}
+
 func igErrorReason(body []byte) string {
 	var msg struct {
 		Message string `json:"message"`
@@ -395,6 +400,9 @@ func classifyIGStatus(status int, body []byte, what string) error {
 	switch {
 	case status == fhttp.StatusOK:
 		if isIGStaleBody(body) {
+			if !isIGRejection(body) {
+				return fmt.Errorf("%s returned a page instead of data", label)
+			}
 			return fmt.Errorf("%w: %s returned a non-JSON response (stale request identity or session rejected)", ErrAuthExpired, label)
 		}
 		return nil
