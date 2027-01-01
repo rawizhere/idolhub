@@ -300,6 +300,35 @@ func TestRejectedSessionStopsTheQueue(t *testing.T) {
 	f.sync("twitter", "b", nil)
 }
 
+func TestFailureReasonIsReported(t *testing.T) {
+	f := newFixture(t, acc("twitter", "a"), acc("tiktok", "b"))
+	f.sync("twitter", "a", fmt.Errorf("%w: test", scraper.ErrNoSession))
+	if p := f.progress("twitter", "a"); !p.AuthError || p.Error != "no saved session: test" {
+		t.Errorf("progress = %+v", p)
+	}
+	f.sync("tiktok", "b", errors.New("network"))
+	f.wg.Wait()
+
+	if err := config.LoadConfig(f.st); err != nil {
+		t.Fatal(err)
+	}
+	again := fixture{t: t, st: f.st, Orchestrator: New(f.mediaIndex, f.st, f.scrape)}
+	again.Open()
+	defer again.Shutdown(t.Context())
+	if p := again.progress("tiktok", "b"); p.AuthError || p.Error != "network" {
+		t.Errorf("after a restart = %+v", p)
+	}
+
+	f.ResetSessionBlock("twitter", "")
+	if f.progress("twitter", "a").AuthError {
+		t.Error("new cookies still count as rejected")
+	}
+	f.sync("twitter", "a", nil)
+	if p := f.progress("twitter", "a"); p.Error != "" {
+		t.Errorf("a good sync kept the error %q", p.Error)
+	}
+}
+
 func TestRateLimitDoesNotPause(t *testing.T) {
 	f := newFixture(t, acc("instagram", "a"))
 	f.sync("instagram", "a", scraper.ErrRateLimited)
@@ -336,6 +365,47 @@ func TestReplacedSessionIsNotPaused(t *testing.T) {
 	c.result <- scraper.ErrAuthExpired
 	f.waitStatus("twitter", "a", statusFailed)
 	f.sync("twitter", "a", nil)
+}
+
+func TestStuckCheckpointIsDropped(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "idol"))
+	f.StartScrape("tiktok", "idol", true)
+	c := f.next()
+	c.opts.OnPage(scraper.Progress{Cursor: "page2"})
+	c.result <- errors.New("network")
+	f.waitStatus("tiktok", "idol", statusFailed)
+	for range maxStalls {
+		f.StartScrape("tiktok", "idol", false)
+		if news := f.next(); news.opts.Resume.Cursor != "" || news.opts.ForceFull {
+			t.Fatalf("new posts first, got %+v", news.opts)
+		} else {
+			news.result <- nil
+		}
+		tail := f.next()
+		if tail.opts.Resume.Cursor != "page2" || !tail.opts.ForceFull {
+			t.Fatalf("the rest = %+v, want it from page2", tail.opts)
+		}
+		tail.result <- errors.New("bad cursor")
+		f.waitStatus("tiktok", "idol", statusFailed)
+	}
+	if c := f.sync("tiktok", "idol", nil); c.opts.Resume.Cursor != "" || !c.opts.ForceFull {
+		t.Errorf("want the full sync from the top, got %+v", c.opts)
+	}
+}
+
+func TestChangedOptionsRestartTheFeed(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "idol"))
+	f.StartScrape("tiktok", "idol", true)
+	c := f.next()
+	c.opts.OnPage(scraper.Progress{Cursor: "page2"})
+	c.result <- errors.New("network")
+	f.waitStatus("tiktok", "idol", statusFailed)
+	changed := acc("tiktok", "idol")
+	changed.SinceDate = "2026-01-01"
+	f.setAccounts(changed)
+	if c := f.sync("tiktok", "idol", nil); c.opts.Resume.Cursor != "" {
+		t.Errorf("resumed with other options: %+v", c.opts)
+	}
 }
 
 func TestCancel(t *testing.T) {
@@ -518,6 +588,9 @@ func TestAdmissionAndPersistedPause(t *testing.T) {
 	if got := again.StartScrape("twitter", "u", false); got != Blocked {
 		t.Fatal(got)
 	}
+	if !again.GetAllProgress(config.GetConfig().Accounts)[0].AuthError {
+		t.Error("a paused session is not reported after a restart")
+	}
 }
 
 func TestOverflowDisconnectsEventStream(t *testing.T) {
@@ -582,4 +655,13 @@ func TestNewFilesIncludeUnfinishedSyncs(t *testing.T) {
 
 	finish(start("next.mp4"), nil, statusCompleted)
 	check(f.Orchestrator, "next.mp4")
+
+	c := start("half.mp4")
+	c.opts.OnPage(scraper.Progress{Cursor: "page2"})
+	finish(c, errors.New("network"), statusFailed)
+	start("news.mp4").result <- errors.New("network")
+	finish(f.next(), nil, statusFailed)
+	check(f.Orchestrator, "next.mp4")
+	finish(start("rest.mp4"), nil, statusCompleted)
+	check(f.Orchestrator, "half.mp4", "news.mp4", "rest.mp4")
 }

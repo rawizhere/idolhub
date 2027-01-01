@@ -303,7 +303,6 @@ func TestGalleryLoadsUpToTheLinkedFile(t *testing.T) {
 		return strings.Count(body, "data-filename="), next
 	}
 	first, firstNext := tiles("/gallery/twitter/alice?sort=desc")
-	// newest first, so _100 is on page 3 of 5
 	got, next := tiles("/gallery/twitter/alice?sort=desc&file=2023-05-06_07-08-09_100.jpg")
 	if got != 3*first || !strings.Contains(next, "/page/4?") || strings.Contains(next, "file=") {
 		t.Errorf("linked file: %d tiles, next %q, want %d tiles and page 4", got, next, 3*first)
@@ -332,5 +331,24 @@ func TestBulkRequestsTakeThousandsOfFiles(t *testing.T) {
 	body, _ := json.Marshal(mediaDeleteRequest{Platform: "twitter", Username: "alice", Files: names})
 	if w := do(h, "POST", "/api/media/delete", string(body)); w.Code != http.StatusOK || exists(filepath.Join(aliceDir, aliceFile)) {
 		t.Errorf("delete: %d %.200s", w.Code, w.Body)
+	}
+}
+
+func TestZipCheckNamesUnreadableFiles(t *testing.T) {
+	h, _, _ := newServer(t)
+	check := func(files string) *httptest.ResponseRecorder {
+		form := url.Values{"platform": {"twitter"}, "username": {"alice"}, "files": {files}, "check": {"1"}}
+		r := httptest.NewRequest("POST", "/api/media/zip", strings.NewReader(form.Encode()))
+		r.Host = "localhost"
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := check(aliceFile); w.Code != http.StatusNoContent {
+		t.Errorf("readable file: %d %s", w.Code, w.Body)
+	}
+	if w := check(aliceFile + ",gone.jpg"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `["gone.jpg"]`) {
+		t.Errorf("missing file: %d %s", w.Code, w.Body)
 	}
 }

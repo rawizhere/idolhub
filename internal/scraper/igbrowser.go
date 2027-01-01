@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 
 	"idolhub/internal/igbrowser"
 )
@@ -124,15 +126,29 @@ func (b *igBrowserClient) resolveUserID(ctx context.Context, username string) (s
 	return resolveUserIDShared(ctx, b, username)
 }
 
-// OwnID checks the sidecar session and reads its ds_user_id.
-func (b *igBrowserClient) OwnID(ctx context.Context) error {
-	st, err := b.sc.Status(ctx)
+var sidecarRestore sync.Mutex
+
+func sidecarSession(ctx context.Context, sc *igbrowser.Client, saved string) (*igbrowser.Status, error) {
+	sidecarRestore.Lock()
+	defer sidecarRestore.Unlock()
+	st, err := sc.Status(ctx)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("check the sidecar session: %w", err)
 	}
-	if st.Session != "ok" {
-		return fmt.Errorf("%w: sidecar session is %s", ErrAuthExpired, st.Session)
+	if st.Session != "ok" && st.Session != "rejected" && saved != "" {
+		slog.Warn("The sidecar browser lost its Instagram cookies, restoring the saved ones", "platform", "instagram")
+		if err := sc.ImportCookies(ctx, saved); err != nil {
+			return nil, fmt.Errorf("restore the Instagram session: %w", err)
+		}
+		if st, err = sc.Status(ctx); err != nil {
+			return nil, fmt.Errorf("check the restored session: %w", err)
+		}
 	}
-	b.ownID = st.DsUserID
-	return nil
+	switch st.Session {
+	case "ok":
+		return st, nil
+	case "rejected":
+		return nil, fmt.Errorf("%w: instagram logged the sidecar session out", ErrAuthExpired)
+	}
+	return nil, fmt.Errorf("%w: the sidecar browser has no Instagram login and the saved cookies do not restore it", ErrNoSession)
 }

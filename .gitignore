@@ -60,3 +60,4 @@ downloads/
 
 # --- Baselines ---
 .golden/
+__pycache__/

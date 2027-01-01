@@ -46,7 +46,11 @@ type TaskProgress struct {
 	MediaCount int       `json:"media_count"`
 	NewCount   int       `json:"new_count"`
 	AuthError  bool      `json:"auth_error"`
-	Paused     bool      `json:"paused"`
+	// Error says why the last sync failed; it is empty after a good one.
+	Error  string `json:"error,omitempty"`
+	Paused bool   `json:"paused"`
+	// LastSuccess is when the last complete sync started; UpdatedAt also moves with every log line.
+	LastSuccess time.Time `json:"last_success"`
 }
 
 // SSEEvent pushed to all connected SSE clients
@@ -90,21 +94,22 @@ type Orchestrator struct {
 	stop      context.CancelFunc
 	wg        sync.WaitGroup
 
-	writeMu    sync.Mutex
-	writes     []func()
-	wake       chan struct{}
-	nextSync   time.Time
-	mu         sync.RWMutex
-	open       bool
-	renames    int
-	held       map[string]bool
-	targets    map[string]*target
-	pending    []*target
-	running    map[string]*target
-	blockUntil map[string]time.Time
-	fullResync map[string]bool
-	globalLogs []TaskLog
-	lastSync   time.Time
+	writeMu     sync.Mutex
+	writes      []func()
+	wake        chan struct{}
+	nextSync    time.Time
+	mu          sync.RWMutex
+	open        bool
+	renames     int
+	held        map[string]bool
+	targets     map[string]*target
+	pending     []*target
+	running     map[string]*target
+	blockUntil  map[string]time.Time
+	fullResync  map[string]bool
+	checkpoints map[string]checkpoint
+	globalLogs  []TaskLog
+	lastSync    time.Time
 }
 
 func taskKey(platform, username string) string {
@@ -115,23 +120,24 @@ func taskKey(platform, username string) string {
 func New(mediaIndex *gallery.Index, st *store.Store, scrape ScrapeFunc) *Orchestrator {
 	ctx, stop := context.WithCancel(context.Background())
 	return &Orchestrator{
-		scrape:     scrape,
-		mediaIndex: mediaIndex,
-		accounts:   st.Accounts,
-		posts:      st.Posts,
-		settings:   st.Settings,
-		runs:       st.Runs,
-		events:     newSSEHub(),
-		logEvents:  make(chan logEvent, 4096),
-		ctx:        ctx,
-		stop:       stop,
-		held:       make(map[string]bool),
-		targets:    make(map[string]*target),
-		running:    make(map[string]*target),
-		blockUntil: loadBlocks(st.Settings),
-		wake:       make(chan struct{}, 1),
-		fullResync: loadFullResync(st.Settings),
-		lastSync:   time.Now(),
+		scrape:      scrape,
+		mediaIndex:  mediaIndex,
+		accounts:    st.Accounts,
+		posts:       st.Posts,
+		settings:    st.Settings,
+		runs:        st.Runs,
+		events:      newSSEHub(),
+		logEvents:   make(chan logEvent, 4096),
+		ctx:         ctx,
+		stop:        stop,
+		held:        make(map[string]bool),
+		targets:     make(map[string]*target),
+		running:     make(map[string]*target),
+		blockUntil:  loadBlocks(st.Settings),
+		wake:        make(chan struct{}, 1),
+		fullResync:  loadFullResync(st.Settings),
+		checkpoints: loadCheckpoints(st.Settings),
+		lastSync:    time.Now(),
 	}
 }
 
@@ -204,6 +210,11 @@ func (o *Orchestrator) syncTargetsLocked() {
 			slog.Warn("Failed to load the new files of the last sync", "user", acc.Username, "platform", acc.Platform, "error", err)
 		}
 		t.NewCount, t.newFiles, t.unfinished = len(added), added, unfinished
+		if t.Status == statusFailed {
+			if runs, err := o.runs.List(o.ctx, acc.Platform, acc.Username, 1); err == nil && len(runs) > 0 {
+				t.Error = runs[0].Error
+			}
+		}
 		if t.Status == "" || t.active() {
 			t.Status = statusIdle
 			o.persistLocked(t)
@@ -219,6 +230,7 @@ func (o *Orchestrator) syncTargetsLocked() {
 		}
 		delete(o.targets, key)
 	}
+	o.pruneCheckpointsLocked(current)
 	known := len(o.fullResync)
 	maps.DeleteFunc(o.fullResync, func(key string, _ bool) bool { return !current[key] })
 	if len(o.fullResync) != known {
@@ -320,7 +332,10 @@ func (o *Orchestrator) WhenIdle(ctx context.Context, platform, username string, 
 func (o *Orchestrator) ResetTarget(platform, username string) {
 	o.mu.Lock()
 	defer o.unlockAndPersist()
-	if t, ok := o.targets[taskKey(platform, username)]; ok {
+	key := taskKey(platform, username)
+	o.dropCheckpointLocked(key)
+	if t, ok := o.targets[key]; ok {
+		t.resyncAgain = t.active()
 		t.watermark, t.UpdatedAt = time.Time{}, time.Time{}
 		t.backfilled = false
 		o.setNewLocked(t, nil, nil)
@@ -370,6 +385,11 @@ func (o *Orchestrator) renameLocked(platform, from, to string) {
 		o.blockUntil[newKey] = until
 		o.saveBlocksLocked()
 	}
+	if cp, ok := o.checkpoints[oldKey]; ok {
+		delete(o.checkpoints, oldKey)
+		o.checkpoints[newKey] = cp
+		o.saveCheckpointsLocked()
+	}
 	if o.fullResync[oldKey] {
 		delete(o.fullResync, oldKey)
 		o.fullResync[newKey] = true
@@ -382,10 +402,14 @@ func (o *Orchestrator) GetAllProgress(accounts []config.Account) []TaskProgress 
 	result := make([]TaskProgress, len(accounts))
 	o.mu.RLock()
 	for i, acc := range accounts {
-		result[i] = TaskProgress{Username: acc.Username, Platform: acc.Platform, Status: statusIdle, Logs: []TaskLog{}, UpdatedAt: acc.LastSyncTime}
+		result[i] = TaskProgress{Username: acc.Username, Platform: acc.Platform, Status: statusIdle, Logs: []TaskLog{}, UpdatedAt: acc.LastSyncTime, LastSuccess: acc.LastSyncTime}
 		if t, ok := o.targets[taskKey(acc.Platform, acc.Username)]; ok {
 			result[i] = t.TaskProgress
+			result[i].LastSuccess = t.watermark
 			result[i].Logs = slices.Clone(t.Logs[max(0, len(t.Logs)-10):])
+		}
+		if _, blocked := o.blockedLocked(acc.Platform, acc.Username); blocked {
+			result[i].AuthError = true
 		}
 		result[i].Paused = acc.Paused
 	}
@@ -467,6 +491,7 @@ func (o *Orchestrator) RequireFullResync(platform, username string) error {
 	if t := o.running[key]; t != nil {
 		t.resyncAgain = true
 	}
+	o.dropCheckpointLocked(key)
 	o.fullResync[key] = true
 	result := o.saveFullResyncLocked()
 	o.unlockAndPersist()

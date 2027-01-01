@@ -2,7 +2,7 @@ import { state } from "./state.js";
 import { onClick } from "./actions.js";
 import { toast, keepFocus, escapeHtml, platformBadgeClass, safeUrl, timeAgo } from "./utils.js";
 import { startSyncApi, fetchGlobalSearch, fetchRecent } from "./api.js";
-import { initVideoHoverPreviews, openLinkedSlide } from "./gallery.js";
+import { initVideoHoverPreviews, openOverviewSlide } from "./gallery.js";
 import { toastSyncError } from "./settings.js";
 import { platforms, platformLabel } from "./platforms.js";
 import { createFeed, feedOf } from "./feed.js";
@@ -62,8 +62,17 @@ export async function syncAll() {
   }
 }
 
+async function syncPlatform(platform) {
+  const targets = state.cachedProgress.filter(t => t.platform === platform && !t.paused);
+  const results = await Promise.allSettled(targets.map(t => startSyncApi(t.username, false, platform)));
+  const failed = results.find(r => r.status === "rejected");
+  if (failed) toastSyncError(failed.reason, () => syncPlatform(platform));
+  else toast(`Sync started for ${platformLabel(platform)}`, "success", 2500);
+}
+
 onClick({
   "sync-all": () => syncAll(),
+  "sync-platform": (el) => syncPlatform(el.dataset.platform),
   "retry-search": () => renderGlobalSearchResults(state.query),
   "retry-overview": () => renderOverviewDashboard()
 });
@@ -79,7 +88,7 @@ function mediaCard(f, { showCaption = true } = {}) {
   return `
     <div class="group relative flex flex-col overflow-hidden rounded-xl border border-slate-200 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 shadow-xs hover:border-[#ff9900]/50 transition-colors">
       <a class="gallery-item pswp-item block w-full relative aspect-square overflow-hidden bg-slate-100 dark:bg-zinc-950 video-preview-tile" href="${fileUrl}" title="${escapeHtml(f.filename)}"
-         data-filename="${escapeHtml(f.filename)}" data-date="${escapeHtml(f.date)}" data-caption="${escapeHtml(f.caption)}"
+         data-account="${escapeHtml(`${f.platform}/${f.username}`)}" data-filename="${escapeHtml(f.filename)}" data-date="${escapeHtml(f.date)}" data-caption="${escapeHtml(f.caption)}"
          ${isVideo ? `data-pswp-type="video" data-video-src="${fileUrl}"` : ""}>
         <img src="${thumbUrl}" alt="${escapeHtml(f.filename)}" loading="lazy" decoding="async" class="w-full h-full object-cover group-hover:scale-103 transition-transform duration-200 block"/>
         ${isVideo ? `<span class="absolute ${captioned ? "bottom-2" : "top-2"} right-2 z-20 w-6 h-6 rounded-full bg-black/65 text-white flex items-center justify-center" aria-label="Video"><svg viewBox="0 0 24 24" fill="currentColor" class="w-3 h-3"><path d="M8 5v14l11-7z"></path></svg></span>` : ""}
@@ -116,6 +125,7 @@ export async function renderGlobalSearchResults(query) {
           <p class="text-xs max-w-sm">${q.length < 2 ? "Type at least two characters." : "No file names, dates, captions or hashtags matched across your targets."}</p>
           <button data-action="clear-search" class="btn-link mt-2">Clear search</button>
         </div>`;
+      openOverviewSlide();
       return;
     }
     const total = data.total_files || files.length;
@@ -133,7 +143,7 @@ export async function renderGlobalSearchResults(query) {
         </div>
       </div>`;
     initVideoHoverPreviews(container);
-    openLinkedSlide(container);
+    openOverviewSlide();
   } catch (err) {
     if (err.name === "AbortError") return;
     container.innerHTML = `<div class="py-12 text-center text-xs font-semibold text-rose-700 dark:text-rose-400">Search failed: ${escapeHtml(err.message)} <button data-action="retry-search" class="btn-link ml-1">Retry</button></div>`;
@@ -172,11 +182,44 @@ function sessionPills() {
     const h = cookieHealth(p) || { tone: "muted", text: "Loading…" };
     const authErrors = state.cachedProgress.filter(t => t.platform === p && t.auth_error).length;
     const tone = authErrors ? "bad" : h.tone;
-    const text = authErrors ? `${authErrors} target${authErrors > 1 ? "s" : ""} rejected — refresh cookies` : h.text;
+    const text = authErrors ? `${authErrors} target${authErrors > 1 ? "s" : ""} without a session, update cookies` : h.text;
     const label = tone === "ok" ? platformLabel(p) : `${platformLabel(p)} · ${text}`;
     return `<button data-action="fix-cookies" data-platform="${p}" title="${escapeHtml(text)}" class="tap text-xs font-semibold px-2.5 py-1 rounded-full border cursor-pointer hover:brightness-110 ${tones[tone]}">${escapeHtml(label)}</button>`;
   }).join("");
   return `<div class="flex items-center gap-2 flex-wrap"><span class="text-xs font-semibold text-slate-500 dark:text-zinc-400">Sessions</span>${pills}</div>`;
+}
+
+// stalePlatforms lists the platforms where no target finished a sync for a day; a daily round may run a few hours late.
+export function stalePlatforms(targets, intervalHours, now = Date.now()) {
+  const limit = Math.max(24, intervalHours + 6) * 3600000;
+  return platforms.flatMap(({ name }) => {
+    const used = targets.filter(t => t.platform === name && !t.paused);
+    const failed = used.find(t => t.auth_error) || used.find(t => t.error);
+    const last = Math.max(0, ...used.map(t => new Date(t.last_success).getTime() || 0));
+    if (!used.length || now - last < limit || (!failed && last === 0)) return [];
+    return [{ name, last, auth: Boolean(failed?.auth_error), username: failed?.username || "", reason: failed?.error || "", syncing: used.some(t => t.status === "running" || t.status === "queued") }];
+  });
+}
+
+function staleNotices() {
+  return stalePlatforms(state.cachedProgress, state.autoSyncInterval).map(s => {
+    const label = escapeHtml(platformLabel(s.name));
+    const since = s.last ? `has not synced since ${escapeHtml(new Date(s.last).toLocaleString())}` : "has never synced";
+    const reason = s.reason || (s.auth ? "The platform rejected the saved session." : (state.autoSyncInterval > 0 ? "No sync has finished since then." : "Auto-sync is off."));
+    const button = s.syncing
+      ? '<button class="btn btn-secondary" disabled>Syncing…</button>'
+      : s.auth
+        ? `<button data-action="fix-cookies" data-platform="${s.name}" data-username="${escapeHtml(s.username)}" class="btn btn-primary">Update cookies</button>`
+        : `<button data-action="sync-platform" data-platform="${s.name}" class="btn btn-primary">Sync now</button>`;
+    return `
+      <div role="status" class="card px-4 py-3 flex items-center justify-between gap-4 flex-wrap text-sm">
+        <div class="min-w-0">
+          <p class="font-semibold text-rose-700 dark:text-rose-400">${label} ${since}</p>
+          <p class="text-xs text-slate-500 dark:text-zinc-400 break-words">${escapeHtml(reason)}</p>
+        </div>
+        ${button}
+      </div>`;
+  }).join("");
 }
 
 let lastRecentSig = "";
@@ -195,6 +238,7 @@ async function loadRecentStrip() {
     if (!files.length) {
       lastRecentSig = sig;
       section?.classList.add("hidden");
+      openOverviewSlide();
       return;
     }
     lastRecentSig = sig;
@@ -203,7 +247,7 @@ async function loadRecentStrip() {
     const cols = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
     [...grid.children].slice(cols * 2).forEach(el => el.remove());
     initVideoHoverPreviews(grid);
-    openLinkedSlide(grid);
+    openOverviewSlide();
   } catch (err) {
     if (err.name !== "AbortError") grid.innerHTML = `<p class="col-span-full text-xs text-rose-700 dark:text-rose-400">Could not load recent files: ${escapeHtml(err.message)} <button data-action="retry-overview" class="btn-link ml-1">Retry</button></p>`;
   }
@@ -242,7 +286,7 @@ async function renderMediaFeed(container) {
     const { files, more } = await fetchRecent(feedParams(kind, 0));
     if (!grid.isConnected) return;
     feedOf(grid).set(files.map(feedItem), more);
-    openLinkedSlide(grid);
+    openOverviewSlide();
     note.textContent = files.length ? "" : (kind === "new" ? "The last sync added no files." : "Nothing downloaded yet.");
     note.classList.toggle("hidden", files.length > 0);
   } catch (err) {
@@ -318,7 +362,7 @@ export function renderOverviewDashboard() {
         </td>
         <td class="px-5 py-3 whitespace-nowrap">
           ${statusBadge(t)}
-          ${t.auth_error ? `<button data-action="fix-cookies" data-platform="${p}" class="tap ml-2 text-xs text-rose-700 dark:text-rose-400 font-bold hover:underline cursor-pointer">Cookies rejected — fix</button>` : ""}
+          ${t.auth_error ? `<button data-action="fix-cookies" data-username="${u}" data-platform="${p}" class="tap ml-2 text-xs text-rose-700 dark:text-rose-400 font-bold hover:underline cursor-pointer">Fix cookies</button>` : ""}
         </td>
         <td class="px-5 py-3 whitespace-nowrap text-xs text-slate-500 dark:text-zinc-400 font-mono">${timeAgo(t.updated_at) || "Never"}</td>
         <td class="px-5 py-3 whitespace-nowrap text-xs font-mono font-bold">
@@ -334,6 +378,7 @@ export function renderOverviewDashboard() {
   const stat = (value, label) => `<span><span class="text-xl font-semibold font-mono text-slate-900 dark:text-zinc-100">${value}</span> <span class="text-slate-500 dark:text-zinc-400">${label}</span></span>`;
 
   keepFocus(container, () => { container.innerHTML = `
+    ${staleNotices()}
     <section aria-label="Library status" class="card px-4 py-3 flex items-center justify-between gap-4 flex-wrap text-sm">
       <div class="flex items-baseline gap-x-7 gap-y-1 flex-wrap">
         ${stat(state.cachedProgress.length, "targets")}

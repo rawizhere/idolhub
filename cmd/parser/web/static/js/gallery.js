@@ -1,4 +1,4 @@
-import { state, targetKey, activeTarget, filtersDirty } from "./state.js";
+import { state, targetKey, findTarget, activeTarget, filtersDirty } from "./state.js";
 import { onClick } from "./actions.js";
 import { toast, toastError, hostToasts, escapeHtml, safeUrl, confirmDialog, withLoading } from "./utils.js";
 import { fetchGalleryMeta, fetchGalleryNames, fetchHTML, deleteMediaApi, undoDeleteApi, checkZip, mediaExists } from "./api.js";
@@ -15,6 +15,8 @@ let metaAbort = null;
 let pageAbort = null;
 // bumped on every full re-render so late infinite-scroll responses for an old filter set are dropped
 let generation = 0;
+// true while the tiles on screen belong to the previous render
+let tilesStale = false;
 
 /* ---------- target + rendering ---------- */
 
@@ -69,9 +71,10 @@ export async function showTarget(target, route = null) {
 
 async function showTargetSettings() {
   const target = state.target;
-  showGalleryState("settings");
+  showGalleryState("loading");
   try {
     await renderTargetSettings();
+    if (state.target === target && state.view === "settings") showGalleryState("settings");
   } catch (err) {
     if (state.target === target && state.view === "settings") {
       showNotice(`Could not load the target settings: ${err.message}`, "retry-gallery", "Retry");
@@ -117,11 +120,12 @@ function showNotice(text, action, label) {
   btn.textContent = label;
   btn.dataset.action = action;
   btn.dataset.platform = state.target.platform;
+  btn.dataset.username = state.target.username;
   showGalleryState("empty");
 }
 
 function showNothingDownloaded() {
-  if (activeTarget()?.auth_error) showNotice("Nothing downloaded for this target yet. The platform rejected the saved session.", "fix-cookies", "Fix cookies");
+  if (activeTarget()?.auth_error) showNotice("Nothing downloaded for this target yet. It has no working session.", "fix-cookies", "Fix cookies");
   else showNotice("Nothing downloaded for this target yet.", "sync-active", "Sync now");
 }
 
@@ -149,30 +153,39 @@ function pageUrl(file) {
 export async function renderGallery(upTo = "") {
   if (!state.target || !state.galleryMeta || state.view === "settings") return;
   generation++;
+  tilesStale = true;
+  if (selectionScope !== filterScope()) {
+    selectionScope = filterScope();
+    clearSelection();
+  }
   const isGrid = state.view === "grid";
   const container = isGrid ? $("lg-container") : $("gallery-posts-list");
   const feed = feedOf(container);
   if (pageAbort) pageAbort.abort();
   pageAbort = new AbortController();
   const gen = generation;
+  const linked = slideFromHash();
+  // a linked file that is not loaded yet can sit on a later page than upTo
+  const last = upTo && (!linked || findSlide(slidesOf(container), linked)) ? upTo : linked;
   try {
-    const html = await fetchHTML(pageUrl(upTo || slideFromHash()), pageAbort.signal);
+    const html = await fetchHTML(pageUrl(last), pageAbort.signal);
     // cards measured with a fallback font would get the wrong height
     await document.fonts.ready;
     if (gen !== generation) return;
     shownPage = parsePage(html);
-    if (shownPage.items.length) {
-      showGalleryState("content");
-      feed.set(shownPage.items, Boolean(shownPage.nextUrl));
-    } else if (filtersDirty()) {
-      showNotice("No media matches your filters.", "reset-filters", "Clear filters");
-    } else {
-      showNothingDownloaded();
-    }
+    const found = shownPage.items.length > 0;
+    if (found) showGalleryState("content");
+    else if (filtersDirty()) showNotice("No media matches your filters.", "reset-filters", "Clear filters");
+    else showNothingDownloaded();
+    feed.set(shownPage.items, Boolean(shownPage.nextUrl));
+    tilesStale = false;
+    const pswp = openViewer();
+    if (pswp?.options.dataSource.gallery === container) extendViewer(pswp);
     openLinkedSlide(container);
   } catch (err) {
     if (err.name === "AbortError") return;
     feed.set([], false);
+    tilesStale = false;
     showNotice(`Could not load this gallery: ${err.message}`, "retry-gallery", "Retry");
   }
 }
@@ -370,16 +383,27 @@ onClick({
 /* ---------- selection ---------- */
 
 let anchorFile = "";
+let selectionScope = "";
+
+// the filters a selection was made under; the order does not change which files match
+function filterScope() {
+  const p = filterParams();
+  p.delete("sort");
+  return `${targetKey(state.target)}?${p}`;
+}
+
+function clearSelection() {
+  state.selected.clear();
+  anchorFile = "";
+  markSelected();
+}
 
 export function setSelecting(on) {
   state.selecting = on;
   if (on) stopHoverPreview(activePreview);
-  if (!on) {
-    state.selected.clear();
-    anchorFile = "";
-  }
   $("lg-container").classList.toggle("selecting", on);
-  markSelected();
+  if (on) markSelected();
+  else clearSelection();
   setPressed($("btn-select-mode"), on);
 }
 
@@ -408,6 +432,7 @@ $("lg-container").addEventListener("keydown", (e) => {
 });
 
 function selectItem(file, range) {
+  if (tilesStale) return;
   const files = grid.items.map(i => slidesIn(i)[0].filename);
   const from = files.indexOf(anchorFile);
   if (range && from >= 0) {
@@ -421,11 +446,12 @@ function selectItem(file, range) {
 }
 
 async function selectAll() {
-  const gen = generation;
+  if (!state.selecting) return;
+  const scope = filterScope();
   try {
     const files = await fetchGalleryNames(`${galleryBase(state.target)}/names?${filterParams()}`);
-    if (gen !== generation || !state.selecting) return;
-    files.forEach(f => state.selected.add(f));
+    if (!state.selecting || scope !== filterScope()) return;
+    state.selected = new Set(files);
     markSelected();
     toast(`Selected all ${countFiles(files.length)}${filtersDirty() ? " that match the filters" : ""}`, "info");
   } catch (err) {
@@ -436,13 +462,20 @@ async function selectAll() {
 const countFiles = (n) => `${n.toLocaleString()} file${n === 1 ? "" : "s"}`;
 
 async function downloadSelected() {
-  if (!state.selected.size) { toast("Select some files first", "info"); return; }
-  const count = state.selected.size;
-  const fields = { ...state.target, files: [...state.selected].join(",") };
+  const files = [...state.selected];
+  if (!files.length) { toast("Select some files first", "info"); return; }
+  await downloadFiles(state.target, files);
+}
+
+async function downloadFiles(target, files) {
+  const fields = { ...target, files: files.join(",") };
   try {
     await checkZip(fields);
   } catch (err) {
-    toastError(`Could not prepare the ZIP: ${err.message}`, "Retry", downloadSelected);
+    const unreadable = new Set(err.files);
+    const rest = err.files ? files.filter(f => !unreadable.has(f)) : [];
+    if (rest.length) toastError(err.message, "Download the rest", () => downloadFiles(target, rest));
+    else toastError(`Could not prepare the ZIP: ${err.message}`, "Retry", () => downloadFiles(target, files));
     return;
   }
   const form = document.createElement("form");
@@ -459,19 +492,24 @@ async function downloadSelected() {
   document.body.appendChild(form);
   form.submit();
   form.remove();
-  toast(`Preparing ZIP of ${countFiles(count)}…`, "info", 2500);
+  toast(`Preparing ZIP of ${countFiles(files.length)}…`, "info", 2500);
 }
 
 async function deleteSelected() {
   const files = [...state.selected];
   if (!files.length) { toast("Select some files first", "info"); return; }
+  await confirmDelete(state.target, files);
+}
+
+async function confirmDelete(target, files) {
   const ok = await confirmDialog({
     title: `Delete ${countFiles(files.length)}`,
-    message: "You can undo this for 10 seconds. After that the files and their thumbnails are gone from disk. A full resync may download them again.",
+    message: `You can undo this for 10 seconds. After that the selected files of @${target.username} and their thumbnails are gone from disk. A full resync may download them again.`,
     confirmText: `Delete ${countFiles(files.length)}`,
     tone: "danger"
   });
-  if (ok) await deleteFiles(state.target, files);
+  if (ok) await deleteFiles(target, files);
+  else if (ok === null) toastError(`${countFiles(files.length)} of @${target.username} not deleted: another confirmation was open.`, "Retry", () => retryDelete(target, files));
 }
 
 const UNDO_MS = 10000;
@@ -499,8 +537,8 @@ function inOrder(target, run) {
 const isShown = (target) => state.target && targetKey(state.target) === targetKey(target);
 
 // hide takes the files off the screen at once and returns a function that puts them back.
-async function deleteFiles(target, files, hide = () => () => {}) {
-  const putBack = hide();
+async function deleteFiles(target, files, hide = null) {
+  const putBack = hide?.() || (() => {});
   let problem = "";
   let res;
   try {
@@ -519,18 +557,38 @@ async function deleteFiles(target, files, hide = () => () => {}) {
   }
   if (problem) {
     if (!res?.undo) putBack();
-    toastError(`Delete failed: ${problem}`, "Retry", () => deleteFiles(target, files, hide));
+    toastError(`Delete failed: ${problem}`, "Retry", () => retryDelete(target, files, hide));
   }
   loadProgress();
-
   // a failed delete may still have removed some files, so ask the server what is left
-  const left = problem ? await fetchGalleryNames(`${galleryBase(target)}/names`).catch(() => files) : [];
-  if (!isShown(target)) return;
-  const kept = new Set(left);
-  const gone = new Set(files.filter(f => !kept.has(f)));
-  if (!gone.size) return;
+  dropDeletedTiles(target, problem ? await findDeletedFiles(target, files).catch(() => new Set()) : new Set(files));
+}
+
+// retryDelete deletes what is left of files; only the viewer passes hide, and its single file needs no confirmation.
+async function retryDelete(target, files, hide = null) {
+  let gone;
+  try {
+    gone = await findDeletedFiles(target, files);
+  } catch (err) {
+    toastError(`Could not check which files are left: ${err.message}`, "Retry", () => retryDelete(target, files, hide));
+    return;
+  }
+  dropDeletedTiles(target, gone);
+  const left = files.filter(f => !gone.has(f));
+  if (!left.length) toast("These files are already deleted.", "info");
+  else if (hide) await deleteFiles(target, left, hide);
+  else await confirmDelete(target, left);
+}
+
+async function findDeletedFiles(target, files) {
+  const left = new Set(await fetchGalleryNames(`${galleryBase(target)}/names`));
+  return new Set(files.filter(f => !left.has(f)));
+}
+
+function dropDeletedTiles(target, gone) {
+  if (!gone.size || !isShown(target)) return;
   gone.forEach(f => state.selected.delete(f));
-  if (!problem && state.selecting) {
+  if (state.selecting && !state.selected.size) {
     setSelecting(false);
     $("btn-select-mode").focus({ preventScroll: true });
   }
@@ -763,16 +821,19 @@ function addMediaSizing(lb) {
 }
 
 const tilesOf = (gallery) => [...gallery.querySelectorAll("a.pswp-item")];
+const findSlide = (slides, id) => slides.find(s => s.slideId === id) || slides.find(s => s.filename === id);
 const tileOf = (gallery, slide) => tilesOf(gallery).find(a => a.getAttribute("href") === slide.src);
 
 function slideOf(tile) {
-  const { pswpType, filename = "", caption = "", date = "", source } = tile.dataset;
+  const { pswpType, account, filename = "", caption = "", date = "", source } = tile.dataset;
   return {
     src: tile.getAttribute("href"),
     msrc: tile.querySelector("img")?.getAttribute("src"),
     alt: filename,
     type: pswpType || "image",
     filename,
+    // a tile on the overview names its account too, because two accounts can hold the same file name
+    slideId: [account, filename].filter(Boolean).join("/"),
     caption,
     date,
     source: safeUrl(source)
@@ -805,7 +866,8 @@ function openLightbox(gallery, src) {
   const items = slidesOf(gallery);
   const idx = items.findIndex(s => s.src === src);
   if (idx < 0) return;
-  setSlideHash(items[idx].filename);
+  setSlideHash(items[idx].slideId);
+  lightbox.options.loop = !feedOf(gallery)?.more;
   lightbox.loadAndOpen(idx, { gallery, items });
 }
 
@@ -819,9 +881,12 @@ async function extendViewer(pswp) {
   const { gallery, items } = pswp.options.dataSource;
   let failed = false;
   while (!failed && !pswp.isDestroying && items.length - pswp.currIndex <= VIEWER_LOOKAHEAD) {
-    const known = slidesOf(gallery);
-    const at = known.findLastIndex(k => k.src === items.at(-1).src);
-    const fresh = at < 0 ? [] : known.slice(at + 1);
+    const slides = slidesOf(gallery);
+    const known = new Set(items.map(s => s.src));
+    const at = slides.findLastIndex(s => known.has(s.src));
+    // none of these files are in the gallery any more, so no page can continue them
+    if (at < 0) break;
+    const fresh = slides.slice(at + 1);
     if (fresh.length) {
       const next = items.length;
       items.push(...fresh);
@@ -829,12 +894,23 @@ async function extendViewer(pswp) {
       continue;
     }
     const feed = feedOf(gallery);
-    if (!feed?.more) break;
+    if (!feed?.more) {
+      allowLoop(pswp);
+      break;
+    }
     failed = !(await feed.next());
   }
   extending.delete(pswp);
   const error = pswp.element?.querySelector(".pswp__page-error");
   if (error) error.hidden = !failed;
+}
+
+// allowLoop lets the last file lead to the first one, once the viewer holds every file.
+function allowLoop(pswp) {
+  if (pswp.options.loop) return;
+  pswp.options.loop = true;
+  pswp.element?.querySelectorAll(".pswp__button--arrow").forEach(b => { b.disabled = false; });
+  [0, pswp.getNumItems() - 1].filter(i => i !== pswp.currIndex).forEach(i => pswp.refreshSlideContent(i));
 }
 
 // refreshAround redraws the open slide and its neighbours after items changed; PhotoSwipe caches slides by index.
@@ -911,21 +987,26 @@ export function syncViewer() {
   const file = slideFromHash();
   if (!file) {
     closeViewer();
-    if (state.target && $("gallery-empty-action").dataset.action?.endsWith("linked-file")) renderGallery();
+    if (state.target && !$("gallery-empty").classList.contains("hidden")) renderGallery();
     return;
   }
-  const at = openViewer()?.options.dataSource.items.findIndex(i => i.filename === file) ?? -1;
+  const items = openViewer()?.options.dataSource.items || [];
+  const at = items.indexOf(findSlide(items, file));
   if (at >= 0) {
     openViewer().goTo(at);
     return;
   }
   if (!openViewer()) adoptSlideEntry();
   closeViewer();
+  if (!state.target) {
+    openOverviewSlide();
+    return;
+  }
   const gallery = visibleGallery();
-  const slide = gallery && slidesOf(gallery).find(s => s.filename === file);
+  if (!gallery) return;
+  const slide = findSlide(slidesOf(gallery), file);
   if (slide) openLightbox(gallery, slide.src);
-  else if (state.target && state.view !== "settings") renderGallery();
-  else if (gallery) openLinkedSlide(gallery);
+  else renderGallery();
 }
 
 function visibleGallery() {
@@ -934,11 +1015,16 @@ function visibleGallery() {
   return state.view === "grid" ? $("lg-container") : $("gallery-posts-list");
 }
 
+export function openOverviewSlide() {
+  if (!state.target) openLinkedSlide(visibleGallery());
+}
+
 // openLinkedSlide opens the #f=<filename> link once the gallery is on the page.
-export function openLinkedSlide(gallery) {
+function openLinkedSlide(gallery) {
   const file = slideFromHash();
   if (!file || openViewer()) return;
-  const slide = slidesOf(gallery).find(s => s.filename === file);
+  const slide = gallery && findSlide(slidesOf(gallery), file);
+  const [platform, username, name] = file.split("/");
   if (slide) {
     // put the gallery behind the photo in the history, so Back closes a shared link too
     if (!ownsSlideEntry()) dropSlideHash();
@@ -946,17 +1032,26 @@ export function openLinkedSlide(gallery) {
     openLightbox(gallery, slide.src);
   } else if (state.target) {
     showMissingFile(file);
+  } else if (name && findTarget(username, platform)) {
+    location.replace(`/?t=${encodeURIComponent(`${platform}/${username}`)}#f=${encodeURIComponent(name)}`);
   } else {
     dropSlideHash();
-    toastError(`${file} is not in this list any more.`, "Search for it", () => location.assign(`/?q=${encodeURIComponent(file)}`));
+    toastError(`${file} is not in this list any more.`, "Search for it", () => location.assign(`/?q=${encodeURIComponent(name || file)}`));
   }
 }
 
 async function showMissingFile(file) {
   const gen = generation;
-  const hidden = (state.view !== "grid" || filtersDirty()) && await mediaExists(state.target.platform, state.target.username, file);
+  let hidden = false;
+  let problem = "";
+  try {
+    hidden = (state.view !== "grid" || filtersDirty()) && await mediaExists(state.target.platform, state.target.username, file);
+  } catch (err) {
+    problem = err.message;
+  }
   if (gen !== generation || slideFromHash() !== file) return;
-  if (hidden) showNotice(`${file} is hidden by the current view or filters.`, "show-linked-file", "Show the file");
+  if (problem) showNotice(`Could not look up ${file}: ${problem}`, "retry-gallery", "Retry");
+  else if (hidden) showNotice(`${file} is hidden by the current view or filters.`, "show-linked-file", "Show the file");
   else showNotice(`${file} is no longer in this library. It was probably deleted.`, "leave-linked-file", "Back to the gallery");
 }
 
@@ -966,7 +1061,7 @@ addToolbar(lightbox);
 addMediaSizing(lightbox);
 lightbox.on("change", () => {
   const { pswp } = lightbox;
-  if (slideFromHash() && !pswp.isDestroying) setSlideHash(pswp.currSlide.data.filename);
+  if (slideFromHash() && !pswp.isDestroying) setSlideHash(pswp.currSlide.data.slideId);
   extendViewer(pswp);
 });
 // Back pressed while the viewer was still opening could not close it yet
