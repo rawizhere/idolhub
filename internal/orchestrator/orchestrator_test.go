@@ -432,7 +432,12 @@ func TestCancel(t *testing.T) {
 	if f.CancelScrape("twitter", "idol") {
 		t.Error("cancelled an idle target")
 	}
-	runs, err := f.st.Runs.List(context.Background(), "twitter", "idol", 10)
+	// the run is saved after the status changes
+	var runs []store.Run
+	var err error
+	for deadline := time.Now().Add(5 * time.Second); err == nil && len(runs) < 2 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		runs, err = f.st.Runs.List(context.Background(), "twitter", "idol", 10)
+	}
 	if err != nil || len(runs) != 2 || runs[0].Status != "cancelled" {
 		t.Errorf("runs = %+v, %v", runs, err)
 	}
