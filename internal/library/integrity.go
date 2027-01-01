@@ -16,6 +16,9 @@ const integrityMarker = ".integrity_v1"
 
 // QuarantineIncomplete moves truncated media to downloads/.quarantine, once per library. It returns the targets that need a full sync.
 func QuarantineIncomplete(thumbsDir string, guard Guard) ([]Target, error) {
+	if err := CheckDisk(); err != nil {
+		return nil, err
+	}
 	marker := filepath.Join(Root, integrityMarker)
 	if _, err := os.Stat(marker); err == nil {
 		return nil, nil

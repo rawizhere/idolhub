@@ -184,7 +184,7 @@ func TestVisibilityAndDeleteCounts(t *testing.T) {
 		t.Fatalf("names %v", names)
 	}
 	result, err := target.DeleteSelected([]string{video, video, "missing.jpg", "link.jpg"})
-	if err != nil || result != (DeleteResult{Deleted: 1, Absent: 1, Failed: 1}) {
+	if err != nil || result.Deleted != 1 || result.Absent != 1 || result.Failed != 1 {
 		t.Fatalf("result %+v, error %v", result, err)
 	}
 	keep := filepath.Join(target.fastDir(), "unrelated")

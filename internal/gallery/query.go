@@ -46,11 +46,11 @@ func (x *Index) Files(platform, username string, f Filter, page int) (Page[File]
 	if err != nil {
 		return Page[File]{}, err
 	}
-	m := newMatcher(f.Query)
+	m := s.text.matcher(f.Query)
 	f.Tags = normalizeTags(f.Tags)
-	return paginate(s.files, f.OldestFirst, page, func(it File) bool {
-		return (f.Type == "" || it.Type == f.Type) && f.matchDate(it.Date) && f.matchTags(it.tags) && m.match(it.text)
-	}), nil
+	return paginate(s.files, f.OldestFirst, page, func(it *fileEntry) bool {
+		return (f.Type == "" || it.kind() == f.Type) && f.matchDate(it.date) && f.matchTags(it.tags) && m.match(it.text, strings.ToLower(it.name))
+	}, s.file), nil
 }
 
 // Posts returns one page of an account's posts; pages count from 1.
@@ -59,14 +59,14 @@ func (x *Index) Posts(platform, username string, f Filter, page int) (Page[Post]
 	if err != nil {
 		return Page[Post]{}, err
 	}
-	m := newMatcher(f.Query)
+	m := s.text.matcher(f.Query)
 	f.Tags = normalizeTags(f.Tags)
-	return paginate(s.posts, f.OldestFirst, page, func(it Post) bool {
-		return f.matchDate(it.Date) && f.matchTags(it.tags) && m.match(it.text)
-	}), nil
+	return paginate(s.posts, f.OldestFirst, page, func(it *postEntry) bool {
+		return f.matchDate(it.date) && f.matchTags(it.tags) && m.match(it.text, strings.ToLower(it.id), it.date)
+	}, s.post), nil
 }
 
-func paginate[T any](items []T, reverse bool, page int, keep func(T) bool) Page[T] {
+func paginate[E, T any](items []E, reverse bool, page int, keep func(*E) bool, show func(*E) T) Page[T] {
 	p := Page[T]{Items: []T{}}
 	if page < 0 || page-1 > len(items)/pageSize {
 		return p
@@ -79,7 +79,7 @@ func paginate[T any](items []T, reverse bool, page int, keep func(T) bool) Page[
 		if reverse {
 			i = len(items) - 1 - i
 		}
-		if !keep(items[i]) {
+		if !keep(&items[i]) {
 			continue
 		}
 		if skip > 0 {
@@ -90,7 +90,7 @@ func paginate[T any](items []T, reverse bool, page int, keep func(T) bool) Page[
 			p.More = true
 			break
 		}
-		p.Items = append(p.Items, items[i])
+		p.Items = append(p.Items, show(&items[i]))
 	}
 	return p
 }
@@ -126,42 +126,57 @@ type Account struct {
 
 // Search finds files across accounts by username, name, date or caption. It returns the newest ones and the total.
 func (x *Index) Search(accounts []Account, query string) (files []File, total int) {
-	files = []File{}
 	if utf8.RuneCountInString(strings.TrimSpace(query)) < minSearchRunes {
-		return files, 0
+		return []File{}, 0
 	}
-	m := newMatcher(query)
+	var found []foundFile
 	for _, acc := range accounts {
 		s, err := x.open(acc.Platform, acc.Username)
 		if err != nil {
 			continue
 		}
+		m := s.text.matcher(query)
 		user := strings.ToLower(acc.Username)
-		for _, f := range s.files {
-			if m.match(f.text, user) {
-				files = append(files, f)
+		kept := 0
+		for i := range s.files {
+			f := &s.files[i]
+			if !m.match(f.text, strings.ToLower(f.name), user) {
+				continue
+			}
+			total++
+			if kept < searchLimit {
+				kept++
+				found = append(found, foundFile{s, f})
 			}
 		}
 	}
-	total = len(files)
-	return newest(files, searchLimit), total
+	return newest(found, searchLimit), total
 }
 
 func (x *Index) Recent(accounts []Account, limit int) []File {
-	files := []File{}
+	var found []foundFile
 	for _, acc := range accounts {
 		if s, err := x.open(acc.Platform, acc.Username); err == nil {
-			files = append(files, s.files[:min(limit, len(s.files))]...)
+			for i := range min(limit, len(s.files)) {
+				found = append(found, foundFile{s, &s.files[i]})
+			}
 		}
 	}
-	return newest(files, limit)
+	return newest(found, limit)
 }
 
-func newest(files []File, limit int) []File {
-	slices.SortStableFunc(files, func(a, b File) int {
-		return cmp.Or(cmp.Compare(b.Date, a.Date), cmp.Compare(b.Filename, a.Filename))
-	})
-	return files[:min(limit, len(files))]
+type foundFile struct {
+	s *snapshot
+	*fileEntry
+}
+
+func newest(found []foundFile, limit int) []File {
+	slices.SortStableFunc(found, func(a, b foundFile) int { return newestFirst(*a.fileEntry, *b.fileEntry) })
+	files := []File{}
+	for _, f := range found[:min(limit, len(found))] {
+		files = append(files, f.s.file(f.fileEntry))
+	}
+	return files
 }
 
 type TagCount struct {
@@ -184,13 +199,13 @@ func (x *Index) Meta(platform, username string) (Meta, error) {
 	years := map[string]bool{}
 	counts := map[string]int{}
 	for _, f := range s.files {
-		if f.Date != "" {
-			years[f.Date[:4]] = true
+		if f.date != "" {
+			years[f.date[:4]] = true
 		}
 	}
 	for _, p := range s.posts {
-		if p.Date != "" {
-			years[p.Date[:4]] = true
+		if p.date != "" {
+			years[p.date[:4]] = true
 		}
 		for _, tag := range p.tags {
 			counts[tag]++

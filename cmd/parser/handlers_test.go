@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 
 	"idolhub/internal/config"
 	"idolhub/internal/gallery"
+	"idolhub/internal/library"
 	"idolhub/internal/orchestrator"
 	"idolhub/internal/scraper"
 	"idolhub/internal/store"
@@ -25,7 +27,7 @@ const (
 	aliceFile = "2024-01-02_03-04-05_1.jpg"
 )
 
-func newServer(t *testing.T) (h http.Handler, started chan scraper.Options, finish chan struct{}) {
+func newServer(t *testing.T, extraFiles ...string) (h http.Handler, started chan scraper.Options, finish chan struct{}) {
 	t.Helper()
 	t.Chdir(t.TempDir())
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
@@ -57,7 +59,11 @@ func newServer(t *testing.T) (h http.Handler, started chan scraper.Options, fini
 	if w := do(h, "POST", "/api/accounts", `{"platform":"twitter","username":"alice"}`); w.Code != http.StatusCreated {
 		t.Fatalf("create account: %d %s", w.Code, w.Body)
 	}
-	writeFile(t, filepath.Join(aliceDir, aliceFile))
+	index.Load(context.Background())
+	for _, name := range append(extraFiles, aliceFile) {
+		writeFile(t, filepath.Join(aliceDir, name))
+	}
+	index.Refresh(context.Background())
 	return h, started, finish
 }
 
@@ -210,6 +216,89 @@ func TestRenameMovesFilesAndAccount(t *testing.T) {
 	}
 }
 
+func TestViewsAreFreshAfterOwnWrites(t *testing.T) {
+	h, started, finish := newServer(t)
+	check := func(after, user string, files, bytes int) {
+		t.Helper()
+		var recent struct{ Files []gallery.File }
+		var storage struct {
+			Targets []targetUsage
+		}
+		_ = json.Unmarshal(do(h, "GET", "/api/recent", "").Body.Bytes(), &recent)
+		_ = json.Unmarshal(do(h, "GET", "/api/storage", "").Body.Bytes(), &storage)
+		if len(recent.Files) != files || files > 0 && recent.Files[0].Username != user {
+			t.Errorf("after %s: recent = %+v, want %d files of %s", after, recent.Files, files, user)
+		}
+		if want := (targetUsage{Platform: "twitter", Username: user, Files: files, Bytes: int64(bytes)}); len(storage.Targets) != 1 || storage.Targets[0] != want {
+			t.Errorf("after %s: storage = %+v, want %+v", after, storage.Targets, want)
+		}
+	}
+	check("start", "alice", 1, 4)
+
+	do(h, "POST", "/api/scrape/start", `{"platform":"twitter","username":"alice"}`)
+	<-started
+	writeFile(t, filepath.Join(aliceDir, "2024-01-03_03-04-05_2.jpg"))
+	finish <- struct{}{}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(do(h, "GET", "/api/progress", "").Body.String(), `"completed"`) {
+		if time.Now().After(deadline) {
+			t.Fatal("the sync never completed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	check("sync", "alice", 2, 8)
+
+	do(h, "POST", "/api/media/delete", `{"platform":"twitter","username":"alice","files":["`+aliceFile+`"]}`)
+	check("delete", "alice", 1, 4)
+	do(h, "PATCH", "/api/accounts/twitter/alice", `{"username":"Alice"}`)
+	check("case-only rename", "Alice", 1, 4)
+	do(h, "PATCH", "/api/accounts/twitter/Alice", `{"username":"bob"}`)
+	check("rename", "bob", 1, 4)
+	do(h, "POST", "/api/scrape/clear", `{"platform":"twitter","username":"bob"}`)
+	check("clear", "bob", 0, 0)
+}
+
+func TestUnavailableDiskRefusesChanges(t *testing.T) {
+	h, _, _ := newServer(t)
+	thumbs := t.TempDir()
+	if w := do(h, "POST", "/api/config", `{"thumbnails_dir":"`+thumbs+`"}`); w.Code != http.StatusOK {
+		t.Fatalf("set the preview folder: %d %s", w.Code, w.Body)
+	}
+	preview := filepath.Join(thumbs, "twitter", "alice", "thumbnails", strings.TrimSuffix(aliceFile, filepath.Ext(aliceFile))+".jpg")
+	writeFile(t, preview)
+	if err := os.Rename(library.Root, "elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(library.Root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range [][3]string{
+		{"POST", "/api/media/delete", `{"platform":"twitter","username":"alice","files":["` + aliceFile + `"]}`},
+		{"POST", "/api/scrape/clear", `{"platform":"twitter","username":"alice"}`},
+		{"PATCH", "/api/accounts/twitter/alice", `{"username":"bob"}`},
+	} {
+		if w := do(h, req[0], req[1], req[2]); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "media disk is unavailable") {
+			t.Errorf("%s %s = %d %s, want 503", req[0], req[1], w.Code, w.Body)
+		}
+	}
+	target, err := library.Open("twitter", "alice", thumbs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Prepare(); !errors.Is(err, library.ErrUnavailable) {
+		t.Errorf("a sync would start: %v", err)
+	}
+	if _, err := os.Stat(preview); err != nil {
+		t.Errorf("preview removed: %v", err)
+	}
+	if entries, _ := os.ReadDir(library.Root); len(entries) != 0 {
+		t.Errorf("the empty mount point got %v", entries)
+	}
+	if body := do(h, "GET", "/api/recent", "").Body.String(); !strings.Contains(body, aliceFile) {
+		t.Errorf("recent = %s, want the last known file", body)
+	}
+}
+
 func TestPlatformsDescribeEveryCapability(t *testing.T) {
 	h, _, _ := newServer(t)
 	var res struct {
@@ -234,11 +323,11 @@ func TestPlatformsDescribeEveryCapability(t *testing.T) {
 }
 
 func TestSelectAllCoversEveryPageOfTheFilter(t *testing.T) {
-	h, _, _ := newServer(t)
+	files := []string{"2023-05-06_07-08-09_clip.mp4"}
 	for i := range 130 {
-		writeFile(t, fmt.Sprintf("%s/2023-05-06_07-08-09_%03d.jpg", aliceDir, i))
+		files = append(files, fmt.Sprintf("2023-05-06_07-08-09_%03d.jpg", i))
 	}
-	writeFile(t, filepath.Join(aliceDir, "2023-05-06_07-08-09_clip.mp4"))
+	h, _, _ := newServer(t, files...)
 	for query, want := range map[string]int{"": 132, "?filter=image&year=2023": 130, "?filter=video": 1, "?q=nothing": 0} {
 		var got struct{ Files []string }
 		w := do(h, "GET", "/gallery/twitter/alice/names"+query, "")
@@ -249,10 +338,11 @@ func TestSelectAllCoversEveryPageOfTheFilter(t *testing.T) {
 }
 
 func TestGalleryLoadsUpToTheLinkedFile(t *testing.T) {
-	h, _, _ := newServer(t)
+	var files []string
 	for i := range 199 {
-		writeFile(t, fmt.Sprintf("%s/2023-05-06_07-08-09_%03d.jpg", aliceDir, i))
+		files = append(files, fmt.Sprintf("2023-05-06_07-08-09_%03d.jpg", i))
 	}
+	h, _, _ := newServer(t, files...)
 	tiles := func(target string) (int, string) {
 		body := do(h, "GET", target, "").Body.String()
 		_, next, _ := strings.Cut(body, `data-next-url="`)

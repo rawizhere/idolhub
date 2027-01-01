@@ -3,12 +3,19 @@ package gallery
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"idolhub/internal/config"
 	"idolhub/internal/library"
 	"idolhub/internal/store"
 )
@@ -27,7 +34,15 @@ func newFixture(t *testing.T) fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	return fixture{NewIndex(st.Posts), st, t}
+	if err := config.LoadConfig(st); err != nil {
+		t.Fatal(err)
+	}
+	x := NewIndex(st.Posts)
+	x.Load(context.Background())
+	if err := x.MarkDisk(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return fixture{x, st, t}
 }
 
 func (f fixture) file(platform, username, name string) {
@@ -37,6 +52,9 @@ func (f fixture) file(platform, username, name string) {
 		f.t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte("x"), 0644); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.Invalidate(platform, username); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -52,6 +70,9 @@ func (f fixture) post(username, id, date, text string, files ...string) {
 		p.Media = append(p.Media, store.PostMedia{URL: "https://cdn.example/" + name, Kind: "photo", File: name})
 	}
 	if err := f.st.Posts.UpsertPost(context.Background(), p); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.Invalidate("twitter", username); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -153,49 +174,16 @@ func TestPostsSortByTimeOfDay(t *testing.T) {
 
 func TestPaginate(t *testing.T) {
 	items := make([]int, pageSize+1)
-	all := func(int) bool { return true }
-	if p := paginate(items, false, 1, all); len(p.Items) != pageSize || !p.More {
+	all := func(*int) bool { return true }
+	show := func(i *int) int { return *i }
+	if p := paginate(items, false, 1, all, show); len(p.Items) != pageSize || !p.More {
 		t.Errorf("page 1 = %d items, more %v", len(p.Items), p.More)
 	}
-	if p := paginate(items, false, 2, all); len(p.Items) != 1 || p.More {
+	if p := paginate(items, false, 2, all, show); len(p.Items) != 1 || p.More {
 		t.Errorf("page 2 = %d items, more %v", len(p.Items), p.More)
 	}
-	if p := paginate(items, false, 1<<62, all); len(p.Items) != 0 || p.More {
+	if p := paginate(items, false, 1<<62, all, show); len(p.Items) != 0 || p.More {
 		t.Errorf("huge page = %d items, more %v", len(p.Items), p.More)
-	}
-}
-
-func TestInvalidateShowsNewFiles(t *testing.T) {
-	x := newFixture(t)
-	x.file("twitter", "idol", "2024-05-01_10-00-00_a.jpg")
-	if n := x.Count("twitter", "idol"); n != 1 {
-		t.Fatalf("Count = %d, want 1", n)
-	}
-	x.file("twitter", "idol", "2024-05-02_10-00-00_b.jpg")
-	x.Invalidate("twitter", "idol")
-	if n := x.Count("twitter", "idol"); n != 2 {
-		t.Errorf("Count after Invalidate = %d, want 2", n)
-	}
-}
-
-func TestCacheDropDuringLoad(t *testing.T) {
-	var c cache[int]
-	c.get("a", func() (int, error) {
-		c.drop("a")
-		return 1, nil
-	})
-	if v := c.get("a", func() (int, error) { return 2, nil }); v != 2 {
-		t.Errorf("get = %d, want a fresh load", v)
-	}
-}
-
-func TestDropIgnoresCase(t *testing.T) {
-	var c cache[int]
-	load := func(v int) func() (int, error) { return func() (int, error) { return v, nil } }
-	c.get("x/Idol", load(1))
-	c.drop("x/idol")
-	if got := c.get("x/Idol", load(2)); got != 2 {
-		t.Errorf("got %d, want the reloaded value", got)
 	}
 }
 
@@ -239,36 +227,254 @@ func TestPaginateOldestFirst(t *testing.T) {
 	for i := range items {
 		items[i] = i
 	}
-	even := func(i int) bool { return i%2 == 0 }
-	p := paginate(items, true, 1, even)
+	even := func(i *int) bool { return *i%2 == 0 }
+	show := func(i *int) int { return *i }
+	p := paginate(items, true, 1, even, show)
 	if len(p.Items) != pageSize || p.Items[0] != 2*pageSize+2 || !p.More {
 		t.Errorf("page 1 = %v, more %v", p.Items, p.More)
 	}
-	if p = paginate(items, true, 2, even); !slices.Equal(p.Items, []int{2, 0}) || p.More {
+	if p = paginate(items, true, 2, even, show); !slices.Equal(p.Items, []int{2, 0}) || p.More {
 		t.Errorf("page 2 = %v, more %v", p.Items, p.More)
 	}
 }
 
-func TestCacheKeyIgnoresCase(t *testing.T) {
-	var c cache[int]
-	load := func(v int) func() (int, error) { return func() (int, error) { return v, nil } }
-	c.get("x/Idol", load(1))
-	if got := c.get("X/idol", load(2)); got != 1 {
-		t.Errorf("got %d, want the cached value", got)
+func TestSearchMatchesOldSearch(t *testing.T) {
+	x := newFixture(t)
+	r := rand.New(rand.NewPCG(3, 4))
+	words := strings.Fields("stage photo update dress Concert fancam rehearsal birthday 카리나 無題 idol 2024 jpg #kwave été")
+	word := func() string { return words[r.IntN(len(words))] }
+	accounts := []Account{{"twitter", "idol"}, {"twitter", "Other"}, {"twitter", "third"}}
+	for _, acc := range accounts {
+		var files []library.File
+		var rows []store.Post
+		for i := range 150 {
+			// Few distinct times, so accounts share names and ties happen.
+			name := fmt.Sprintf("2024-%02d-%02d_10-00-00_%d.jpg", 1+r.IntN(3), 1+r.IntN(5), i)
+			if i%20 == 0 {
+				name = fmt.Sprintf("undated%d.jpg", i)
+			}
+			files = append(files, library.File{Name: name, Size: int64(i)})
+			rows = append(rows, store.Post{ExternalID: fmt.Sprint(i), Text: word() + " " + word() + " " + word(), Media: []store.PostMedia{{File: name}}})
+		}
+		x.snaps[keyOf(acc.Platform, acc.Username)] = newSnapshot(library.Target{Platform: acc.Platform, Username: acc.Username}, files, rows)
 	}
-	c.drop("x/IDOL")
-	if got := c.get("x/idol", load(3)); got != 3 {
-		t.Errorf("got %d, want the reloaded value", got)
+
+	var long []string
+	for i := range maxCachedWords + 100 {
+		long = append(long, fmt.Sprintf("word%dend", i))
+	}
+	longFile := library.File{Name: "2024-04-01_10-00-00_long.jpg"}
+	accounts = append(accounts, Account{"twitter", "long"})
+	x.snaps[keyOf("twitter", "long")] = newSnapshot(library.Target{Platform: "twitter", Username: "long"}, []library.File{longFile},
+		[]store.Post{{ExternalID: "1", Text: strings.Join(long, " "), Media: []store.PostMedia{{File: longFile.Name}}}})
+
+	old := oldFiles(x.Index, accounts)
+	for _, last := range []string{"", " wrd599end", " missing"} {
+		query := strings.Join(long, " ") + last
+		got, total := x.Search(accounts, query)
+		if want, wantTotal := oldSearch(old, query); total != wantTotal || !reflect.DeepEqual(got, want) {
+			t.Errorf("long query ending in %q = %d files, want %d", last, total, wantTotal)
+		}
+	}
+	overLimit := 0
+	for range 10000 {
+		var parts []string
+		for range 1 + r.IntN(2) {
+			w := []rune(word())
+			switch r.IntN(4) {
+			case 0:
+				w[r.IntN(len(w))] = 'x'
+			case 1:
+				w = w[:1+r.IntN(len(w))]
+			}
+			parts = append(parts, string(w))
+			if r.IntN(4) == 0 {
+				parts = append(parts, parts[0])
+			}
+		}
+		query := strings.Join(parts, " ")
+		got, total := x.Search(accounts, query)
+		want, wantTotal := oldSearch(old, query)
+		if total != wantTotal || !reflect.DeepEqual(got, want) {
+			t.Fatalf("Search(%q) = %d files, want %d in the old order", query, total, wantTotal)
+		}
+		if total > searchLimit {
+			overLimit++
+		}
+	}
+	if overLimit == 0 {
+		t.Error("no query went over the limit")
 	}
 }
 
-func TestMissingFolderIsNotCached(t *testing.T) {
+func TestUnavailableDiskKeepsTheLibrary(t *testing.T) {
 	x := newFixture(t)
-	if n := x.Count("twitter", "idol"); n != 0 {
-		t.Fatalf("Count = %d, want 0", n)
+	accounts := []Account{{"twitter", "idol"}, {"twitter", "other"}, {"tiktok", "third"}}
+	for _, acc := range accounts {
+		x.file(acc.Platform, acc.Username, "2024-05-01_10-00-00_a.jpg")
 	}
+	x.post("idol", "1", "2024-05-01 10:00", "stage", "2024-05-01_10-00-00_a.jpg")
+	want := x.Recent(accounts, 24)
+
+	check := func(when string, y *Index) {
+		t.Helper()
+		if got := y.Recent(accounts, 24); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: recent = %v, want %v", when, names(got), names(want))
+		}
+	}
+	move := func(from, to string) {
+		t.Helper()
+		if err := os.Rename(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	move(library.Root, "elsewhere")
+	x.Refresh(context.Background())
+	check("no media folder", x.Index)
+	if err := os.Mkdir(library.Root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.Invalidate("twitter", "idol"); !errors.Is(err, library.ErrUnavailable) {
+		t.Errorf("Invalidate on an empty mount point = %v, want ErrUnavailable", err)
+	}
+	check("empty mount point", x.Index)
+
+	restarted := NewIndex(x.st.Posts)
+	restarted.Load(context.Background())
+	check("restart", restarted)
+	restarted.Refresh(context.Background())
+	check("refresh after a restart", restarted)
+
+	if err := os.Remove(library.Root); err != nil {
+		t.Fatal(err)
+	}
+	move("elsewhere", library.Root)
+	move(filepath.Join(library.Root, ".idolhub"), "marker")
+	if err := x.Invalidate("twitter", "idol"); !errors.Is(err, library.ErrUnavailable) {
+		t.Errorf("media without the marker = %v, want ErrUnavailable", err)
+	}
+	move("marker", filepath.Join(library.Root, ".idolhub"))
+	for _, acc := range accounts {
+		if err := os.RemoveAll(filepath.Join(library.Root, acc.Platform, acc.Username)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x.Refresh(context.Background())
+	if got := x.Recent(accounts, 24); len(got) != 0 {
+		t.Errorf("folders deleted outside the app still show %v", names(got))
+	}
+}
+
+func TestFirstMarkNeedsAKnownFile(t *testing.T) {
+	x := newFixture(t)
+	x.post("idol", "1", "2024-05-01 10:00", "stage", "2024-05-01_10-00-00_a.jpg")
+	if _, err := x.st.DB.Exec(`DELETE FROM settings`); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(library.Root, ".idolhub")
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string) {
+		t.Helper()
+		dir := filepath.Join(library.Root, "twitter", "idol")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("2020-01-01_10-00-00_leftover.jpg")
+	if err := x.MarkDisk(context.Background()); !errors.Is(err, library.ErrUnavailable) {
+		t.Errorf("a wrong folder = %v, want ErrUnavailable", err)
+	}
+	if recorded, err := x.st.Posts.MediaMarkerRecorded(context.Background()); recorded || err != nil {
+		t.Errorf("a wrong folder was recorded: %v, %v", recorded, err)
+	}
+	write("2024-05-01_10-00-00_a.jpg")
+	if err := x.MarkDisk(context.Background()); err != nil {
+		t.Errorf("the mounted library: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestRefreshDuringARenameLosesNoFiles(t *testing.T) {
+	x := newFixture(t)
 	x.file("twitter", "idol", "2024-05-01_10-00-00_a.jpg")
-	if n := x.Count("twitter", "idol"); n != 1 {
-		t.Errorf("Count = %d, want 1 without an Invalidate", n)
+	x.post("idol", "1", "2024-05-01 10:00", "stage", "2024-05-01_10-00-00_a.jpg")
+	target, err := library.Open("twitter", "idol", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.Rename("star"); err != nil {
+		t.Fatal(err)
+	}
+	x.Refresh(context.Background())
+	if err := x.st.Accounts.Rename(context.Background(), "twitter", "idol", "star"); err != nil {
+		t.Fatal(err)
+	}
+	x.Renamed("twitter", "idol", "star")
+	if got := x.Recent([]Account{{"twitter", "star"}}, 24); len(got) != 1 || got[0].Caption != "stage" {
+		t.Errorf("after the rename: %+v, want the file with its post", got)
+	}
+	if x.get("twitter", "idol") != nil {
+		t.Error("the old name still has a view")
+	}
+}
+
+func TestOwnChangesBeatARunningRefresh(t *testing.T) {
+	x := newFixture(t)
+	accounts := []Account{{"twitter", "idol"}}
+	x.file("twitter", "idol", "2024-05-01_10-00-00_a.jpg")
+	target, err := library.Open("twitter", "idol", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func()
+		want   []string
+	}{
+		{"sync", func() { x.file("twitter", "idol", "2024-05-02_10-00-00_b.jpg") }, []string{"2024-05-02_10-00-00_b.jpg", "2024-05-01_10-00-00_a.jpg"}},
+		{"delete", func() {
+			r, err := target.DeleteSelected([]string{"2024-05-01_10-00-00_a.jpg"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			x.Removed("twitter", "idol", r)
+		}, []string{"2024-05-02_10-00-00_b.jpg"}},
+		{"clear", func() {
+			if err := target.Clear(); err != nil {
+				t.Fatal(err)
+			}
+			x.Cleared("twitter", "idol")
+		}, []string{}},
+	} {
+		scanned, release := make(chan struct{}), make(chan struct{})
+		var started atomic.Bool
+		x.scan = func(ctx context.Context, target library.Target) (library.Scan, error) {
+			s, err := target.Scan(ctx)
+			if started.CompareAndSwap(false, true) {
+				close(scanned)
+				<-release
+			}
+			return s, err
+		}
+		var refresh sync.WaitGroup
+		refresh.Go(func() { x.Refresh(context.Background()) })
+		<-scanned
+		// Deadlocks when a change waits for the running scan.
+		tc.change()
+		if got := names(x.Recent(accounts, 24)); !slices.Equal(got, tc.want) {
+			t.Errorf("after %s: files = %v, want %v", tc.name, got, tc.want)
+		}
+		close(release)
+		refresh.Wait()
+		if got := names(x.Recent(accounts, 24)); !slices.Equal(got, tc.want) {
+			t.Errorf("after %s: the older scan won, files = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

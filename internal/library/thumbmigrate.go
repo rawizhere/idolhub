@@ -39,7 +39,7 @@ func MigrateThumbnails(thumbsDir string, guard Guard) {
 
 	checked := 0
 	counts := map[thumbOutcome]int{}
-	for _, t := range allAccounts(thumbsDir) {
+	for _, t := range AllAccounts(thumbsDir) {
 		for _, name := range t.Names() {
 			if !hasPreview(name) {
 				continue
@@ -60,6 +60,11 @@ func MigrateThumbnails(thumbsDir string, guard Guard) {
 		}
 	}
 
+	// A disk that vanished during the walk looks like a library without files.
+	if err := CheckDisk(); err != nil {
+		slog.Warn("Thumbnail migration stopped", "error", err)
+		return
+	}
 	pruneMisplacedThumbs(thumbsDir)
 
 	if err := os.WriteFile(marker, []byte("480p\n"), 0644); err != nil {
