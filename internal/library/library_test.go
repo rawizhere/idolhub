@@ -167,24 +167,12 @@ func TestVisibilityAndDeleteCounts(t *testing.T) {
 		t.Fatalf("names %v", names)
 	}
 	result, _, err := target.Trash([]string{video, video, "missing.jpg", "link.jpg"}, time.Minute)
-	if err != nil || result != (DeleteResult{Deleted: 1, Absent: 1, Failed: 1}) {
+	if err != nil || result.Deleted != 1 || result.Absent != 1 || result.Failed != 1 {
 		t.Fatalf("result %+v, error %v", result, err)
 	}
 	keep := filepath.Join(target.fastDir(), "unrelated")
 	write(t, keep, "data")
 	if err := target.Clear(); err != nil || !exists(keep) {
 		t.Fatalf("clear removed unrelated file or failed: %v", err)
-	}
-}
-
-func TestAddedSinceIgnoresRenamedFiles(t *testing.T) {
-	target, video, _ := tiktokTarget(t)
-	before := target.Infos()
-	if err := target.RenameFile(video, "renamed.mp4"); err != nil {
-		t.Fatal(err)
-	}
-	write(t, target.Path("new.mp4"), "x")
-	if got := target.AddedSince(before); len(got) != 1 || got[0] != "new.mp4" {
-		t.Errorf("added = %v, want only new.mp4", got)
 	}
 }

@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"idolhub/internal/config"
-	"idolhub/internal/library"
 	"idolhub/internal/scraper"
 	"idolhub/internal/store"
 )
@@ -152,8 +152,11 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	}
 	log.Info("Starting sync", "full", full, "resumed", resumed)
 	key := taskKey(platform, username)
-	files, _ := library.Open(platform, username, "")
-	before := files.Infos()
+	before, known := o.mediaIndex.Sizes(platform, username)
+	if !known {
+		known = o.mediaIndex.Invalidate(platform, username) == nil
+		before, _ = o.mediaIndex.Sizes(platform, username)
+	}
 
 	opts := scraper.Options{
 		Session:       SessionFor(cfg.Settings, acc),
@@ -185,9 +188,14 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	stop()
 	cancelled := err != nil && ctx.Err() != nil
 
-	o.mediaIndex.Invalidate(platform, username)
-	added := files.AddedSince(before)
-	onDisk := files.Infos()
+	if rerr := o.mediaIndex.Invalidate(platform, username); rerr != nil {
+		log.Warn("Failed to refresh the gallery", "error", rerr)
+	}
+	after, refreshed := o.mediaIndex.Sizes(platform, username)
+	var added []string
+	if known {
+		added = addedFiles(before, after)
+	}
 
 	switch {
 	case cancelled:
@@ -209,7 +217,10 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	if o.targets[key] == t {
 		found := slices.Concat(t.unfinished, added)
 		slices.Sort(found)
-		found = slices.DeleteFunc(slices.Compact(found), func(name string) bool { return onDisk[name] == nil })
+		found = slices.DeleteFunc(slices.Compact(found), func(name string) bool {
+			_, ok := after[name]
+			return refreshed && !ok
+		})
 		if err == nil {
 			o.setNewLocked(t, found, nil)
 		} else {
@@ -244,6 +255,28 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		o.writes = append(o.writes, func() { o.recordRun(platform, username, started, full, len(added), err, cancelled) })
 	}
 	o.dispatchLocked()
+}
+
+// addedFiles names the files that are only in after. A file that replaced one of the same size only got a new name.
+func addedFiles(before, after map[string]int64) []string {
+	renamed := map[int64]int{}
+	for name, size := range before {
+		if _, ok := after[name]; !ok {
+			renamed[size]++
+		}
+	}
+	added := []string{}
+	for _, name := range slices.Sorted(maps.Keys(after)) {
+		if _, ok := before[name]; ok {
+			continue
+		}
+		if size := after[name]; renamed[size] > 0 {
+			renamed[size]--
+			continue
+		}
+		added = append(added, name)
+	}
+	return added
 }
 
 func (o *Orchestrator) recordRun(platform, username string, started time.Time, full bool, newFiles int, err error, cancelled bool) {

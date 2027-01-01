@@ -664,4 +664,28 @@ func TestNewFilesIncludeUnfinishedSyncs(t *testing.T) {
 	check(f.Orchestrator, "next.mp4")
 	finish(start("rest.mp4"), nil, statusCompleted)
 	check(f.Orchestrator, "half.mp4", "news.mp4", "rest.mp4")
+
+	write := func(file, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("legacy.mp4", "old video")
+	finish(start("before.mp4"), nil, statusCompleted)
+	c = start("new.mp4")
+	if err := os.Rename(filepath.Join(dir, "legacy.mp4"), filepath.Join(dir, "renamed.mp4")); err != nil {
+		t.Fatal(err)
+	}
+	finish(c, errors.New("network"), statusFailed)
+
+	c = start("unseen.mp4")
+	if err := os.Rename("downloads", "elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("downloads", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	finish(c, nil, statusCompleted)
+	check(f.Orchestrator, "new.mp4")
 }

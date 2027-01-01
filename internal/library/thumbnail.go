@@ -37,13 +37,17 @@ func (t Target) misplacedThumb(name string) string {
 	return filepath.Join(t.thumbsDir, t.Dir(), thumbsName, stem(name)+".jpg")
 }
 
-func (t Target) removeThumbs(name string) {
+func (t Target) removeThumbs(name string) Usage {
+	var removed Usage
 	for _, p := range t.thumbPaths(name) {
-		_ = os.Remove(p)
+		if info, err := os.Lstat(p); err == nil && os.Remove(p) == nil {
+			removed.add(Usage{1, info.Size()})
+		}
 	}
 	if t.thumbsDir != "" {
 		_ = os.Remove(t.misplacedThumb(name))
 	}
+	return removed
 }
 
 func (t Target) findThumb(name string) (string, bool) {

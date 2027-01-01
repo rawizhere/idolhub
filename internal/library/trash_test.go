@@ -22,11 +22,11 @@ func trashVideo(t *testing.T, target Target, video string, keep time.Duration) s
 
 func settle(t *testing.T, target Target) time.Time {
 	t.Helper()
-	next, err := target.SettleTrash()
+	done, err := target.SettleTrash()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return next
+	return done.Next
 }
 
 func checkRestored(t *testing.T, target Target, video string, previews []string) {
@@ -200,4 +200,43 @@ func TestRestartSettlesEveryState(t *testing.T) {
 		restart(t, target)
 		checkPurged(t, target, video, previews)
 	})
+}
+
+func TestMissingDiskKeepsTheTrash(t *testing.T) {
+	target, video, previews := tiktokTarget(t)
+	write(t, filepath.Join(Root, diskMarker), "")
+	MarkerExpected.Store(true)
+	t.Cleanup(func() { MarkerExpected.Store(false) })
+	token := trashVideo(t, target, video, 0)
+	if err := os.Rename(Root, "elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	// A leftover under the mount point looks like the same account.
+	write(t, target.batchPath(token)+"/"+video, "leftover")
+	if _, err := target.SettleTrash(); !errors.Is(err, ErrUnavailable) || !exists(filepath.Join(target.batchPath(token), video)) {
+		t.Errorf("settle without the disk = %v", err)
+	}
+	if err := os.RemoveAll(Root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaimUndo(token, "fast"); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("claim without the disk = %v", err)
+	}
+	if _, err := target.SettleTrash(); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("settle of an empty mount point = %v", err)
+	}
+	if result, _, err := target.Trash([]string{video}, time.Minute); !errors.Is(err, ErrUnavailable) || result.Absent != 0 {
+		t.Errorf("delete without the disk = %+v, %v", result, err)
+	}
+	if !exists(previews[0]) {
+		t.Error("the fast preview was removed without the disk")
+	}
+	if err := os.Rename("elsewhere", Root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaimUndo(token, "fast"); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, target)
+	checkRestored(t, target, video, previews)
 }

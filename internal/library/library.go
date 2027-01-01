@@ -2,14 +2,13 @@
 package library
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
-
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"syscall"
 )
@@ -130,7 +129,8 @@ func Accounts(platform, thumbsDir string) []Target {
 	return out
 }
 
-func allAccounts(thumbsDir string) []Target {
+// AllAccounts lists every account folder on disk, configured or not.
+func AllAccounts(thumbsDir string) []Target {
 	entries, _ := os.ReadDir(Root)
 	var out []Target
 	for _, e := range entries {
@@ -146,78 +146,53 @@ func (t Target) Dir() string { return filepath.Join(Root, t.Platform, t.Username
 
 func (t Target) Path(name string) string { return filepath.Join(t.Dir(), name) }
 
-func (t Target) Prepare() error { return os.MkdirAll(t.Dir(), 0755) }
+// Prepare creates the account folder, but never on an empty mount point.
+func (t Target) Prepare() error {
+	if err := CheckDisk(); err != nil {
+		return err
+	}
+	return os.MkdirAll(t.Dir(), 0755)
+}
 
 type File struct {
 	Name string
 	Size int64
 }
 
-// Files lists the finished media files; temporary files are left out.
-func (t Target) Files() []File {
-	var out []File
-	for _, e := range t.entries() {
-		if info, err := e.Info(); err == nil {
-			out = append(out, File{Name: e.Name(), Size: info.Size()})
-		}
-	}
-	return out
-}
-
 func (t Target) Names() []string {
-	var out []string
-	for _, e := range t.entries() {
-		out = append(out, e.Name())
-	}
-	return out
+	names, _ := t.listNames()
+	return names
 }
 
-func (t Target) entries() []fs.DirEntry {
-	if t.checkDirs(Root, false) != nil {
-		return nil
+func (t Target) listNames() ([]string, error) {
+	if err := t.checkDirs(Root, false); err != nil {
+		return nil, err
 	}
 	entries, err := os.ReadDir(t.Dir())
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool { return !e.Type().IsRegular() || !VisibleName(e.Name()) })
-}
-
-// Infos describes the finished media files by name; pass it to AddedSince later.
-func (t Target) Infos() map[string]fs.FileInfo {
-	out := map[string]fs.FileInfo{}
-	for _, e := range t.entries() {
-		if info, err := e.Info(); err == nil {
-			out[e.Name()] = info
+	var out []string
+	for _, e := range entries {
+		if e.Type().IsRegular() && VisibleName(e.Name()) {
+			out = append(out, e.Name())
 		}
 	}
-	return out
-}
-
-// AddedSince names the files that are not in before. A file that only got a new name is not one of them.
-func (t Target) AddedSince(before map[string]fs.FileInfo) []string {
-	after := t.Infos()
-	var gone []fs.FileInfo
-	for name, info := range before {
-		if after[name] == nil {
-			gone = append(gone, info)
-		}
-	}
-	added := []string{}
-	for name, info := range after {
-		renamed := slices.ContainsFunc(gone, func(old fs.FileInfo) bool { return os.SameFile(old, info) })
-		if before[name] == nil && !renamed {
-			added = append(added, name)
-		}
-	}
-	return added
+	return out, nil
 }
 
 func (t Target) Clear() error {
+	if err := CheckDisk(); err != nil {
+		return err
+	}
 	if err := t.checkDirs(Root, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	if err := os.RemoveAll(t.Dir()); err != nil {
+		return err
+	}
+	// The disk may have vanished meanwhile, and then the files still exist.
+	if err := CheckDisk(); err != nil {
 		return err
 	}
 	if fast := t.fastDir(); fast != "" {
@@ -240,6 +215,9 @@ func (t Target) Rename(username string) (Target, error) {
 	if err != nil {
 		return t, err
 	}
+	if err := CheckDisk(); err != nil {
+		return t, err
+	}
 	moves := [][2]string{{t.Dir(), to.Dir()}}
 	if t.fastDir() != "" {
 		moves = append(moves, [2]string{t.fastDir(), to.fastDir()})
@@ -257,7 +235,11 @@ func (t Target) Rename(username string) (Target, error) {
 	}
 	moves = append(moves, [2]string{t.ArchivePath(), to.ArchivePath()})
 	for i, m := range moves {
-		if err := os.Rename(m[0], m[1]); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		err := os.Rename(m[0], m[1])
+		if errors.Is(err, fs.ErrNotExist) {
+			err = CheckDisk()
+		}
+		if err != nil {
 			for _, done := range moves[:i] {
 				_ = os.Rename(done[1], done[0])
 			}
@@ -297,43 +279,90 @@ type Usage struct {
 	Bytes int64 `json:"bytes"`
 }
 
-// Usage reports the target's media and, separately, its previews in both locations.
-func (t Target) Usage() (media, thumbs Usage) {
-	media, thumbs = dirUsage(t.Dir())
-	if fast := t.fastDir(); fast != "" {
-		_, f := dirUsage(fast)
-		thumbs.Files += f.Files
-		thumbs.Bytes += f.Bytes
-	}
-	return media, thumbs
+func (u *Usage) add(v Usage) {
+	u.Files += v.Files
+	u.Bytes += v.Bytes
 }
 
-func dirUsage(dir string) (media, thumbs Usage) {
-	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+// Scan is the content of one account folder.
+type Scan struct {
+	// Files lists the finished media files; temporary files are left out.
+	Files []File
+	// Media counts every file of the folder, also temporary ones; Thumbs counts the previews in both locations.
+	Media, Thumbs Usage
+}
+
+// Scan reads the folder in one walk. It fails when the disk does, so an outage never looks like an empty folder.
+func (t Target) Scan(ctx context.Context) (Scan, error) {
+	var s Scan
+	if err := t.checkDirs(Root, false); err != nil {
+		return s, err
+	}
+	err := walkFiles(ctx, t.Dir(), func(dir string, info fs.FileInfo) {
+		if dir == t.Dir() && info.Mode().IsRegular() && VisibleName(info.Name()) {
+			s.Files = append(s.Files, File{Name: info.Name(), Size: info.Size()})
+		}
+		u := &s.Media
+		if filepath.Base(dir) == thumbsName {
+			u = &s.Thumbs
+		}
+		u.add(Usage{1, info.Size()})
+	})
+	if err == nil {
+		// An unmount during the walk makes the remaining files look deleted.
+		err = t.checkDirs(Root, false)
+	}
+	if fast := t.fastDir(); err == nil && fast != "" {
+		err = walkFiles(ctx, fast, func(dir string, info fs.FileInfo) {
+			if filepath.Base(dir) == thumbsName {
+				s.Thumbs.add(Usage{1, info.Size()})
+			}
+		})
+	}
+	if err != nil {
+		return Scan{}, err
+	}
+	return s, nil
+}
+
+// walkFiles visits the files below root and skips dot folders. Files that vanish during the walk are not an error.
+func walkFiles(ctx context.Context, root string, visit func(dir string, info fs.FileInfo)) error {
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case errors.Is(err, fs.ErrNotExist):
+			return nil
+		case err != nil:
+			return err
+		case d.IsDir() && path != root && strings.HasPrefix(d.Name(), "."):
+			return filepath.SkipDir
+		case d.IsDir():
 			return nil
 		}
 		info, err := d.Info()
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
-		u := &media
-		if filepath.Base(filepath.Dir(path)) == thumbsName {
-			u = &thumbs
+		if err == nil {
+			visit(filepath.Dir(path), info)
 		}
-		u.Files++
-		u.Bytes += info.Size()
-		return nil
+		return err
 	})
-	return media, thumbs
 }
 
-func QuarantineUsage() Usage {
-	media, thumbs := dirUsage(filepath.Join(Root, quarantineDir))
-	return Usage{Files: media.Files + thumbs.Files, Bytes: media.Bytes + thumbs.Bytes}
+func QuarantineUsage(ctx context.Context) (Usage, error) {
+	var u Usage
+	err := walkFiles(ctx, filepath.Join(Root, quarantineDir), func(_ string, info fs.FileInfo) { u.add(Usage{1, info.Size()}) })
+	return u, err
 }
 
-func ClearQuarantine() error { return os.RemoveAll(filepath.Join(Root, quarantineDir)) }
+func ClearQuarantine() error {
+	if err := CheckDisk(); err != nil {
+		return err
+	}
+	return os.RemoveAll(filepath.Join(Root, quarantineDir))
+}
 
 // FreeBytes is the space left on the media volume, 0 when unknown.
 func FreeBytes() int64 {

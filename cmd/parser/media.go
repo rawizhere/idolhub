@@ -159,7 +159,10 @@ type mediaDeleteRequest struct {
 	Files    []string `json:"files"`
 }
 
-const undoWindow = 15 * time.Second
+const (
+	undoWindow  = 15 * time.Second
+	settleRetry = time.Minute
+)
 
 func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 	var req mediaDeleteRequest
@@ -179,14 +182,22 @@ func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 	}{}
 	err = a.orch.WhileIdle(t.Platform, t.Username, func() (err error) {
 		resp.DeleteResult, resp.Undo, err = t.Trash(req.Files, undoWindow)
+		if len(resp.Gone) > 0 {
+			a.mediaIndex.Removed(t.Platform, t.Username, resp.DeleteResult)
+		}
 		return err
 	})
 	if errors.Is(err, orchestrator.ErrBusy) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
+	if errors.Is(err, library.ErrUnavailable) {
+		// Some files may be in the trash already; settling brings them back.
+		time.AfterFunc(settleRetry, func() { a.settleTrash(t) })
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	slog.Info("Deleted selected media", "user", t.Username, "platform", t.Platform, "count", resp.Deleted)
-	a.mediaIndex.Invalidate(t.Platform, t.Username)
 	if resp.Undo != "" {
 		time.AfterFunc(undoWindow, func() { a.settleTrash(t) })
 	}
@@ -215,12 +226,15 @@ func (a *App) handleMediaUndo(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, fs.ErrNotExist):
 		http.Error(w, "the files are already deleted for good", http.StatusGone)
 		return
+	case errors.Is(err, library.ErrUnavailable):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
 	case err != nil:
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	err = a.orch.WhileIdle(t.Platform, t.Username, func() error {
-		_, err := t.SettleTrash()
+		_, err := a.settleNow(t)
 		return err
 	})
 	if errors.Is(err, orchestrator.ErrBusy) {
@@ -228,7 +242,11 @@ func (a *App) handleMediaUndo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, map[string]bool{"pending": true})
 		return
 	}
-	a.mediaIndex.Invalidate(t.Platform, t.Username)
+	if errors.Is(err, library.ErrUnavailable) {
+		time.AfterFunc(settleRetry, func() { a.settleTrash(t) })
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		slog.Error("Failed to restore deleted media", "user", t.Username, "platform", t.Platform, "error", err)
 		http.Error(w, "some files could not be restored; they are kept and retried at the next start", http.StatusInternalServerError)
@@ -238,17 +256,43 @@ func (a *App) handleMediaUndo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"pending": false})
 }
 
+// settleNow settles an idle account and shows the result in the gallery at once.
+func (a *App) settleNow(t library.Target) (library.Settled, error) {
+	done, err := t.SettleTrash()
+	if err == nil || len(done.Restored) > 0 {
+		a.mediaIndex.Settled(t.Platform, t.Username, done)
+	}
+	return done, err
+}
+
 func (a *App) settleTrash(t library.Target) {
-	var next time.Time
+	var done library.Settled
 	err := a.orch.WhenIdle(context.Background(), t.Platform, t.Username, func() (err error) {
-		next, err = t.SettleTrash()
+		done, err = a.settleNow(t)
 		return err
 	})
-	a.mediaIndex.Invalidate(t.Platform, t.Username)
+	if errors.Is(err, library.ErrUnavailable) {
+		slog.Warn("Deleted media waits for the media disk", "user", t.Username, "platform", t.Platform, "retry_in", settleRetry)
+		time.AfterFunc(settleRetry, func() { a.settleTrash(t) })
+		return
+	}
 	if err != nil {
 		slog.Error("Failed to settle deleted media, retrying at the next start", "user", t.Username, "platform", t.Platform, "error", err)
 	}
-	if !next.IsZero() {
-		time.AfterFunc(time.Until(next), func() { a.settleTrash(t) })
+	if !done.Next.IsZero() {
+		time.AfterFunc(time.Until(done.Next), func() { a.settleTrash(t) })
+	}
+}
+
+// recoverTrash settles what the last run left in the trash, once the media disk is there.
+func (a *App) recoverTrash(thumbsDir string) {
+	accounts := library.TrashAccounts(thumbsDir)
+	// Checked after the listing, because without the disk it is empty.
+	if library.CheckDisk() != nil {
+		time.AfterFunc(settleRetry, func() { a.recoverTrash(thumbsDir) })
+		return
+	}
+	for _, t := range accounts {
+		go a.settleTrash(t)
 	}
 }

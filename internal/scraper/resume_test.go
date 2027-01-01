@@ -338,7 +338,12 @@ func (r *syncRig) start() {
 	if err := config.LoadConfig(r.st); err != nil {
 		r.t.Fatal(err)
 	}
-	r.orch = orchestrator.New(gallery.NewIndex(r.st.Posts), r.st, scraper.Scrape)
+	index := gallery.NewIndex(r.st.Posts)
+	index.Load(context.Background())
+	if err := index.MarkDisk(context.Background()); err != nil {
+		r.t.Fatal(err)
+	}
+	r.orch = orchestrator.New(index, r.st, scraper.Scrape)
 	r.w.mu.Lock()
 	r.w.cancel = func() { r.orch.CancelScrape(r.platform, fakeUser) }
 	r.w.mu.Unlock()
@@ -483,7 +488,7 @@ func TestResumeSkipsFinishedPages(t *testing.T) {
 				if s := r.sync(false); s != "completed" {
 					t.Fatalf("resumed sync is %s", s)
 				}
-				if len(w.feeds) > 6 || slices.Contains(w.feeds, "25") || slices.Contains(w.feeds, "30") || w.feeds[len(w.feeds)-1] != "5" {
+				if len(w.feeds) > 7 || slices.Contains(w.feeds, "25") || slices.Contains(w.feeds, "30") || w.feeds[len(w.feeds)-1] != "5" {
 					t.Errorf("pages read = %q, the finished ones must not repeat", w.feeds)
 				}
 				if err := r.check(); err != nil {

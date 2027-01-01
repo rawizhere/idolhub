@@ -9,35 +9,63 @@ import (
 	"github.com/agnivade/levenshtein"
 )
 
-type searchText struct {
-	exact []string
-	words []string
+// maxCachedWords bounds the memory of one query; later words are compared every time.
+const maxCachedWords = 500
+
+const (
+	wordUnknown uint8 = iota
+	wordNear
+	wordFar
+)
+
+type textIndex struct {
+	vocab []string
+	words []uint32
 }
 
-func newSearchText(caption string, exact ...string) searchText {
-	caption = strings.ToLower(caption)
-	st := searchText{exact: []string{caption}}
-	for _, e := range exact {
-		st.exact = append(st.exact, strings.ToLower(e))
+type searchText struct {
+	caption  string
+	from, to uint32
+}
+
+func (x *textIndex) add(caption string, ids map[string]uint32) searchText {
+	st := searchText{caption: strings.ToLower(caption), from: uint32(len(x.words))}
+	for w := range strings.FieldsFuncSeq(st.caption, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) }) {
+		id, ok := ids[w]
+		if !ok {
+			id = uint32(len(x.vocab))
+			ids[w] = id
+			x.vocab = append(x.vocab, w)
+		}
+		x.words = append(x.words, id)
 	}
-	st.words = strings.FieldsFunc(caption, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+	st.to = uint32(len(x.words))
 	return st
 }
 
-type matcher []queryWord
+type matcher struct {
+	index *textIndex
+	query []queryWord
+}
 
 type queryWord struct {
 	text  string
 	runes int
 	typos int
-	seen  map[string]bool
+	cache bool
+	seen  []uint8
 }
 
-func newMatcher(query string) matcher {
-	var m matcher
-	for _, w := range strings.Fields(strings.ToLower(query)) {
+func (x *textIndex) matcher(query string) matcher {
+	m := matcher{index: x}
+	used := map[string]bool{}
+	for w := range strings.FieldsSeq(strings.ToLower(query)) {
+		if used[w] {
+			continue
+		}
+		used[w] = true
 		n := utf8.RuneCountInString(w)
-		m = append(m, queryWord{text: w, runes: n, typos: typosAllowed(n), seen: map[string]bool{}})
+		m.query = append(m.query, queryWord{text: w, runes: n, typos: typosAllowed(n), cache: len(m.query) < maxCachedWords})
 	}
 	return m
 }
@@ -52,28 +80,46 @@ func typosAllowed(runes int) int {
 	return 2
 }
 
-func (m matcher) match(st searchText, extra ...string) bool {
-	for _, w := range m {
-		if !w.contained(st.exact) && !w.contained(extra) && !slices.ContainsFunc(st.words, w.near) {
+func (m matcher) match(st searchText, exact ...string) bool {
+	for i := range m.query {
+		w := &m.query[i]
+		if !strings.Contains(st.caption, w.text) && !w.contained(exact) && !m.near(w, st) {
 			return false
 		}
 	}
 	return true
 }
 
-func (w queryWord) contained(fields []string) bool {
+func (w *queryWord) contained(fields []string) bool {
 	return slices.ContainsFunc(fields, func(f string) bool { return strings.Contains(f, w.text) })
 }
 
-func (w queryWord) near(word string) bool {
+func (m matcher) near(w *queryWord, st searchText) bool {
 	if w.typos == 0 {
 		return false
 	}
-	ok, known := w.seen[word]
-	if !known {
-		diff := utf8.RuneCountInString(word) - w.runes
-		ok = max(diff, -diff) <= w.typos && levenshtein.ComputeDistance(word, w.text) <= w.typos
-		w.seen[word] = ok
+	if w.cache && w.seen == nil {
+		w.seen = make([]uint8, len(m.index.vocab))
 	}
-	return ok
+	for _, id := range m.index.words[st.from:st.to] {
+		state := wordUnknown
+		if w.cache {
+			state = w.seen[id]
+		}
+		if state == wordUnknown {
+			state = wordFar
+			word := m.index.vocab[id]
+			diff := utf8.RuneCountInString(word) - w.runes
+			if max(diff, -diff) <= w.typos && levenshtein.ComputeDistance(word, w.text) <= w.typos {
+				state = wordNear
+			}
+			if w.cache {
+				w.seen[id] = state
+			}
+		}
+		if state == wordNear {
+			return true
+		}
+	}
+	return false
 }
