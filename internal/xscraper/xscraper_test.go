@@ -205,7 +205,10 @@ func TestTimelinePages(t *testing.T) {
 		"b": {tweets("3"), "c"},
 		"c": {nil, "d"},
 		"d": {nil, "e"},
-		"e": {tweets("never read"), ""},
+		"e": {nil, "f"},
+		"f": {nil, "g"},
+		"g": {nil, "h"},
+		"h": {tweets("never read"), ""},
 	}
 	read := func(cursor string, max int) (got []string) {
 		vars := map[string]any{}

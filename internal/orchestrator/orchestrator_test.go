@@ -387,8 +387,8 @@ func TestStuckCheckpointIsDropped(t *testing.T) {
 		tail.result <- errors.New("bad cursor")
 		f.waitStatus("tiktok", "idol", statusFailed)
 	}
-	if c := f.sync("tiktok", "idol", nil); c.opts.Resume.Cursor != "" {
-		t.Errorf("the dead cursor is still in use: %+v", c.opts)
+	if c := f.sync("tiktok", "idol", nil); c.opts.Resume.Cursor != "" || !c.opts.ForceFull {
+		t.Errorf("want the full sync from the top, got %+v", c.opts)
 	}
 }
 

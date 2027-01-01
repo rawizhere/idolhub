@@ -180,8 +180,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		DownloadPhotos: acc.ShouldDownloadPhotos(),
 		DownloadVideos: acc.ShouldDownloadVideos(),
 	}, opts, cp)
-	// the watermark moved, so the whole feed is done and there is nothing to resume
-	finished := !reached.Equal(opts.LastSync)
+	feedDone := !reached.IsZero()
 	stop()
 	cancelled := err != nil && ctx.Err() != nil
 
@@ -208,7 +207,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	}
 	if o.targets[key] == t {
 		t.NewCount = newFiles
-		if finished {
+		if feedDone {
 			o.dropCheckpointLocked(key)
 			if !t.resyncAgain {
 				t.watermark = reached

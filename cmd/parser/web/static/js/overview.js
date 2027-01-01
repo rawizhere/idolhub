@@ -180,15 +180,14 @@ function sessionPills() {
   return `<div class="flex items-center gap-2 flex-wrap"><span class="text-xs font-semibold text-slate-500 dark:text-zinc-400">Sessions</span>${pills}</div>`;
 }
 
-// stalePlatforms lists the platforms where no target finished a sync for a day, or for two auto-sync rounds if those are rarer.
+// stalePlatforms lists the platforms where no target finished a sync for a day; a daily round may run a few hours late.
 export function stalePlatforms(targets, intervalHours, now = Date.now()) {
-  const limit = Math.max(24, 2 * intervalHours) * 3600000;
+  const limit = Math.max(24, intervalHours + 6) * 3600000;
   return platforms.flatMap(({ name }) => {
     const used = targets.filter(t => t.platform === name && !t.paused);
     const failed = used.find(t => t.auth_error) || used.find(t => t.error);
     const last = Math.max(0, ...used.map(t => new Date(t.updated_at).getTime() || 0));
-    // with auto-sync off, silence is a choice until something fails
-    if (!used.length || now - last < limit || (!failed && (intervalHours <= 0 || last === 0))) return [];
+    if (!used.length || now - last < limit || (!failed && last === 0)) return [];
     return [{ name, last, auth: Boolean(failed?.auth_error), reason: failed?.error || "", syncing: used.some(t => t.status === "running" || t.status === "queued") }];
   });
 }
@@ -197,7 +196,7 @@ function staleNotices() {
   return stalePlatforms(state.cachedProgress, state.autoSyncInterval).map(s => {
     const label = escapeHtml(platformLabel(s.name));
     const since = s.last ? `has not synced since ${escapeHtml(new Date(s.last).toLocaleString())}` : "has never synced";
-    const reason = s.reason || (s.auth ? "The platform rejected the saved session." : "No sync has finished since then.");
+    const reason = s.reason || (s.auth ? "The platform rejected the saved session." : (state.autoSyncInterval > 0 ? "No sync has finished since then." : "Auto-sync is off."));
     const button = s.syncing
       ? '<button class="btn btn-secondary" disabled>Syncing…</button>'
       : s.auth

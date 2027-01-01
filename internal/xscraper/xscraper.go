@@ -143,8 +143,8 @@ func send(ctx context.Context, ch chan<- *TweetResult, r *TweetResult) bool {
 	}
 }
 
-// maxEmptyPages: a page can hold only deleted or hidden tweets, so read past one of those before giving up.
-const maxEmptyPages = 1
+// maxEmptyPages: a page can hold only deleted or hidden tweets, so read past a few of those before giving up.
+const maxEmptyPages = 4
 
 // readPages sends the tweets of every page that fetch returns and moves the cursor in vars.
 func readPages(ctx context.Context, ch chan<- *TweetResult, vars map[string]any, max int, fetch func() ([]*Tweet, string, error)) {
@@ -158,6 +158,7 @@ func readPages(ctx context.Context, ch chan<- *TweetResult, vars map[string]any,
 		if len(tweets) > 0 {
 			empty = 0
 		} else if empty++; empty > maxEmptyPages {
+			slog.Warn("X keeps sending pages without tweets, stopping the timeline", "platform", "twitter")
 			return
 		}
 		// a page is never cut at max, so the last cursor always covers everything that was sent

@@ -40,7 +40,6 @@ type tweetSource interface {
 	GetMediaTweets(ctx context.Context, screenName, cursor string, max int) <-chan *xscraper.TweetResult
 }
 
-// Tests replace both.
 var (
 	newTweetSource = func(cookies string) (tweetSource, error) { return xscraper.New(cookies) }
 	twitterJitter  = 2 * time.Second

@@ -15,22 +15,17 @@ import (
 	"idolhub/internal/store"
 )
 
-// checkpoint is an unfinished sync. The next one takes the new posts first, then goes on from Progress.
 type checkpoint struct {
 	scraper.Progress
-	// Head is the time up to which new posts are saved: the watermark once the rest of the feed is done.
-	Head time.Time `json:"head"`
-	Full bool      `json:"full"`
-	// Options are the account options the feed was read with. Other options would need the skipped posts again.
-	Options string `json:"options"`
-	// Stalls counts the failed attempts in a row that saved nothing more.
-	Stalls int `json:"stalls,omitempty"`
+	Head    time.Time `json:"head"`
+	Full    bool      `json:"full"`
+	Options string    `json:"options"`
+	Stalls  int       `json:"stalls,omitempty"`
 }
 
 const (
 	checkpointsSetting = "sync_checkpoints"
-	// a cursor that X or Instagram no longer accepts must not block the account forever
-	maxStalls = 3
+	maxStalls          = 3
 )
 
 func feedOptions(acc config.Account) string {
@@ -68,13 +63,11 @@ func (o *Orchestrator) dropCheckpointLocked(key string) {
 	}
 }
 
-// unfinishedLocked returns the sync to continue, or false when the request needs a new one.
 func (o *Orchestrator) unfinishedLocked(key string, acc config.Account, full bool) (checkpoint, bool) {
 	cp, ok := o.checkpoints[key]
 	return cp, ok && cp.Options == feedOptions(acc) && (cp.Full || !full)
 }
 
-// keepCheckpoint saves cp unless the target was reset, which asks for the whole feed again.
 func (o *Orchestrator) keepCheckpoint(t *target, key string, cp checkpoint) {
 	o.mu.Lock()
 	defer o.unlockAndPersist()
@@ -84,10 +77,9 @@ func (o *Orchestrator) keepCheckpoint(t *target, key string, cp checkpoint) {
 	}
 }
 
-// scrapeFeed runs one sync and returns the new watermark. The watermark can move even when the sync failed.
+// scrapeFeed runs one sync and returns the new watermark, or zero while part of the feed is missing.
 func (o *Orchestrator) scrapeFeed(ctx context.Context, t *target, st scraper.Target, opts scraper.Options, cp checkpoint) (time.Time, error) {
 	key := taskKey(t.Platform, t.Username)
-	watermark := opts.LastSync
 	var newsErr error
 	if cp.Cursor != "" {
 		news := opts
@@ -95,7 +87,7 @@ func (o *Orchestrator) scrapeFeed(ctx context.Context, t *target, st scraper.Tar
 		started := time.Now()
 		newsErr = o.scrape(ctx, st, news)
 		if ctx.Err() != nil || errors.Is(newsErr, scraper.ErrRateLimited) || errors.Is(newsErr, scraper.ErrAuthExpired) || errors.Is(newsErr, scraper.ErrNoSession) {
-			return watermark, cmp.Or(newsErr, ctx.Err())
+			return time.Time{}, cmp.Or(newsErr, ctx.Err())
 		}
 		if newsErr == nil {
 			cp.Head = started
@@ -105,7 +97,6 @@ func (o *Orchestrator) scrapeFeed(ctx context.Context, t *target, st scraper.Tar
 	} else {
 		cp.Head = time.Now()
 		if cp.Full {
-			// remembered from the start, so that an early failure does not turn a full sync into a short one
 			o.keepCheckpoint(t, key, cp)
 		}
 	}
@@ -127,16 +118,20 @@ func (o *Orchestrator) scrapeFeed(ctx context.Context, t *target, st scraper.Tar
 	if reached == from && (full || from != "") && ctx.Err() == nil && !errors.Is(err, scraper.ErrRateLimited) && !errors.Is(err, scraper.ErrAuthExpired) && !errors.Is(err, scraper.ErrNoSession) {
 		cp.Stalls = stalls + 1
 		o.mu.Lock()
-		if _, ok := o.checkpoints[key]; ok && cp.Stalls >= maxStalls {
+		_, ok := o.checkpoints[key]
+		if ok && cp.Stalls >= maxStalls {
 			slog.Warn("The unfinished sync does not move on, dropping its position", "user", t.Username, "platform", t.Platform)
-			o.dropCheckpointLocked(key)
-		} else if ok {
+			cp.Progress, cp.Stalls = scraper.Progress{}, 0
+		}
+		if ok && (cp.Full || cp.Cursor != "") {
 			o.checkpoints[key] = cp
 			o.saveCheckpointsLocked()
+		} else if ok {
+			o.dropCheckpointLocked(key)
 		}
 		o.unlockAndPersist()
 	}
-	return watermark, err
+	return time.Time{}, err
 }
 
 func (o *Orchestrator) pruneCheckpointsLocked(current map[string]bool) {

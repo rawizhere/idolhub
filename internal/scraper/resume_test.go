@@ -32,7 +32,6 @@ const (
 	fakeUser     = "idol"
 )
 
-// TestMain lets the test binary stand in for yt-dlp.
 func TestMain(m *testing.M) {
 	if server := os.Getenv("FAKE_YTDLP"); server != "" {
 		os.Exit(fakeYTDLP(server, os.Args[1:]))
@@ -46,7 +45,6 @@ type fakePost struct {
 	media int
 }
 
-// platformWorld is a fake platform that breaks at chosen requests.
 type platformWorld struct {
 	t        *testing.T
 	srv      *httptest.Server
@@ -70,7 +68,6 @@ func (w *platformWorld) mediaURL(p fakePost, i int) string {
 	return fmt.Sprintf("%s/cdn/m%04d_%d.jpg", w.srv.URL, p.n, i)
 }
 
-// addNew publishes n newer posts: old ones on the first call, then ones made right now.
 func (w *platformWorld) addNew(n int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -85,7 +82,6 @@ func (w *platformWorld) addNew(n int) {
 	}
 }
 
-// step counts a request and returns the fault planned for it.
 func (w *platformWorld) step() string {
 	w.mu.Lock()
 	fault := w.faults[w.requests]
@@ -99,7 +95,6 @@ func (w *platformWorld) step() string {
 	return fault
 }
 
-// page returns one feed page: pinned old posts first, then the rest from new to old.
 func (w *platformWorld) page(cursor string) (posts []fakePost, next string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -222,7 +217,6 @@ func (w *platformWorld) tweets(ctx context.Context, cursor string) <-chan *xscra
 	return ch
 }
 
-// fakeYTDLP mimics the parts of yt-dlp that a sync relies on: the archive, the post log and the output folder.
 func fakeYTDLP(server string, args []string) int {
 	value := func(flag string) string {
 		for i, a := range args {
@@ -372,7 +366,6 @@ func (r *syncRig) sync(full bool) (status string) {
 	return r.orch.GetAllProgress(config.GetConfig().Accounts)[0].Status
 }
 
-// check compares the saved posts and files with everything the platform ever published.
 func (r *syncRig) check() error {
 	r.t.Helper()
 	saved, err := r.st.Posts.ListByAccount(context.Background(), r.platform, fakeUser, 100000)
@@ -410,7 +403,6 @@ func (r *syncRig) check() error {
 	return nil
 }
 
-// Any mix of rate limits, failed downloads, cancels and restarts must end with the same library as a clean sync.
 func TestInterruptedSyncLosesNothing(t *testing.T) {
 	trials := 10
 	if testing.Short() {
@@ -491,7 +483,6 @@ func TestResumeSkipsFinishedPages(t *testing.T) {
 				if s := r.sync(false); s != "completed" {
 					t.Fatalf("resumed sync is %s", s)
 				}
-				// the top for new posts, then only the pages from the stop on
 				if len(w.feeds) > 6 || slices.Contains(w.feeds, "25") || slices.Contains(w.feeds, "30") || w.feeds[len(w.feeds)-1] != "5" {
 					t.Errorf("pages read = %q, the finished ones must not repeat", w.feeds)
 				}

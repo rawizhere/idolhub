@@ -9,7 +9,6 @@ type Progress struct {
 	Taken int `json:"taken,omitempty"`
 }
 
-// feedPages reports how far a sync got. Downloads finish out of order, so a page counts only after all pages above it.
 type feedPages struct {
 	mu     sync.Mutex
 	open   []*feedPage
@@ -50,7 +49,6 @@ func (p *feedPages) fail(pg *feedPage) {
 	pg.failed = true
 }
 
-// end closes a page whose posts are all queued; next is where the page after it starts.
 func (p *feedPages) end(pg *feedPage, next Progress) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

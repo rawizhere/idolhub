@@ -266,7 +266,7 @@ func TestInstagramUserLookupErrors(t *testing.T) {
 		want       error
 	}{
 		{"no such user", `{"data":{"user":null},"status":"ok"}`, ErrProfileNotFound},
-		{"login page", `<!doctype html><html></html>`, ErrAuthExpired},
+		{"login page", `<!doctype html><html><a href=/accounts/login/></a></html>`, ErrAuthExpired},
 	}
 	for _, c := range cases {
 		session := fakeSidecar(t, func(url string) (int, string) {

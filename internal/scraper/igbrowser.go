@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 
 	"idolhub/internal/igbrowser"
 )
@@ -125,8 +126,11 @@ func (b *igBrowserClient) resolveUserID(ctx context.Context, username string) (s
 	return resolveUserIDShared(ctx, b, username)
 }
 
-// sidecarSession checks the sidecar's login. When the browser lost its cookies, it puts the saved ones back once.
+var sidecarRestore sync.Mutex
+
 func sidecarSession(ctx context.Context, sc *igbrowser.Client, saved string) (*igbrowser.Status, error) {
+	sidecarRestore.Lock()
+	defer sidecarRestore.Unlock()
 	st, err := sc.Status(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("check the sidecar session: %w", err)

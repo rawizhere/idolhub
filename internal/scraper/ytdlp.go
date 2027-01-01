@@ -243,9 +243,8 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 	return nil
 }
 
-// ytdlpRecentItems bounds how far down a playlist an incremental sync looks: deeper after a long break.
 func ytdlpRecentItems(sinceLastSync time.Duration) string {
-	if sinceLastSync > 7*24*time.Hour {
+	if sinceLastSync > 3*24*time.Hour {
 		return ":500"
 	}
 	return ":50"
@@ -254,7 +253,6 @@ func ytdlpRecentItems(sinceLastSync time.Duration) string {
 // ytdlpPostLog is where yt-dlp writes the text of each video before it downloads the file, so a crash cannot lose it.
 const ytdlpPostLog = ".posts.jsonl"
 
-// saveLoggedPosts moves the posts from the log to the store. The log stays for the next sync if any of them fails.
 func saveLoggedPosts(ctx context.Context, t Target, opts Options, files library.Target, path string) (int, error) {
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
