@@ -107,7 +107,7 @@ function showGalleryState(view) {
   show($("gallery-loading"), view === "loading");
   show($("gallery-empty"), view === "empty");
   $("lg-container").classList.toggle("hidden", !(view === "content" && state.view === "grid"));
-  show(posts, view === "content" && state.view === "posts");
+  posts.classList.toggle("hidden", !(view === "content" && state.view === "posts"));
 }
 
 // showNotice replaces the gallery with a message and the button that leads out of it.
@@ -151,18 +151,19 @@ export async function renderGallery(upTo = "") {
   generation++;
   const isGrid = state.view === "grid";
   const container = isGrid ? $("lg-container") : $("gallery-posts-list");
+  const feed = feedOf(container);
   if (pageAbort) pageAbort.abort();
   pageAbort = new AbortController();
   const gen = generation;
   try {
     const html = await fetchHTML(pageUrl(upTo || slideFromHash()), pageAbort.signal);
+    // cards measured with a fallback font would get the wrong height
+    await document.fonts.ready;
     if (gen !== generation) return;
-    if (isGrid) gridPage = parsePage(html);
-    else container.innerHTML = html;
-    if (isGrid ? gridPage.items.length : container.querySelector(".post-card")) {
+    shownPage = parsePage(html);
+    if (shownPage.items.length) {
       showGalleryState("content");
-      if (isGrid) grid.set(gridPage.items, Boolean(gridPage.nextUrl));
-      else afterInsert(container);
+      feed.set(shownPage.items, Boolean(shownPage.nextUrl));
     } else if (filtersDirty()) {
       showNotice("No media matches your filters.", "reset-filters", "Clear filters");
     } else {
@@ -171,8 +172,7 @@ export async function renderGallery(upTo = "") {
     openLinkedSlide(container);
   } catch (err) {
     if (err.name === "AbortError") return;
-    if (isGrid) grid.set([], false);
-    else container.replaceChildren();
+    feed.set([], false);
     showNotice(`Could not load this gallery: ${err.message}`, "retry-gallery", "Retry");
   }
 }
@@ -180,11 +180,12 @@ export async function renderGallery(upTo = "") {
 const dayLabel = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
 
 const grid = createFeed($("lg-container"), {
-  heading: (item) => (state.groupByDay ? item.day ||= dayText(item.slide.date) : ""),
-  loadMore: loadGridPage,
+  heading: (item) => (state.groupByDay ? item.day ||= dayText(item.slides[0].date) : ""),
+  loadMore: loadNextPage,
   onDraw: afterInsert
 });
-let gridPage = { items: [], nextUrl: "" };
+createFeed($("gallery-posts-list"), { loadMore: loadNextPage, onDraw: afterInsert, measured: true });
+let shownPage = { items: [], nextUrl: "" };
 
 function dayText(date) {
   const d = new Date(`${date}T00:00:00Z`);
@@ -195,64 +196,24 @@ function parsePage(html) {
   const tpl = document.createElement("template");
   tpl.innerHTML = html;
   return {
-    items: [...tpl.content.querySelectorAll(".gallery-item")].map(el => ({ html: el.outerHTML, slide: slideOf(el) })),
+    items: [...tpl.content.querySelectorAll(".gallery-item, .post-card")].map(el => ({
+      html: el.outerHTML,
+      slides: (el.matches("a") ? [el] : tilesOf(el)).map(slideOf)
+    })),
     nextUrl: tpl.content.querySelector("[data-next-url]")?.dataset.nextUrl || ""
   };
 }
 
-async function loadGridPage() {
-  const page = gridPage;
+async function loadNextPage() {
+  const page = shownPage;
   const { items, nextUrl } = parsePage(await fetchHTML(page.nextUrl));
   page.nextUrl = nextUrl;
   return { items, more: Boolean(nextUrl) };
 }
 
 function afterInsert(container) {
-  container.querySelectorAll("[data-next-url]").forEach(s => scrollObserver.observe(s));
   initVideoHoverPreviews(container);
   if (state.selecting) markSelected();
-}
-
-/* ---------- infinite scroll ---------- */
-
-const scrollObserver = new IntersectionObserver((entries) => {
-  entries.forEach(e => { if (e.isIntersecting) loadNext(e.target); });
-}, { rootMargin: "800px 0px" });
-
-function showLoadError(sentinel, message) {
-  const [spinner, error, button] = sentinel.children;
-  spinner.classList.toggle("hidden", Boolean(message));
-  error.classList.toggle("hidden", !message);
-  error.textContent = message;
-  button.textContent = message ? "Retry" : "Load more";
-}
-
-const pageLoads = new WeakMap();
-
-// loadNext resolves to false when the page failed; the grid and the viewer share one request per page.
-function loadNext(sentinel) {
-  if (!pageLoads.has(sentinel)) pageLoads.set(sentinel, loadPage(sentinel));
-  return pageLoads.get(sentinel);
-}
-
-async function loadPage(sentinel) {
-  scrollObserver.unobserve(sentinel);
-  showLoadError(sentinel, "");
-  const gen = generation;
-  try {
-    const html = await fetchHTML(sentinel.dataset.nextUrl);
-    if (gen !== generation || !sentinel.isConnected) return true;
-    const parent = sentinel.parentElement;
-    const tpl = document.createElement("template");
-    tpl.innerHTML = html;
-    sentinel.replaceWith(tpl.content);
-    afterInsert(parent);
-    return true;
-  } catch (err) {
-    pageLoads.delete(sentinel);
-    showLoadError(sentinel, `Could not load more: ${err.message}`);
-    return false;
-  }
 }
 
 /* ---------- filter UI ---------- */
@@ -400,7 +361,6 @@ onClick({
     syncFilterUI();
     grid.refresh();
   },
-  "load-more": (el) => loadNext(el.closest("[data-next-url]")),
   "toggle-select": () => setSelecting(!state.selecting),
   "select-all": (el) => withLoading(el, selectAll),
   "download-selected": (el) => withLoading(el, downloadSelected),
@@ -427,7 +387,6 @@ function markSelected() {
   $("lg-container").querySelectorAll(".gallery-item").forEach(i => {
     const on = state.selected.has(i.dataset.filename);
     i.classList.toggle("is-selected", on);
-    // a selectable tile acts as a checkbox, so screen readers hear its state
     if (state.selecting) {
       i.setAttribute("role", "checkbox");
       i.setAttribute("aria-checked", on);
@@ -449,7 +408,7 @@ $("lg-container").addEventListener("keydown", (e) => {
 });
 
 function selectItem(file, range) {
-  const files = grid.items.map(i => i.slide.filename);
+  const files = grid.items.map(i => slidesIn(i)[0].filename);
   const from = files.indexOf(anchorFile);
   if (range && from >= 0) {
     const [a, b] = [from, files.indexOf(file)].sort((x, y) => x - y);
@@ -517,25 +476,49 @@ async function deleteSelected() {
 
 const UNDO_MS = 10000;
 const undos = [];
-// the server refuses two changes of one target at the same time, so deletes and undos run in order
-let fileChange = Promise.resolve();
-const inOrder = (run) => (fileChange = fileChange.then(run, run));
+const UNDO_KEY = "idolhub-undo";
+
+function savedUndos() {
+  try { return JSON.parse(sessionStorage.getItem(UNDO_KEY) || "[]").filter(u => u.until > Date.now()); } catch (_) { return []; }
+}
+
+function saveUndos(list) {
+  try { sessionStorage.setItem(UNDO_KEY, JSON.stringify(list)); } catch (_) {}
+}
+
+const forgetUndo = (token) => saveUndos(savedUndos().filter(u => u.token !== token));
+
+// the server refuses two changes of one target at the same time
+const fileChanges = new Map();
+function inOrder(target, run) {
+  const change = (fileChanges.get(targetKey(target)) || Promise.resolve()).then(run, run);
+  fileChanges.set(targetKey(target), change);
+  return change;
+}
 
 const isShown = (target) => state.target && targetKey(state.target) === targetKey(target);
 
-// deleteFiles deletes files of a target and offers the undo. hide takes them off the screen at once and returns a function that puts them back.
+// hide takes the files off the screen at once and returns a function that puts them back.
 async function deleteFiles(target, files, hide = () => () => {}) {
   const putBack = hide();
   let problem = "";
+  let res;
   try {
-    const res = await inOrder(() => deleteMediaApi(target.platform, target.username, files));
-    if (res.failed) problem = `${countFiles(res.failed)} could not be removed`;
-    else offerUndo(`Deleted ${countFiles(res.deleted)}`, () => undoDelete(target, res.undo, putBack));
+    res = await inOrder(target, () => deleteMediaApi(target.platform, target.username, files));
   } catch (err) {
     problem = err.message;
+    res = err.data;
+  }
+  if (res?.failed) problem = `${countFiles(res.failed)} could not be removed`;
+  if (res?.undo) {
+    const entry = { target, token: res.undo, count: res.deleted, until: Date.now() + UNDO_MS };
+    saveUndos([...savedUndos(), entry]);
+    offerUndo(entry, putBack);
+  } else if (!problem) {
+    toast("These files were already deleted.", "info");
   }
   if (problem) {
-    putBack();
+    if (!res?.undo) putBack();
     toastError(`Delete failed: ${problem}`, "Retry", () => deleteFiles(target, files, hide));
   }
   loadProgress();
@@ -555,35 +538,38 @@ async function deleteFiles(target, files, hide = () => () => {}) {
   reloadShown(gone);
 }
 
-// reloadShown reloads everything up to the last tile that stays, because pages shift when files go or come back.
 function reloadShown(gone = new Set()) {
   refreshMeta();
   const gallery = visibleGallery();
   if (gallery) renderGallery(slidesOf(gallery).findLast(s => !gone.has(s.filename))?.filename);
 }
 
-function offerUndo(message, run) {
+function offerUndo(entry, putBack = () => {}) {
   const undo = () => {
     if (!undos.includes(undo)) return;
     undos.splice(undos.indexOf(undo), 1);
     close();
-    run();
+    undoDelete(entry, putBack);
   };
   undos.push(undo);
-  const close = toast(message, "success", UNDO_MS, { label: "Undo", run: undo });
-  setTimeout(() => { if (undos.includes(undo)) undos.splice(undos.indexOf(undo), 1); }, UNDO_MS);
+  const left = entry.until - Date.now();
+  const close = toast(`Deleted ${countFiles(entry.count)}`, "success", left, { label: "Undo", run: undo });
+  setTimeout(() => { if (undos.includes(undo)) undos.splice(undos.indexOf(undo), 1); }, left);
 }
 
-async function undoDelete(target, token, putBack) {
+async function undoDelete(entry, putBack) {
+  const { target, token } = entry;
   try {
-    const { pending } = await inOrder(() => undoDeleteApi(token));
+    const { pending } = await inOrder(target, () => undoDeleteApi(token));
+    forgetUndo(token);
     if (pending) {
       toast(`The files come back when the sync of @${target.username} ends.`, "info", 6000);
       return;
     }
   } catch (err) {
+    if (err.status === 410) forgetUndo(token);
     if (err.status === 410) toast("Too late to undo. The files are already deleted.", "error", 6000);
-    else toastError(`Could not undo the delete: ${err.message}`, "Retry", () => undoDelete(target, token, putBack));
+    else toastError(`Could not undo the delete: ${err.message}`, "Retry", () => undoDelete(entry, putBack));
     return;
   }
   putBack();
@@ -598,6 +584,8 @@ window.addEventListener("keydown", (e) => {
   e.preventDefault();
   undos.at(-1)();
 });
+
+savedUndos().forEach(entry => offerUndo(entry));
 
 /* ---------- lightbox ---------- */
 
@@ -763,7 +751,6 @@ function addMediaSizing(lb) {
     else v.addEventListener("loadedmetadata", () => resize(content, v.videoWidth, v.videoHeight), { once: true });
     v.play().catch(() => {});
   };
-  // a slide whose tile is not on the page starts with a guessed size
   const fitImage = ({ content }) => {
     const { naturalWidth: w, naturalHeight: h } = content?.element || {};
     if (w && Math.abs(content.width / content.height - w / h) > 0.02) resize(content, w, h);
@@ -778,7 +765,6 @@ function addMediaSizing(lb) {
 const tilesOf = (gallery) => [...gallery.querySelectorAll("a.pswp-item")];
 const tileOf = (gallery, slide) => tilesOf(gallery).find(a => a.getAttribute("href") === slide.src);
 
-// slideOf reads the viewer data of a tile. The attributes hold paths, which also works for tiles outside the page.
 function slideOf(tile) {
   const { pswpType, filename = "", caption = "", date = "", source } = tile.dataset;
   return {
@@ -793,15 +779,14 @@ function slideOf(tile) {
   };
 }
 
-const slideOfItem = (item) => (item.slide ||= slideOf(tilesOf(fromHTML(`<div>${item.html}</div>`))[0]));
+const slidesIn = (item) => (item.slides ||= tilesOf(fromHTML(`<div>${item.html}</div>`)).map(slideOf));
+const holds = (slide) => (item) => slidesIn(item).some(s => s.src === slide.src);
 
-// slidesOf lists the media of a gallery; a feed also knows the tiles that are not on the page.
-const slidesOf = (gallery) => feedOf(gallery)?.items.map(slideOfItem) || tilesOf(gallery).map(slideOf);
+const slidesOf = (gallery) => feedOf(gallery)?.items.flatMap(slidesIn) || tilesOf(gallery).map(slideOf);
 
-// showTile scrolls the tile of a slide into view and returns it.
 function showTile(gallery, slide) {
   const feed = feedOf(gallery);
-  if (feed) feed.reveal(feed.items.findIndex(i => slideOfItem(i).src === slide.src));
+  if (feed) feed.reveal(feed.items.findIndex(holds(slide)));
   const tile = tileOf(gallery, slide);
   if (!feed) tile?.scrollIntoView({ block: "nearest" });
   return tile;
@@ -844,9 +829,8 @@ async function extendViewer(pswp) {
       continue;
     }
     const feed = feedOf(gallery);
-    const sentinel = gallery.querySelector("[data-next-url]");
-    if (feed ? !feed.more : !sentinel) break;
-    failed = !(await (feed ? feed.next() : loadNext(sentinel)));
+    if (!feed?.more) break;
+    failed = !(await feed.next());
   }
   extending.delete(pswp);
   const error = pswp.element?.querySelector(".pswp__page-error");
@@ -861,7 +845,6 @@ function refreshAround(pswp) {
   [at - 1, at + 1, at].forEach(i => pswp.refreshSlideContent(pswp.canLoop() ? pswp.getLoopedIndex(i) : i));
 }
 
-// dropSlide moves the viewer to the next item, or the previous one at the end, and closes it when none is left.
 function dropSlide(pswp, slide) {
   const { items } = pswp.options.dataSource;
   const at = items.indexOf(slide);
@@ -881,16 +864,20 @@ function dropSlide(pswp, slide) {
   };
 }
 
-// dropTile takes a file out of the list behind the viewer.
 function dropTile(gallery, slide) {
   const feed = feedOf(gallery);
   if (feed) {
-    const at = feed.items.findIndex(i => slideOfItem(i).src === slide.src);
-    if (at < 0) return () => {};
+    const at = feed.items.findIndex(holds(slide));
+    // a post keeps its text when a file goes, and the reload after the delete redraws it
+    if (at < 0 || gallery.id === "gallery-posts-list") return () => {};
     const item = feed.items[at];
+    const target = state.target;
+    const gen = generation;
     feed.set(feed.items.filter(i => i !== item), feed.more);
     return () => {
-      if (!feed.items.some(i => slideOfItem(i).src === slide.src)) feed.set(feed.items.toSpliced(at, 0, item), feed.more);
+      // the grid is shared, so by now it may show another target or a newer list
+      if (target && (gen !== generation || !isShown(target))) return;
+      if (!feed.items.some(holds(slide))) feed.set(feed.items.toSpliced(at, 0, item), feed.more);
     };
   }
   const tile = tileOf(gallery, slide)?.closest(".group");

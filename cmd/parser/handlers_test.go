@@ -189,6 +189,26 @@ func TestUndoDuringASyncRestoresTheFileAfterIt(t *testing.T) {
 	}
 }
 
+func TestRenameSettlesTheTrashUnderTheNewName(t *testing.T) {
+	h, _, _ := newServer(t)
+	do(h, "POST", "/api/media/delete", `{"platform":"twitter","username":"alice","files":["`+aliceFile+`"]}`)
+	batches, _ := filepath.Glob(filepath.Join(aliceDir, ".trash", "*"))
+	if len(batches) != 1 {
+		t.Fatalf("batches = %v", batches)
+	}
+	if err := os.Rename(batches[0], filepath.Join(aliceDir, ".trash", "0000000000001-X")); err != nil {
+		t.Fatal(err)
+	}
+	if w := do(h, "PATCH", "/api/accounts/twitter/alice", `{"username":"bob"}`); w.Code != http.StatusOK {
+		t.Fatalf("rename = %d %s", w.Code, w.Body)
+	}
+	for deadline := time.Now().Add(5 * time.Second); exists("downloads/twitter/bob/.trash"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the expired delete was never finished")
+		}
+	}
+}
+
 func TestConfigKeepsSecretsPrivate(t *testing.T) {
 	h, _, _ := newServer(t)
 	post := func(body string, want int) {

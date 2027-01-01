@@ -1,8 +1,7 @@
 import { state } from "./state.js";
 
-// The URL is the source of truth for what is on screen:
+// The URL is the source of truth for what is on screen (view=new and view=recent show every target):
 //   /?t=twitter/name&view=posts&type=video&q=cat&sort=asc&year=2024,2025&month=01&tags=%23a
-//   /?view=new or /?view=recent for media from every target
 // Target and view changes push history entries; filter tweaks replace the current one.
 
 const list = (v) => (v ? v.split(",").filter(Boolean) : []);

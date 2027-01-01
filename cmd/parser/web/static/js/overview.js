@@ -215,7 +215,6 @@ const FEED_PAGE = 60;
 const mediaCounts = () => state.cachedProgress.map(t => `${t.platform}/${t.username}:${t.media_count || 0}:${t.new_count || 0}`).join("|");
 const feedItem = (f) => ({ ...f, html: mediaCard(f, { showCaption: false }) });
 
-// renderMediaFeed shows the media of every target on one page. A refresh waits until the reader is back at the top.
 async function renderMediaFeed(container) {
   const kind = state.feed;
   const counts = mediaCounts();

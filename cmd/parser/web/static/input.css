@@ -65,7 +65,6 @@
   }
 }
 
-/* the brand orange is too light for text on a white page */
 @utility text-brand {
   color: #a35200;
   @variant dark {
@@ -73,7 +72,6 @@
   }
 }
 
-/* a small control that grows to a finger-sized target on touch screens */
 @utility tap {
   min-width: 1.5rem;
   min-height: 1.5rem;
@@ -191,11 +189,6 @@
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(7rem, 28vw), 1fr));
   }
-}
-
-.post-card:nth-child(n+4) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 20rem;
 }
 
 /* PhotoSwipe caption and toolbar links */

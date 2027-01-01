@@ -69,7 +69,7 @@ type target struct {
 	forceFull   bool
 	resyncAgain bool
 	backfilled  bool
-	newFiles    map[string]bool
+	newFiles    []string
 	cancel      context.CancelFunc
 }
 
@@ -198,6 +198,11 @@ func (o *Orchestrator) syncTargetsLocked() {
 			Username: acc.Username, Platform: acc.Platform, Status: info.Status, Logs: []TaskLog{}, UpdatedAt: info.Time,
 		}}
 		o.targets[key] = t
+		names, err := o.accounts.NewFiles(context.Background(), acc.Platform, acc.Username)
+		if err != nil {
+			slog.Warn("Failed to load the new files of the last sync", "user", acc.Username, "platform", acc.Platform, "error", err)
+		}
+		t.NewCount, t.newFiles = len(names), names
 		if t.Status == "" || t.active() {
 			t.Status = statusIdle
 			o.persistLocked(t)
@@ -231,6 +236,16 @@ func (o *Orchestrator) persistLocked(t *target) {
 	o.writes = append(o.writes, func() {
 		if err := o.accounts.SetSyncInfo(context.Background(), platform, user, status, at); err != nil {
 			slog.Warn("Failed to persist sync info", "user", user, "platform", platform, "error", err)
+		}
+	})
+}
+
+func (o *Orchestrator) setNewLocked(t *target, names []string) {
+	t.NewCount, t.newFiles = len(names), names
+	platform, user := t.Platform, t.Username
+	o.writes = append(o.writes, func() {
+		if err := o.accounts.SetNewFiles(context.Background(), platform, user, names); err != nil {
+			slog.Warn("Failed to persist the new files", "user", user, "platform", platform, "error", err)
 		}
 	})
 }
@@ -306,7 +321,8 @@ func (o *Orchestrator) ResetTarget(platform, username string) {
 	defer o.unlockAndPersist()
 	if t, ok := o.targets[taskKey(platform, username)]; ok {
 		t.watermark, t.UpdatedAt = time.Time{}, time.Time{}
-		t.NewCount, t.newFiles, t.backfilled = 0, nil, false
+		t.backfilled = false
+		o.setNewLocked(t, nil)
 		if t.active() {
 			o.persistLocked(t)
 			return
@@ -379,8 +395,8 @@ func (o *Orchestrator) GetAllProgress(accounts []config.Account) []TaskProgress 
 	return result
 }
 
-// NewFiles names the files that the last sync of an account added, the ones NewCount counts.
-func (o *Orchestrator) NewFiles(platform, username string) map[string]bool {
+// NewFiles names the files that the last completed sync of an account added, the ones NewCount counts.
+func (o *Orchestrator) NewFiles(platform, username string) []string {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	if t, ok := o.targets[taskKey(platform, username)]; ok {

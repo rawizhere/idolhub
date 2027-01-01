@@ -4,14 +4,10 @@ templ externalIcon() {
 	<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-2.5 h-2.5"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
 }
 
-// loadMore is the infinite-scroll sentinel; gallery.js observes [data-next-url] and swaps it for the next page.
+// loadMore tells gallery.js where the next page is.
 templ loadMore(nextURL string) {
 	if nextURL != "" {
-		<div data-next-url={ nextURL } class="load-more col-span-full w-full flex items-center justify-center gap-3 py-6">
-			<div class="animate-spin rounded-full h-5 w-5 border-2 border-slate-200 dark:border-zinc-800 border-t-[#ff9900]"></div>
-			<span class="hidden text-xs font-semibold text-rose-700 dark:text-rose-400" role="alert"></span>
-			<button type="button" data-action="load-more" class="btn-link tap">Load more</button>
-		</div>
+		<div data-next-url={ nextURL }></div>
 	}
 }
 

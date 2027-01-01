@@ -165,6 +165,34 @@ func (s *AccountStore) SetSyncInfo(ctx context.Context, platform, username, stat
 	return nil
 }
 
+// NewFiles names the files that the last completed sync added.
+func (s *AccountStore) NewFiles(ctx context.Context, platform, username string) ([]string, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT new_files FROM accounts WHERE platform = ? AND username = ?`, platform, username).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: new files get: %w", err)
+	}
+	var names []string
+	if err := json.Unmarshal([]byte(raw), &names); err != nil {
+		return nil, fmt.Errorf("store: new files get: %w", err)
+	}
+	return names, nil
+}
+
+func (s *AccountStore) SetNewFiles(ctx context.Context, platform, username string, names []string) error {
+	raw, err := json.Marshal(names)
+	if err != nil {
+		return fmt.Errorf("store: new files set: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE accounts SET new_files = ? WHERE platform = ? AND username = ?`, string(raw), platform, username); err != nil {
+		return fmt.Errorf("store: new files set: %w", err)
+	}
+	return nil
+}
+
 // Rename moves an account and everything keyed by its handle (posts, sync history) to a new username in one transaction.
 func (s *AccountStore) Rename(ctx context.Context, platform, from, to string) error {
 	tx, err := s.db.BeginTx(ctx, nil)

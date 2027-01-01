@@ -56,7 +56,6 @@ func (o *Orchestrator) StartScrape(platform, username string, forceFull bool) Ad
 	}
 	t.forceFull = forceFull
 	t.Logs = []TaskLog{}
-	t.NewCount, t.newFiles = 0, nil
 	t.AuthError = false
 	o.setStatusLocked(t, statusQueued, 0)
 	o.pending = append(o.pending, t)
@@ -146,9 +145,8 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	} else {
 		log.Info("Starting sync")
 	}
-	before := o.mediaIndex.Count(platform, username)
 	files, _ := library.Open(platform, username, "")
-	known := files.Names()
+	before := files.Infos()
 
 	opts := scraper.Options{
 		Session:       SessionFor(cfg.Settings, acc),
@@ -183,15 +181,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	cancelled := err != nil && ctx.Err() != nil
 
 	o.mediaIndex.Invalidate(platform, username)
-	after := o.mediaIndex.Count(platform, username)
-	newFiles := max(0, after-before)
-	added := map[string]bool{}
-	for _, name := range files.Names() {
-		added[name] = true
-	}
-	for _, name := range known {
-		delete(added, name)
-	}
+	added := files.AddedSince(before)
 
 	switch {
 	case cancelled:
@@ -200,7 +190,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		log.Error("Sync failed", "error", err)
 		hintSessionRefresh(log, err)
 	default:
-		log.Info("Sync completed", "new_files", newFiles, "total_files", after)
+		log.Info("Sync completed", "new_files", len(added), "total_files", o.mediaIndex.Count(platform, username))
 	}
 
 	key := taskKey(platform, username)
@@ -212,7 +202,6 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		o.blockLocked(platform, username, opts.Session)
 	}
 	if o.targets[key] == t {
-		t.NewCount, t.newFiles = newFiles, added
 		switch {
 		case cancelled:
 			t.UpdatedAt = t.watermark
@@ -223,6 +212,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 			o.setStatusLocked(t, statusFailed, 100)
 		default:
 			t.watermark, t.UpdatedAt = started, started
+			o.setNewLocked(t, added)
 			if full {
 				t.backfilled = acc.SaveText
 			}
@@ -232,7 +222,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 			}
 			o.setStatusLocked(t, statusCompleted, 100)
 		}
-		o.writes = append(o.writes, func() { o.recordRun(platform, username, started, full, newFiles, err, cancelled) })
+		o.writes = append(o.writes, func() { o.recordRun(platform, username, started, full, len(added), err, cancelled) })
 	}
 	o.dispatchLocked()
 }

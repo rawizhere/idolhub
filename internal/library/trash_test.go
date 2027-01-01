@@ -86,6 +86,55 @@ func TestUndoKeepsAFileThatASyncDownloadedAgain(t *testing.T) {
 	if b, _ := os.ReadFile(target.Path(video)); string(b) != "again" {
 		t.Errorf("content = %q", b)
 	}
+	aside, _ := filepath.Glob(filepath.Join(Root, duplicatesDir, "tiktok", "u", "*", video))
+	if len(aside) != 1 {
+		t.Fatalf("deleted copy not set aside: %v", aside)
+	}
+	if b, _ := os.ReadFile(aside[0]); string(b) != "x" {
+		t.Errorf("set aside content = %q", b)
+	}
+}
+
+func TestSecondDeleteDuringTheWindowKeepsTheUndoComplete(t *testing.T) {
+	target, video, previews := tiktokTarget(t)
+	token := trashVideo(t, target, video, time.Minute)
+	if result, second, err := target.Trash([]string{video}, time.Minute); err != nil || result.Absent != 1 || second != "" {
+		t.Fatalf("second Trash = %+v, %q, %v", result, second, err)
+	}
+	if _, err := ClaimUndo(token, "fast"); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, target)
+	checkRestored(t, target, video, previews)
+}
+
+func TestSettleLeavesUnknownTrashEntriesAlone(t *testing.T) {
+	target, _, _ := tiktokTarget(t)
+	trash := filepath.Join(target.Dir(), trashDir)
+	outside := filepath.Join(t.TempDir(), "outside.mp4")
+	write(t, outside, "x")
+	write(t, filepath.Join(trash, "mine", "keep.mp4"), "x")
+	link := filepath.Join(trash, undoPrefix+"X")
+	if err := os.Symlink(filepath.Dir(outside), link); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, target)
+	if !exists(outside) || !exists(filepath.Join(trash, "mine", "keep.mp4")) || !exists(link) {
+		t.Error("settle touched an entry it does not own")
+	}
+
+	if err := os.RemoveAll(trash); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := t.TempDir()
+	hidden := filepath.Join(elsewhere, undoPrefix+"X", "hidden.mp4")
+	write(t, hidden, "x")
+	if err := os.Symlink(elsewhere, trash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.SettleTrash(); err == nil || !exists(hidden) || len(TrashAccounts("fast")) != 0 {
+		t.Errorf("a symlinked trash folder was used, err = %v", err)
+	}
 }
 
 func TestExpiredDeleteIsFinal(t *testing.T) {
@@ -98,7 +147,6 @@ func TestExpiredDeleteIsFinal(t *testing.T) {
 	}
 }
 
-// A restart runs SettleTrash on every account that TrashAccounts lists.
 func TestRestartSettlesEveryState(t *testing.T) {
 	restart := func(t *testing.T, target Target) time.Time {
 		t.Helper()

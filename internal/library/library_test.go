@@ -176,3 +176,15 @@ func TestVisibilityAndDeleteCounts(t *testing.T) {
 		t.Fatalf("clear removed unrelated file or failed: %v", err)
 	}
 }
+
+func TestAddedSinceIgnoresRenamedFiles(t *testing.T) {
+	target, video, _ := tiktokTarget(t)
+	before := target.Infos()
+	if err := target.RenameFile(video, "renamed.mp4"); err != nil {
+		t.Fatal(err)
+	}
+	write(t, target.Path("new.mp4"), "x")
+	if got := target.AddedSince(before); len(got) != 1 || got[0] != "new.mp4" {
+		t.Errorf("added = %v, want only new.mp4", got)
+	}
+}

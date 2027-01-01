@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,15 +18,16 @@ import (
 
 // Batches live in downloads/<platform>/<username>/.trash/<batch>/; the batch name is its state, so each rename is an atomic step.
 const (
-	trashDir = ".trash"
-	// Being filled or restored: a restart puts the files back.
-	undoPrefix = "undo-"
-	// Being deleted for good: a restart finishes it.
+	trashDir    = ".trash"
+	undoPrefix  = "undo-"
 	purgePrefix = "purge-"
 )
 
 // A batch that can still be undone is named <deadline in unix ms>-<id>.
 var trashTokenRe = regexp.MustCompile(`^([0-9]{13})-([A-Z0-9]+)$`)
+
+// undo- is being filled or restored, purge- is being deleted; a restart finishes either.
+var claimedRe = regexp.MustCompile("^(" + undoPrefix + "|" + purgePrefix + ")[A-Z0-9]+$")
 
 type DeleteResult struct {
 	Deleted int `json:"deleted"`
@@ -35,7 +37,7 @@ type DeleteResult struct {
 
 func (t Target) batchPath(batch string) string { return filepath.Join(t.Dir(), trashDir, batch) }
 
-// Trash hides the named files for the keep time and returns the token that brings them back. The token is empty when no file moved.
+// Trash returns the token that brings the files back within the keep time. It is empty when no file moved.
 func (t Target) Trash(names []string, keep time.Duration) (result DeleteResult, token string, err error) {
 	seen := map[string]bool{}
 	for _, name := range names {
@@ -44,7 +46,7 @@ func (t Target) Trash(names []string, keep time.Duration) (result DeleteResult, 
 		}
 		seen[name] = true
 	}
-	if err := t.checkDirs(Root, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := t.checkTrash(); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return result, "", err
 	}
 	id := rand.Text()
@@ -79,38 +81,61 @@ func (t Target) Trash(names []string, keep time.Duration) (result DeleteResult, 
 	return result, token, err
 }
 
-// ClaimUndo stops a batch from being purged and returns the account that owns it. Restore then puts the files back.
+// batches lists the known batches, oldest first. Anything else in the trash folder, such as a symlink, is not ours and stays.
+func (t Target) batches() ([]string, error) {
+	if err := t.checkTrash(); err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(filepath.Join(t.Dir(), trashDir))
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() && (trashTokenRe.MatchString(e.Name()) || claimedRe.MatchString(e.Name())) {
+			names = append(names, e.Name())
+		}
+	}
+	return names, err
+}
+
+func (t Target) checkTrash() error {
+	if err := t.checkDirs(Root, false); err != nil {
+		return err
+	}
+	info, err := os.Lstat(filepath.Join(t.Dir(), trashDir))
+	if err == nil && !info.IsDir() {
+		return ErrInvalidName
+	}
+	return err
+}
+
+// ClaimUndo stops a batch from being purged and returns the account that owns it. SettleTrash then puts the files back.
 func ClaimUndo(token, thumbsDir string) (Target, error) {
 	m := trashTokenRe.FindStringSubmatch(token)
 	if m == nil {
 		return Target{}, ErrInvalidName
 	}
-	// the account may have been renamed since the delete
-	paths, _ := filepath.Glob(filepath.Join(Root, "*", "*", trashDir, token))
-	if len(paths) == 0 {
-		return Target{}, fs.ErrNotExist
+	// an account rename can move the batch during the first look
+	for range 2 {
+		for _, t := range TrashAccounts(thumbsDir) {
+			if batches, _ := t.batches(); !slices.Contains(batches, token) {
+				continue
+			}
+			if err := os.Rename(t.batchPath(token), t.batchPath(undoPrefix+m[2])); !errors.Is(err, fs.ErrNotExist) {
+				return t, err
+			}
+		}
 	}
-	account := filepath.Dir(filepath.Dir(paths[0]))
-	t, err := Open(filepath.Base(filepath.Dir(account)), filepath.Base(account), thumbsDir)
-	if err != nil {
-		return Target{}, err
-	}
-	return t, os.Rename(paths[0], t.batchPath(undoPrefix+m[2]))
+	return Target{}, fs.ErrNotExist
 }
 
-// SettleTrash restores the claimed batches and deletes the expired ones. It returns when the next batch expires, zero if none is left.
-// Run it while no sync uses the account.
+// SettleTrash finishes every claimed and expired batch and returns the next deadline, if any. Run it while no sync uses the account.
 func (t Target) SettleTrash() (next time.Time, err error) {
-	entries, rerr := os.ReadDir(filepath.Join(t.Dir(), trashDir))
-	if rerr != nil {
-		if errors.Is(rerr, fs.ErrNotExist) {
-			rerr = nil
-		}
-		return next, rerr
+	batches, err := t.batches()
+	if errors.Is(err, fs.ErrNotExist) {
+		return next, nil
 	}
-	for _, e := range entries {
-		batch := e.Name()
-		if m := trashTokenRe.FindStringSubmatch(batch); m != nil {
+	for _, name := range batches {
+		batch := name
+		if m := trashTokenRe.FindStringSubmatch(name); m != nil {
 			ms, _ := strconv.ParseInt(m[1], 10, 64)
 			if deadline := time.UnixMilli(ms); time.Now().Before(deadline) {
 				if next.IsZero() || deadline.Before(next) {
@@ -119,7 +144,7 @@ func (t Target) SettleTrash() (next time.Time, err error) {
 				continue
 			}
 			batch = purgePrefix + m[2]
-			if rerr := os.Rename(t.batchPath(e.Name()), t.batchPath(batch)); rerr != nil {
+			if rerr := os.Rename(t.batchPath(name), t.batchPath(batch)); rerr != nil {
 				// an undo claimed it first; that request settles it
 				if !errors.Is(rerr, fs.ErrNotExist) {
 					err = errors.Join(err, rerr)
@@ -152,11 +177,16 @@ func (t Target) restore(batch string) error {
 		return err
 	}
 	for _, name := range names {
-		// a sync may have downloaded the file again; that copy stays
-		if _, err := os.Lstat(t.Path(name)); err == nil {
-			continue
+		dst := t.Path(name)
+		// a sync may have downloaded the file again; that copy stays and the hidden one is set aside
+		if _, err := os.Lstat(dst); err == nil {
+			dst = filepath.Join(Root, duplicatesDir, t.Platform, t.Username, batch, name)
+			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+				return err
+			}
+			slog.Info("Undo found a newer copy, the deleted one was set aside", "user", t.Username, "platform", t.Platform, "file", name, "moved_to", dst)
 		}
-		if err := os.Rename(filepath.Join(t.batchPath(batch), name), t.Path(name)); err != nil {
+		if err := os.Rename(filepath.Join(t.batchPath(batch), name), dst); err != nil {
 			return err
 		}
 	}
@@ -164,7 +194,7 @@ func (t Target) restore(batch string) error {
 	if err := t.SyncArchive(false); err != nil {
 		return err
 	}
-	return os.RemoveAll(t.batchPath(batch))
+	return os.Remove(t.batchPath(batch))
 }
 
 func (t Target) purge(batch string) error {
@@ -172,29 +202,41 @@ func (t Target) purge(batch string) error {
 	if err != nil {
 		return err
 	}
-	// a file that a sync downloaded again keeps its preview and archive entry
-	names = slices.DeleteFunc(names, func(name string) bool {
-		_, err := os.Lstat(t.Path(name))
-		return err == nil
-	})
 	if err := t.forgetFiles(names); err != nil {
 		return err
 	}
 	return os.RemoveAll(t.batchPath(batch))
 }
 
-// forgetFiles drops what the library keeps about files that are gone: previews and download archive entries.
+// forgetFiles drops the previews and archive entries of the named files. It skips files that are back on disk or that an undo can still bring back.
 func (t Target) forgetFiles(names []string) error {
+	kept := map[string]bool{}
+	for _, name := range t.Names() {
+		kept[name] = true
+	}
+	batches, err := t.batches()
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, batch := range batches {
+		if strings.HasPrefix(batch, purgePrefix) {
+			continue
+		}
+		hidden, err := t.batchFiles(batch)
+		if err != nil {
+			return err
+		}
+		for _, name := range hidden {
+			kept[name] = true
+		}
+	}
+	names = slices.DeleteFunc(names, func(name string) bool { return kept[name] })
 	for _, name := range names {
 		t.removeThumbs(name)
 	}
 	return t.forget(names)
 }
 
-// TrashAccounts lists the accounts that hold deleted files.
 func TrashAccounts(thumbsDir string) []Target {
-	return slices.DeleteFunc(allAccounts(thumbsDir), func(t Target) bool {
-		_, err := os.Stat(filepath.Join(t.Dir(), trashDir))
-		return err != nil
-	})
+	return slices.DeleteFunc(allAccounts(thumbsDir), func(t Target) bool { return t.checkTrash() != nil })
 }

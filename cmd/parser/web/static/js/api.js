@@ -2,10 +2,11 @@ async function request(url, opts = {}, fallback = "Request failed") {
   const res = await fetch(url, opts);
   if (!res.ok) {
     const text = (await res.text().catch(() => "")).trim();
-    let msg = text;
-    try { msg = JSON.parse(text).error || text; } catch (_) {}
-    const err = new Error(msg || fallback);
+    let data = null;
+    try { data = JSON.parse(text); } catch (_) {}
+    const err = new Error(data?.error || text || fallback);
     err.status = res.status;
+    err.data = data;
     throw err;
   }
   return res;

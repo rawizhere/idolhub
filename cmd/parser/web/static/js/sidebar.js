@@ -254,7 +254,6 @@ function withActive(fn) {
   };
 }
 
-// On narrow screens the sidebar is a drawer: it takes the focus, and the page behind it is inert until it closes.
 const drawer = $("sidebar-container");
 const wide = window.matchMedia("(min-width: 64rem)");
 const isDrawerOpen = () => !$("sidebar-overlay").classList.contains("hidden");

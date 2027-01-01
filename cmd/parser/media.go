@@ -148,10 +148,8 @@ type mediaDeleteRequest struct {
 	Files    []string `json:"files"`
 }
 
-// The UI offers the undo for 10 seconds; the rest covers a slow click or connection.
 const undoWindow = 15 * time.Second
 
-// handleMediaDelete hides the selected files at once and deletes them for good after undoWindow. A later full resync may fetch them again.
 func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 	var req mediaDeleteRequest
 	if err := decodeJSONUpTo(maxBulkBodyBytes, w, r, &req); err != nil {
@@ -189,7 +187,6 @@ func (a *App) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, resp)
 }
 
-// handleMediaUndo brings back the files of one delete. A running sync delays the restore but cannot cancel it.
 func (a *App) handleMediaUndo(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Undo string `json:"undo"`
@@ -198,6 +195,7 @@ func (a *App) handleMediaUndo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// claimed before the account is idle: the claim touches no media and keeps a purge or a restart from ending an accepted undo
 	t, err := library.ClaimUndo(req.Undo, config.GetConfig().ThumbnailsDir)
 	switch {
 	case errors.Is(err, library.ErrInvalidName):
@@ -229,7 +227,6 @@ func (a *App) handleMediaUndo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"pending": false})
 }
 
-// settleTrash waits for the account to be idle, then restores or deletes its hidden files. Whatever a shutdown interrupts is settled at the next start.
 func (a *App) settleTrash(t library.Target) {
 	var next time.Time
 	err := a.orch.WhenIdle(context.Background(), t.Platform, t.Username, func() (err error) {

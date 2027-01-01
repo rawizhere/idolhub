@@ -213,7 +213,10 @@ func (a *App) newFiles() []gallery.File {
 	var accounts []gallery.Account
 	for _, acc := range configuredAccounts() {
 		if names := a.orch.NewFiles(acc.Platform, acc.Username); len(names) > 0 {
-			added[acc] = names
+			added[acc] = map[string]bool{}
+			for _, name := range names {
+				added[acc][name] = true
+			}
 			accounts = append(accounts, acc)
 		}
 	}

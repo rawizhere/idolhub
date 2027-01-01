@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -534,4 +535,42 @@ func TestOverflowDisconnectsEventStream(t *testing.T) {
 	default:
 		t.Fatal("stream still connected")
 	}
+}
+
+func TestNewFilesStayUntilTheNextSyncCompletes(t *testing.T) {
+	f := newFixture(t, acc("tiktok", "idol"))
+	sync := func(name string, result error, status string) {
+		t.Helper()
+		f.StartScrape("tiktok", "idol", false)
+		c := f.next()
+		dir := filepath.Join("downloads", "tiktok", "idol")
+		if err := errors.Join(os.MkdirAll(dir, 0o755), os.WriteFile(filepath.Join(dir, name), nil, 0o600)); err != nil {
+			t.Fatal(err)
+		}
+		c.result <- result
+		f.waitStatus("tiktok", "idol", status)
+	}
+	check := func(o *Orchestrator, want string) {
+		t.Helper()
+		got := o.NewFiles("tiktok", "idol")
+		count := o.GetAllProgress(config.GetConfig().Accounts)[0].NewCount
+		if len(got) != 1 || got[0] != want || count != 1 {
+			t.Errorf("new files = %v, count %d, want %s", got, count, want)
+		}
+	}
+	sync("first.mp4", nil, statusCompleted)
+	sync("second.mp4", errors.New("network"), statusFailed)
+	check(f.Orchestrator, "first.mp4")
+	f.StartScrape("tiktok", "idol", false)
+	f.next()
+	check(f.Orchestrator, "first.mp4")
+	f.CancelScrape("tiktok", "idol")
+	f.waitStatus("tiktok", "idol", statusIdle)
+
+	restarted := New(gallery.NewIndex(f.st.Posts), f.st, nil)
+	restarted.Open()
+	check(restarted, "first.mp4")
+
+	sync("third.mp4", nil, statusCompleted)
+	check(f.Orchestrator, "third.mp4")
 }

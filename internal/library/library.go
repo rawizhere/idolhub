@@ -183,6 +183,36 @@ func (t Target) entries() []fs.DirEntry {
 	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool { return !e.Type().IsRegular() || !VisibleName(e.Name()) })
 }
 
+// Infos describes the finished media files by name; pass it to AddedSince later.
+func (t Target) Infos() map[string]fs.FileInfo {
+	out := map[string]fs.FileInfo{}
+	for _, e := range t.entries() {
+		if info, err := e.Info(); err == nil {
+			out[e.Name()] = info
+		}
+	}
+	return out
+}
+
+// AddedSince names the files that are not in before. A file that only got a new name is not one of them.
+func (t Target) AddedSince(before map[string]fs.FileInfo) []string {
+	after := t.Infos()
+	var gone []fs.FileInfo
+	for name, info := range before {
+		if after[name] == nil {
+			gone = append(gone, info)
+		}
+	}
+	added := []string{}
+	for name, info := range after {
+		renamed := slices.ContainsFunc(gone, func(old fs.FileInfo) bool { return os.SameFile(old, info) })
+		if before[name] == nil && !renamed {
+			added = append(added, name)
+		}
+	}
+	return added
+}
+
 func (t Target) Clear() error {
 	if err := t.checkDirs(Root, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
