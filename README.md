@@ -81,7 +81,7 @@ If you build from source, install the plugin for yt-dlp yourself.
 
 ## TikTok originals
 
-TikTok's web page only offers compressed versions of a video. For each new video, IdolHub therefore asks [tikwm.com](https://www.tikwm.com), a third-party service, for the original upload, and falls back to yt-dlp when that fails. The service gets the public link of the video and your IP address, never your cookies.
+TikTok's web page only offers compressed versions of a video. For each new video, IdolHub therefore asks [tikwm.com](https://www.tikwm.com), a third-party service, for the original upload, and falls back to yt-dlp when that fails. The next syncs look for the missing originals again. The service gets the public link of the video and your IP address, never your cookies.
 
 Originals are often H.265 and up to 4K, and IdolHub keeps them as they are. Safari plays H.265. Chrome and Firefox play it only if the system or the graphics card supports it.
 
