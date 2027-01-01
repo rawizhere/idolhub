@@ -56,7 +56,7 @@ func (o *Orchestrator) StartScrape(platform, username string, forceFull bool) Ad
 	t.forceFull = forceFull
 	t.Logs = []TaskLog{}
 	t.NewCount = 0
-	t.AuthError = false
+	t.AuthError, t.Error = false, ""
 	o.setStatusLocked(t, statusQueued, 0)
 	o.pending = append(o.pending, t)
 	o.dispatchLocked()
@@ -220,7 +220,8 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 			o.setStatusLocked(t, statusIdle, 0)
 		case err != nil:
 			t.UpdatedAt = t.watermark
-			t.AuthError = errors.Is(err, scraper.ErrAuthExpired)
+			t.AuthError = errors.Is(err, scraper.ErrAuthExpired) || errors.Is(err, scraper.ErrNoSession)
+			t.Error = err.Error()
 			o.setStatusLocked(t, statusFailed, 100)
 		default:
 			t.UpdatedAt = reached

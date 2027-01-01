@@ -46,7 +46,9 @@ type TaskProgress struct {
 	MediaCount int       `json:"media_count"`
 	NewCount   int       `json:"new_count"`
 	AuthError  bool      `json:"auth_error"`
-	Paused     bool      `json:"paused"`
+	// Error says why the last sync failed; it is empty after a good one.
+	Error  string `json:"error,omitempty"`
+	Paused bool   `json:"paused"`
 }
 
 // SSEEvent pushed to all connected SSE clients
@@ -199,6 +201,11 @@ func (o *Orchestrator) syncTargetsLocked() {
 			Username: acc.Username, Platform: acc.Platform, Status: info.Status, Logs: []TaskLog{}, UpdatedAt: info.Time,
 		}}
 		o.targets[key] = t
+		if t.Status == statusFailed {
+			if runs, err := o.runs.List(o.ctx, acc.Platform, acc.Username, 1); err == nil && len(runs) > 0 {
+				t.Error = runs[0].Error
+			}
+		}
 		if t.Status == "" || t.active() {
 			t.Status = statusIdle
 			o.persistLocked(t)
@@ -379,6 +386,9 @@ func (o *Orchestrator) GetAllProgress(accounts []config.Account) []TaskProgress 
 		if t, ok := o.targets[taskKey(acc.Platform, acc.Username)]; ok {
 			result[i] = t.TaskProgress
 			result[i].Logs = slices.Clone(t.Logs[max(0, len(t.Logs)-10):])
+		}
+		if _, blocked := o.blockedLocked(acc.Platform, acc.Username); blocked {
+			result[i].AuthError = true
 		}
 		result[i].Paused = acc.Paused
 	}

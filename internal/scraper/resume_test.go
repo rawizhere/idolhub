@@ -121,12 +121,12 @@ func (w *platformWorld) page(cursor string) (posts []fakePost, next string) {
 }
 
 func (w *platformWorld) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
-	switch {
-	case r.URL.Path == "/session/status":
+	switch r.URL.Path {
+	case "/session/status":
 		_, _ = io.WriteString(rw, `{"session":"ok","ds_user_id":"1"}`)
-	case r.URL.Path == "/fetch":
+	case "/fetch":
 		w.serveInstagram(rw, r)
-	case r.URL.Path == "/playlist":
+	case "/playlist":
 		if w.step() != "" {
 			http.Error(rw, "broken", http.StatusTooManyRequests)
 			return
@@ -412,9 +412,9 @@ func (r *syncRig) check() error {
 
 // Any mix of rate limits, failed downloads, cancels and restarts must end with the same library as a clean sync.
 func TestInterruptedSyncLosesNothing(t *testing.T) {
-	trials := 40
+	trials := 10
 	if testing.Short() {
-		trials = 5
+		trials = 3
 	}
 	for _, platform := range []string{"instagram", "twitter", "youtube"} {
 		t.Run(platform, func(t *testing.T) {

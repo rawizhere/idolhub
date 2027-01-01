@@ -146,10 +146,11 @@ func send(ctx context.Context, ch chan<- *TweetResult, r *TweetResult) bool {
 // maxEmptyPages: a page can hold only deleted or hidden tweets, so read past one of those before giving up.
 const maxEmptyPages = 1
 
-func (s *Scraper) timeline(ctx context.Context, ch chan<- *TweetResult, op string, vars map[string]any, max int, referer string) {
+// readPages sends the tweets of every page that fetch returns and moves the cursor in vars.
+func readPages(ctx context.Context, ch chan<- *TweetResult, vars map[string]any, max int, fetch func() ([]*Tweet, string, error)) {
 	empty := 0
 	for sent := 0; sent < max; {
-		tweets, next, err := s.doTimelinePage(ctx, op, vars, referer)
+		tweets, next, err := fetch()
 		if err != nil {
 			send(ctx, ch, &TweetResult{Error: err})
 			return
@@ -218,7 +219,7 @@ func (s *Scraper) userTimeline(ctx context.Context, op, screenName, cursor strin
 		if cursor != "" {
 			vars["cursor"] = cursor
 		}
-		s.timeline(ctx, ch, op, vars, max, referer)
+		readPages(ctx, ch, vars, max, func() ([]*Tweet, string, error) { return s.doTimelinePage(ctx, op, vars, referer) })
 	}()
 	return ch
 }
