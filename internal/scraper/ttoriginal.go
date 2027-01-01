@@ -43,10 +43,20 @@ func saveTikTokOriginals(ctx context.Context, files library.Target, originals *s
 	counts := download.Start(ctx, jobs, originalWorkers, func(ctx context.Context, i int) download.Result {
 		defer func() { onDone(int(done.Add(1))) }()
 		id := ids[i]
-		if err := originals.Forget(ctx, id); err != nil {
-			log.Warn("Failed to reset the original state", "video", id, "error", err)
+		forget := func() {
+			if err := originals.Forget(context.WithoutCancel(ctx), id); err != nil {
+				log.Warn("Failed to reset the original state", "video", id, "error", err)
+			}
 		}
+		retryLater := func() {
+			forget()
+			if err := originals.Set(context.WithoutCancel(ctx), id, store.OriginalFailed); err != nil {
+				log.Warn("Failed to record a TikTok original", "video", id, "error", err)
+			}
+		}
+		forget()
 		if limited.Load() || failures.Load() >= tikwmGiveUp {
+			retryLater()
 			return download.Skipped
 		}
 		if err := originals.Set(ctx, id, store.OriginalPending); err != nil {
@@ -54,12 +64,11 @@ func saveTikTokOriginals(ctx context.Context, files library.Target, originals *s
 			return download.Failed
 		}
 		if err := client.saveNew(ctx, files, id); err != nil {
-			if err := originals.Forget(context.WithoutCancel(ctx), id); err != nil {
-				log.Warn("Failed to reset the original state", "video", id, "error", err)
-			}
 			if ctx.Err() != nil {
+				forget()
 				return download.Failed
 			}
+			retryLater()
 			if errors.Is(err, errTikwmLimit) {
 				limited.Store(true)
 			} else {
@@ -92,6 +101,8 @@ type originalUpgrade struct {
 	client    *tikwm
 	originals *store.OriginalStore
 	guard     library.Guard
+	// seenOnly leaves out the videos that were never looked up.
+	seenOnly bool
 	// retries counts the videos that the next start tries again.
 	retries int
 }
@@ -99,6 +110,20 @@ type originalUpgrade struct {
 type upgradeJob struct {
 	name, id string
 	known    store.Original
+}
+
+// retryTikTokOriginals looks again for the originals that earlier syncs could not get. The caller must be the running sync of the account.
+func retryTikTokOriginals(ctx context.Context, files library.Target, originals *store.OriginalStore) {
+	u := &originalUpgrade{client: newTikwm(), originals: originals, seenOnly: true, guard: func(_, _ string, fn func() error) error {
+		if err := library.CheckDisk(); err != nil {
+			return err
+		}
+		return fn()
+	}}
+	defer u.client.close()
+	if err := u.account(ctx, files, func() {}); err != nil && ctx.Err() == nil {
+		slog.Warn("Stopped retrying TikTok originals", "user", files.Username, "platform", files.Platform, "error", err)
+	}
 }
 
 // MigrateTikTokOriginals replaces archived TikTok videos with their original uploads where those are better. It remembers every checked video, so it continues after a restart. onChanged runs after files of an account changed.
@@ -136,7 +161,7 @@ func (u *originalUpgrade) account(ctx context.Context, t library.Target, onChang
 		if err != nil {
 			return err
 		}
-		if known.State == "" || known.State == store.OriginalPending || known.State == store.OriginalFailed && known.Attempts < originalAttempts {
+		if known.State == "" && !u.seenOnly || known.State == store.OriginalPending || known.State == store.OriginalFailed && known.Attempts < originalAttempts {
 			jobs = append(jobs, upgradeJob{name, id, known})
 		}
 	}
@@ -151,7 +176,7 @@ func (u *originalUpgrade) account(ctx context.Context, t library.Target, onChang
 		if pendingRefresh > 0 {
 			onChanged()
 		}
-		log.Info("TikTok original migration finished for account", "upgraded", upgraded, "kept", kept, "failed", failedTotal, "grown_bytes", grown)
+		log.Info("Finished upgrading TikTok videos", "upgraded", upgraded, "kept", kept, "failed", failedTotal, "grown_bytes", grown)
 	}()
 	for i, j := range jobs {
 		growth, state, err := u.video(ctx, t, j)

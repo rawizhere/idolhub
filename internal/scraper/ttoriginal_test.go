@@ -385,6 +385,45 @@ for a; do case "$a" in https://*) echo "$a" >> urls.txt; printf 'video\n%s' '`+s
 	if got, _ := st.Originals.Get(t.Context(), testID(1)); got.State != store.OriginalSaved {
 		t.Errorf("state = %q", got.State)
 	}
+	if got, _ := st.Originals.Get(t.Context(), testID(2)); got != (store.Original{State: store.OriginalFailed, Attempts: 1}) {
+		t.Errorf("state after the fallback = %+v", got)
+	}
+}
+
+func TestTikTokSyncRetriesMissingOriginals(t *testing.T) {
+	t.Chdir(t.TempDir())
+	useFakeTools(t, "exit 0")
+	EnsureYTDLP(t.Context())
+	write(t, filepath.Join("downloads", ".idolhub"), "")
+	path := func(n int) string {
+		return filepath.Join("downloads", "tiktok", "u", ttCanonicalName(testID(n), "mp4"))
+	}
+	for n := 1; n <= 3; n++ {
+		write(t, path(n), fakeVideo(oldCopy))
+	}
+	st := openTestStore(t)
+	for n := 1; n <= 2; n++ {
+		if err := st.Originals.Set(t.Context(), testID(n), store.OriginalFailed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tikwm := newFakeTikwm(t, map[string]string{testID(1): fakeVideo(original), testID(3): fakeVideo(original)})
+	for range originalAttempts + 1 {
+		if err := scrapeYTDLP(t.Context(), Target{Platform: "tiktok", Username: "u"}, Options{OnProgress: func(int) {}, Posts: st.Posts, Originals: st.Originals}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := read(t, path(1)); got != fakeVideo(original) {
+		t.Errorf("the missing original was not fetched: %q", got)
+	}
+	for n := 2; n <= 3; n++ {
+		if got := read(t, path(n)); got != fakeVideo(oldCopy) {
+			t.Errorf("video %d was changed: %q", n, got)
+		}
+	}
+	if got, want := len(tikwm.submitted), originalAttempts; got != want {
+		t.Errorf("submitted %d lookups, want %d: %v", got, want, tikwm.submitted)
+	}
 }
 
 func TestVideoCodecMigrationKeepsOriginals(t *testing.T) {

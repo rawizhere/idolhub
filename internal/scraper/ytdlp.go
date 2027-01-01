@@ -190,6 +190,7 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 	if platform == "tiktok" {
 		listed, listErr = runYTDLP(ctx, listing.Clone().Simulate().Print("video:%(id)s"), targetURL)
 		urls = nil
+		retryTikTokOriginals(ctx, files, opts.Originals)
 		if listed != nil {
 			opts.OnProgress(30)
 			ids := listedVideos(listed.Stdout)
