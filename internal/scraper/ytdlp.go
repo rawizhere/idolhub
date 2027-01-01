@@ -2,6 +2,7 @@ package scraper
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -123,16 +124,11 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		}
 	}
 
-	// Snapshot existing filenames before yt-dlp runs so only newly downloaded videos are probed.
-	before := make(map[string]bool)
-	for _, name := range files.Names() {
-		before[name] = true
-	}
-
 	// YouTube: only the /shorts tab of the channel, H.264/AAC first for browser playback (gemfactory's shorts selector).
-	// TikTok: the profile, same H.264 preference. MatchFilters drops audio-only entries (photo-post soundtracks).
+	// TikTok: only files that carry their own sound, because its separate audio format is the music track, not the sound of
+	// the video. MatchFilters drops audio-only entries (photo-post soundtracks).
 	targetURL := "https://www.tiktok.com/@" + username
-	format := "bestvideo[vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[vcodec^=avc]+bestaudio/best[vcodec^=avc]/bestvideo+bestaudio/best"
+	format := "best/bestvideo"
 	if platform == "youtube" {
 		targetURL = youtubeShortsURL(username)
 		format = "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
@@ -142,16 +138,15 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		Format(format).
 		MatchFilters("vcodec!=none").
 		IgnoreErrors().
-		PrintJSON().
 		SocketTimeout(15).
 		ExtractorRetries("1").
 		Paths(files.Dir()).
 		Output(ytdlpOutput).
-		DownloadArchive(files.ArchivePath()).
-		ProgressFunc(3*time.Second, func(u ytdlp.ProgressUpdate) {
-			slog.Info("Downloading video stream", "platform", platform, "user", username, "filename", filepath.Base(u.Filename), "percent", u.PercentString(), "status", u.Status)
-		})
+		DownloadArchive(files.ArchivePath())
 
+	if platform == "tiktok" {
+		cmd = cmd.FormatSort("res,vcodec:h264")
+	}
 	if platform == "youtube" {
 		// mweb keeps DASH alive now that web is SABR'd; web_safari adds an HLS fallback (gemfactory's client set)
 		cmd = cmd.ExtractorArgs("youtube:player_client=default,mweb,web_safari").
@@ -161,10 +156,6 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 			cmd = cmd.ExtractorArgs("youtubepot-bgutilhttp:base_url=" + potURL)
 			slog.Info("yt-dlp using bgutil POT provider", "platform", platform, "user", username)
 		}
-	}
-
-	if t.SaveText {
-		cmd = cmd.PrintToFile("video:%(.{id,title,description,upload_date})j", postLog)
 	}
 
 	if !lastSync.IsZero() {
@@ -188,9 +179,39 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 		}
 	}
 
-	ytMu.RLock()
-	result, runErr := cmd.Run(ctx, targetURL)
-	ytMu.RUnlock()
+	// A TikTok sync only lists the new videos first: their originals come from tikwm, and yt-dlp downloads the rest.
+	listing := cmd
+	if t.SaveText {
+		// yt-dlp resolves this name inside Paths
+		listing = listing.Clone().PrintToFile("video:%(.{id,title,description,upload_date})j", ytdlpPostLog)
+	}
+	urls := []string{targetURL}
+	var listed, result *ytdlp.Result
+	var listErr, runErr error
+	if platform == "tiktok" {
+		listed, listErr = runYTDLP(ctx, listing.Clone().Simulate().Print("video:%(id)s"), targetURL)
+		urls = nil
+		if listed != nil {
+			opts.OnProgress(30)
+			ids := listedVideos(listed.Stdout)
+			for _, id := range saveTikTokOriginals(ctx, files, opts.Originals, ids, func(done int) { opts.OnProgress(30 + 50*done/len(ids)) }) {
+				urls = append(urls, tiktokVideoURL(username, id))
+			}
+		}
+	} else {
+		cmd = listing
+	}
+
+	// Snapshot existing filenames before yt-dlp downloads so only its videos are probed; originals keep their codec.
+	before := make(map[string]bool)
+	for _, name := range files.Names() {
+		before[name] = true
+	}
+	if len(urls) > 0 && ctx.Err() == nil {
+		result, runErr = runYTDLP(ctx, cmd.PrintJSON().ProgressFunc(3*time.Second, func(u ytdlp.ProgressUpdate) {
+			slog.Info("Downloading video stream", "platform", platform, "user", username, "filename", filepath.Base(u.Filename), "percent", u.PercentString(), "status", u.Status)
+		}), urls...)
+	}
 
 	// Always process downloaded files, archive, metadata, thumbnails, and codecs even on partial failure.
 	if platform == "tiktok" {
@@ -219,20 +240,8 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if runErr != nil {
-		if result != nil && result.ExitCode == 101 {
-			slog.Info("yt-dlp reached previously downloaded or older videos, stopped early", "platform", platform, "user", username)
-		} else if result == nil {
-			reason := ytdlpFailure(runErr.Error())
-			slog.Error("yt-dlp run failed", "platform", platform, "user", username, "reason", reason)
-			return fmt.Errorf("yt-dlp run failed: %s", reason)
-		} else if ytdlpErrorsAllGone(result.Stderr) {
-			slog.Warn("yt-dlp skipped unavailable videos", "platform", platform, "user", username, "reason", ytdlpFailure(result.Stderr))
-		} else {
-			reason := ytdlpFailure(result.Stderr)
-			slog.Error("yt-dlp run failed", "platform", platform, "user", username, "code", result.ExitCode, "reason", reason)
-			return fmt.Errorf("yt-dlp exited with code %d: %s", result.ExitCode, reason)
-		}
+	if err := cmp.Or(ytdlpError(t, listed, listErr), ytdlpError(t, result, runErr)); err != nil {
+		return err
 	}
 	if saveErr != nil {
 		return saveErr
@@ -241,6 +250,47 @@ func scrapeYTDLP(ctx context.Context, t Target, opts Options) error {
 	slog.Info("yt-dlp video scraping completed successfully", "platform", platform, "user", username)
 	opts.OnProgress(90)
 	return nil
+}
+
+func runYTDLP(ctx context.Context, cmd *ytdlp.Command, urls ...string) (*ytdlp.Result, error) {
+	ytMu.RLock()
+	defer ytMu.RUnlock()
+	// go-ytdlp would prefer a copy in the user cache over the one that EnsureYTDLP found
+	return cmd.SetExecutable(ytExecutable).Run(ctx, urls...)
+}
+
+// ytdlpError logs why a run failed. It returns nil when yt-dlp only stopped early or skipped unavailable videos.
+func ytdlpError(t Target, result *ytdlp.Result, runErr error) error {
+	log := slog.With("platform", t.Platform, "user", t.Username)
+	switch {
+	case runErr == nil:
+		return nil
+	case result == nil:
+		reason := ytdlpFailure(runErr.Error())
+		log.Error("yt-dlp run failed", "reason", reason)
+		return fmt.Errorf("yt-dlp run failed: %s", reason)
+	case result.ExitCode == 101:
+		log.Info("yt-dlp reached previously downloaded or older videos, stopped early")
+		return nil
+	case ytdlpErrorsAllGone(result.Stderr):
+		log.Warn("yt-dlp skipped unavailable videos", "reason", ytdlpFailure(result.Stderr))
+		return nil
+	}
+	reason := ytdlpFailure(result.Stderr)
+	log.Error("yt-dlp run failed", "code", result.ExitCode, "reason", reason)
+	return fmt.Errorf("yt-dlp exited with code %d: %s", result.ExitCode, reason)
+}
+
+// listedVideos reads the TikTok video ids that a listing run printed, one per line.
+func listedVideos(stdout string) []string {
+	var ids []string
+	for line := range strings.Lines(stdout) {
+		id := strings.TrimSpace(line)
+		if got, _, ok := library.VideoID("tiktok", id+".mp4"); ok && got == id && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // shortcut: more new videos than this between two syncs need a full sync, raise it when an account posts that much

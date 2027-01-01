@@ -22,6 +22,8 @@ type Store struct {
 	Settings *SettingsStore
 	Posts    *PostStore
 	Runs     *RunStore
+	// Originals remembers the TikTok videos whose original upload was looked up.
+	Originals *OriginalStore
 }
 
 // Open opens or creates the database at path and applies pending migrations.
@@ -39,11 +41,12 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	return &Store{
-		DB:       db,
-		Accounts: &AccountStore{db: db},
-		Settings: &SettingsStore{db: db},
-		Posts:    &PostStore{db: db},
-		Runs:     &RunStore{db: db},
+		DB:        db,
+		Accounts:  &AccountStore{db: db},
+		Settings:  &SettingsStore{db: db},
+		Posts:     &PostStore{db: db},
+		Runs:      &RunStore{db: db},
+		Originals: &OriginalStore{db: db},
 	}, nil
 }
 

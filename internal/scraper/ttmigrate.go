@@ -14,6 +14,9 @@ import (
 func MigrateTikTokNames(thumbsDir string) []string {
 	var changed []string
 	for _, t := range library.Accounts("tiktok", thumbsDir) {
+		if err := t.RemoveTempDirs(); err != nil {
+			slog.Warn("Failed to remove unfinished downloads", "user", t.Username, "platform", t.Platform, "error", err)
+		}
 		if err := t.SyncArchive(false); err != nil {
 			slog.Warn("Failed to update the download archive", "user", t.Username, "platform", t.Platform, "error", err)
 		}

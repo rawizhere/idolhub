@@ -12,6 +12,7 @@ import (
 
 	"idolhub/internal/download"
 	"idolhub/internal/library"
+	"idolhub/internal/store"
 )
 
 const videoCodecMarker = ".video_codecs_v2"
@@ -120,7 +121,8 @@ func ensureVideoCodecs(ctx context.Context, t library.Target, names []string) {
 }
 
 // MigrateVideoCodecs scans the library once and transcodes browser-incompatible videos to H.264 yuv420p.
-func MigrateVideoCodecs(ctx context.Context, thumbsDir string, guard library.Guard) {
+// TikTok originals keep their codec.
+func MigrateVideoCodecs(ctx context.Context, originals *store.OriginalStore, thumbsDir string, guard library.Guard) {
 	marker := filepath.Join(library.Root, videoCodecMarker)
 	if _, err := os.Stat(marker); err == nil {
 		return
@@ -164,6 +166,11 @@ func MigrateVideoCodecs(ctx context.Context, thumbsDir string, guard library.Gua
 	for i, j := range jobs {
 		progress := fmt.Sprintf("%d/%d", i+1, len(jobs))
 		err := guard(j.target.Platform, j.target.Username, func() error {
+			if id, _, ok := library.VideoID(j.target.Platform, j.name); ok {
+				if known, err := originals.Get(ctx, id); err != nil || known.State == store.OriginalSaved {
+					return err
+				}
+			}
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
 			return transcodeToH264(ctx, j.target, j.name)

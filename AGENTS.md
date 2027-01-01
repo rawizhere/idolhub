@@ -32,6 +32,7 @@ IdolHub is a Go web app that downloads media from social platforms, stores state
 - `browser.TLS` and `browser.UA` must describe the same Firefox version.
 - `ErrAuthExpired` from X or Instagram pauses every account that uses the same session. Return it only when the session is rejected, not for rate limits or network errors.
 - `internal/scraper/platform.go` lists the platforms. The API and the UI read it, through `/api/platforms` and `static/js/platforms.js`. A new platform also needs a `<platform>_cookies` field in `config.Settings`, its `fields()` map and `configDTO`, a link pattern in `accounts.js`, and its help text and colors in `static/js`. If it downloads through yt-dlp, teach `library.VideoID` its file names.
+- New TikTok videos come from tikwm.com (`tikwm.go`), and yt-dlp only lists them and downloads what tikwm cannot deliver. Send tikwm nothing but the public video link. The `tiktok_originals` table marks the originals; they stay in H.265, so do not transcode them.
 - The bgutil plugin version in `deployments/Dockerfile` must match the `bgutil-pot` image tag in the compose files and README.
 
 ### Data

@@ -47,6 +47,7 @@ type Options struct {
 	OnProgress    func(pct int)
 	ThumbnailsDir string
 	Posts         *store.PostStore
+	Originals     *store.OriginalStore
 	// Since is the oldest post date a sync fetches; zero means unbounded.
 	Since time.Time
 	// MaxPosts caps the number of posts taken; the orchestrator only sets it when there is no watermark.

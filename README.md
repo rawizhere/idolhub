@@ -79,6 +79,14 @@ services:
 
 If you build from source, install the plugin for yt-dlp yourself.
 
+## TikTok originals
+
+TikTok's web page only offers compressed versions of a video. For each new video, IdolHub therefore asks [tikwm.com](https://www.tikwm.com), a third-party service, for the original upload, and falls back to yt-dlp when that fails. The service gets the public link of the video and your IP address, never your cookies.
+
+Originals are often H.265 and up to 4K, and IdolHub keeps them as they are. Safari plays H.265. Chrome and Firefox play it only if the system or the graphics card supports it.
+
+To replace the videos you already have, back up `configs` and `downloads`, set `TIKTOK_UPGRADE=1` and restart. IdolHub replaces a file only when the original is complete, matches the old video and has better quality. It continues after a restart and does not check finished videos again. Remove the variable when the log says `TikTok original migration finished`.
+
 ## Data
 
 | Path | Contents |
@@ -87,7 +95,7 @@ If you build from source, install the plugin for yt-dlp yourself.
 | `downloads/<platform>/<username>/` | media files |
 | `downloads/.quarantine/` | incomplete files set aside by the integrity check |
 
-Back up both directories. Set `PORT` (default `8080`), `TZ` and `BGUTIL_POT_URL` as environment variables. Change everything else in Settings.
+Back up both directories. Set `PORT` (default `8080`), `TZ`, `BGUTIL_POT_URL` and `TIKTOK_UPGRADE` as environment variables. Change everything else in Settings.
 
 ## Build from source
 
