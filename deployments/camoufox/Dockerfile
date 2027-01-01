@@ -11,7 +11,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libcups2 libdrm2 libgbm1 libxfixes3 libnss3 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir camoufox[geoip] fastapi uvicorn
+# Pinned: a new browser build changes the fingerprint that the saved Instagram session belongs to.
+RUN pip install --no-cache-dir camoufox[geoip]==0.5.11 camoucat==0.5.12 camoucore==0.8.3 playwright==1.62.0 fastapi==0.168.5 uvicorn==0.58.0
 
 # Xvfb creates its socket folder only as root, so make it here.
 RUN useradd --create-home camoufox \
@@ -21,7 +22,7 @@ RUN useradd --create-home camoufox \
 # Download the browser binary at build time, not on first start. Only root can write the fingerprint model that comes
 # with it; the browser itself goes to the home folder of the runtime user.
 ENV HOME=/home/camoufox
-RUN python -m camoufox fetch && chown -R camoufox:camoufox /home/camoufox
+RUN python -m camoufox fetch official/159.0-beta.48 && chown -R camoufox:camoufox /home/camoufox
 
 WORKDIR /app
 COPY app.py .

@@ -56,7 +56,7 @@ func (o *Orchestrator) StartScrape(platform, username string, forceFull bool) Ad
 	t.forceFull = forceFull
 	t.Logs = []TaskLog{}
 	t.NewCount = 0
-	t.AuthError = false
+	t.AuthError, t.Error = false, ""
 	o.setStatusLocked(t, statusQueued, 0)
 	o.pending = append(o.pending, t)
 	o.dispatchLocked()
@@ -139,12 +139,19 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		}
 		full = err == nil && count == 0
 	}
+	o.mu.RLock()
+	cp, resumed := o.unfinishedLocked(taskKey(platform, username), acc, full)
+	o.mu.RUnlock()
+	if resumed {
+		full = cp.Full
+	} else {
+		cp = checkpoint{Full: full, Options: feedOptions(acc)}
+	}
 	if full {
 		watermark = time.Time{}
-		log.Info("Starting full sync")
-	} else {
-		log.Info("Starting sync")
 	}
+	log.Info("Starting sync", "full", full, "resumed", resumed)
+	key := taskKey(platform, username)
 	before := o.mediaIndex.Count(platform, username)
 
 	opts := scraper.Options{
@@ -164,7 +171,7 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 
 	started := time.Now()
 	runCtx, stop := context.WithTimeout(ctx, maxRunTime)
-	err := o.scrape(runCtx, scraper.Target{
+	reached, err := o.scrapeFeed(runCtx, t, scraper.Target{
 		Username:       username,
 		Platform:       platform,
 		SaveText:       acc.SaveText,
@@ -172,10 +179,8 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		Filters:        acc.Filters,
 		DownloadPhotos: acc.ShouldDownloadPhotos(),
 		DownloadVideos: acc.ShouldDownloadVideos(),
-	}, opts)
-	if err == nil {
-		err = runCtx.Err()
-	}
+	}, opts, cp)
+	feedDone := !reached.IsZero()
 	stop()
 	cancelled := err != nil && ctx.Err() != nil
 
@@ -193,7 +198,6 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 		log.Info("Sync completed", "new_files", newFiles, "total_files", after)
 	}
 
-	key := taskKey(platform, username)
 	o.mu.Lock()
 	defer o.unlockAndPersist()
 	delete(o.running, key)
@@ -203,16 +207,23 @@ func (o *Orchestrator) run(ctx context.Context, t *target, platform, username st
 	}
 	if o.targets[key] == t {
 		t.NewCount = newFiles
+		if feedDone {
+			o.dropCheckpointLocked(key)
+			if !t.resyncAgain {
+				t.watermark = reached
+			}
+		}
 		switch {
 		case cancelled:
 			t.UpdatedAt = t.watermark
 			o.setStatusLocked(t, statusIdle, 0)
 		case err != nil:
 			t.UpdatedAt = t.watermark
-			t.AuthError = errors.Is(err, scraper.ErrAuthExpired)
+			t.AuthError = errors.Is(err, scraper.ErrAuthExpired) || errors.Is(err, scraper.ErrNoSession)
+			t.Error = err.Error()
 			o.setStatusLocked(t, statusFailed, 100)
 		default:
-			t.watermark, t.UpdatedAt = started, started
+			t.UpdatedAt = reached
 			if full {
 				t.backfilled = acc.SaveText
 			}

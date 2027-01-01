@@ -31,6 +31,21 @@ PROFILE_DIR = "/data/profile"
 PAGE_TIMEOUT_MS = 45000
 HARVEST_TIMEOUT_S = 8
 CLOSE_TIMEOUT_S = 20
+REJECTED_MARK = Path("/data/session_rejected")
+FIREFOX_PREFS = {
+    "permissions.default.image": 2,
+    "media.autoplay.default": 5,
+    "media.autoplay.blocking_policy": 2,
+    "image.animation_mode": "none",
+    "layout.frame_rate": 1,
+    "dom.min_background_timeout_value": 10000,
+    "browser.sessionhistory.max_entries": 2,
+    "browser.sessionhistory.max_total_viewers": 0,
+    # instagram.com is on the tracker list and nobody clicks in this browser, so the daily cleanups delete its cookies
+    "privacy.purge_trackers.enabled": False,
+    "privacy.bounceTrackingProtection.mode": 0,
+    "privacy.sanitize.sanitizeOnShutdown": False,
+}
 # firefox silently drops cookies that expire more than 400 days ahead
 MAX_COOKIE_AGE_S = 399 * 24 * 3600
 
@@ -164,13 +179,34 @@ def merge_relay_vars(body: str, relay_vars: dict) -> str:
     return urlencode(out) if changed else body
 
 
+def session_verdict(set_cookie: str) -> str | None:
+    """Tell what a Set-Cookie header does to the login: "set", "rejected", or None when it leaves sessionid alone."""
+    verdict = None
+    for cookie in re.split(r"[\r\n]+|,\s*(?=[\w-]+=)", set_cookie):
+        name, _, rest = cookie.strip().partition("=")
+        if name != "sessionid":
+            continue
+        value, _, attrs = rest.partition(";")
+        attrs = attrs.lower()
+        dead = not value.strip(' "') or re.search(r"max-age=(0|-\d+)\b", attrs) or re.search(r"expires=[^;]*\b1970\b", attrs)
+        verdict = "rejected" if dead else "set"
+    return verdict
+
+
+def remember_verdict(verdict: str) -> None:
+    if verdict == "rejected":
+        REJECTED_MARK.touch()
+    else:
+        REJECTED_MARK.unlink(missing_ok=True)
+
+
 async def capture_response(resp) -> None:
     try:
-        sc = resp.headers.get("set-cookie", "")
-        if sc and ("sessionid=" in sc or "ds_user_id=" in sc):
-            names = [p.split("=", 1)[0].strip() for p in re.findall(r"(?:^|,\s*|[\r\n]+)(sessionid|ds_user_id|csrftoken)=[^;]*", sc)]
-            deleted = "max-age=0" in sc.lower() or '=""' in sc or "1970" in sc
-            print(f"ig set-cookie status={resp.status} names={names} cleared={deleted}", flush=True)
+        # resp.headers leaves out cookie headers
+        verdict = session_verdict("\n".join(await resp.header_values("set-cookie"))) if is_instagram(resp.url) else None
+        if verdict:
+            print(f"ig session cookie {verdict} status={resp.status}", flush=True)
+            remember_verdict(verdict)
         if "/api/graphql" not in resp.url and "/graphql/query" not in resp.url:
             return
         claim = resp.headers.get("x-ig-set-www-claim")
@@ -223,16 +259,7 @@ async def launch_browser() -> None:
         headless="virtual",
         i_know_what_im_doing=True,
         block_images=True,
-        firefox_user_prefs={
-            "permissions.default.image": 2,
-            "media.autoplay.default": 5,
-            "media.autoplay.blocking_policy": 2,
-            "image.animation_mode": "none",
-            "layout.frame_rate": 1,
-            "dom.min_background_timeout_value": 10000,
-            "browser.sessionhistory.max_entries": 2,
-            "browser.sessionhistory.max_total_viewers": 0,
-        },
+        firefox_user_prefs=FIREFOX_PREFS,
     )
     if IG_USER_AGENT:
         # camoufox derives the rest of the fingerprint (os, screen, fonts) from a custom UA
@@ -307,8 +334,9 @@ async def status() -> dict:
            "capture_error": state["capture_error"]}
     sid = cookies.get("sessionid")
     if not sid:
-        print(f"session status expired cookies={len(cookies)} names={sorted(cookies)}", flush=True)
-        out["session"] = "expired"
+        # "rejected" is instagram's own logout; "lost" means the browser dropped the cookies and they can be restored
+        out["session"] = "rejected" if REJECTED_MARK.exists() else "lost"
+        print(f"session status {out['session']} cookies={len(cookies)} names={sorted(cookies)}", flush=True)
     else:
         out["session"] = "ok"
         out["sessionid_expires"] = sid.get("expires")
@@ -329,6 +357,7 @@ async def session_import(request: Request) -> dict:
         await ensure_browser()
         await state["context"].clear_cookies()
         await state["context"].add_cookies(cookies)
+        REJECTED_MARK.unlink(missing_ok=True)
         clear_identity()
         await navigate("https://www.instagram.com/")
         after = {c["name"]: c for c in await state["context"].cookies()}
@@ -341,6 +370,7 @@ async def session_clear() -> dict:
     async with state["lock"]:
         await close_browser()
         clear_identity()
+        REJECTED_MARK.unlink(missing_ok=True)
         await asyncio.to_thread(shutil.rmtree, PROFILE_DIR, ignore_errors=True)
         if Path(PROFILE_DIR).exists():
             state["last_error"] = "could not delete the browser profile"

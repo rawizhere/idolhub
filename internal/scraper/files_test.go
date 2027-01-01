@@ -194,6 +194,35 @@ func fakeSidecar(t *testing.T, answer func(url string) (int, string)) Session {
 	return Session{SidecarURL: srv.URL}
 }
 
+func TestSidecarSession(t *testing.T) {
+	for _, c := range []struct {
+		name, before, after, saved string
+		imports                    int
+		want                       error
+	}{
+		{"valid", "ok", "ok", "saved", 0, nil},
+		{"lost and restored", "lost", "ok", "saved", 1, nil},
+		{"lost for good", "lost", "lost", "saved", 1, ErrNoSession},
+		{"nothing saved", "lost", "lost", "", 0, ErrNoSession},
+		{"logged out", "rejected", "rejected", "saved", 0, ErrAuthExpired},
+		{"saved cookies are dead", "lost", "rejected", "saved", 1, ErrAuthExpired},
+	} {
+		imports, session := 0, c.before
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/session/import" {
+				imports++
+				session = c.after
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"session": session})
+		}))
+		_, err := sidecarSession(t.Context(), igbrowser.New(srv.URL), c.saved)
+		srv.Close()
+		if !errors.Is(err, c.want) || imports != c.imports {
+			t.Errorf("%s: err = %v after %d imports, want %v after %d", c.name, err, imports, c.want, c.imports)
+		}
+	}
+}
+
 func TestInstagramRespectsMediaToggles(t *testing.T) {
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("bytes")) }))
 	defer cdn.Close()
@@ -237,7 +266,7 @@ func TestInstagramUserLookupErrors(t *testing.T) {
 		want       error
 	}{
 		{"no such user", `{"data":{"user":null},"status":"ok"}`, ErrProfileNotFound},
-		{"login page", `<!doctype html><html></html>`, ErrAuthExpired},
+		{"login page", `<!doctype html><html><a href=/accounts/login/></a></html>`, ErrAuthExpired},
 	}
 	for _, c := range cases {
 		session := fakeSidecar(t, func(url string) (int, string) {
