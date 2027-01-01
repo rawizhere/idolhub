@@ -25,9 +25,19 @@ type Filter struct {
 	OldestFirst         bool
 }
 
+// AllPages asks for every match at once instead of one page.
+const AllPages = 0
+
 type Page[T any] struct {
 	Items []T
 	More  bool
+}
+
+// UpTo cuts an AllPages result after the page that holds the item, or after page one if none does.
+func (p Page[T]) UpTo(has func(T) bool) (Page[T], int) {
+	page := max(0, slices.IndexFunc(p.Items, has))/pageSize + 1
+	end := min(page*pageSize, len(p.Items))
+	return Page[T]{Items: p.Items[:end], More: end < len(p.Items)}, page
 }
 
 // Files returns one page of an account's files; pages count from 1.
@@ -58,10 +68,13 @@ func (x *Index) Posts(platform, username string, f Filter, page int) (Page[Post]
 
 func paginate[E, T any](items []E, reverse bool, page int, keep func(*E) bool, show func(*E) T) Page[T] {
 	p := Page[T]{Items: []T{}}
-	if page < 1 || page-1 > len(items)/pageSize {
+	if page < 0 || page-1 > len(items)/pageSize {
 		return p
 	}
-	skip := (page - 1) * pageSize
+	size, skip := pageSize, (page-1)*pageSize
+	if page == AllPages {
+		size, skip = len(items), 0
+	}
 	for i := range items {
 		if reverse {
 			i = len(items) - 1 - i
@@ -73,7 +86,7 @@ func paginate[E, T any](items []E, reverse bool, page int, keep func(*E) bool, s
 			skip--
 			continue
 		}
-		if len(p.Items) == pageSize {
+		if len(p.Items) == size {
 			p.More = true
 			break
 		}

@@ -1,10 +1,10 @@
 import { state, targetKey, activeTarget, isActiveTarget } from "./state.js";
 import { onClick, onInput } from "./actions.js";
-import { timeAgo, toast, confirmDialog, escapeHtml, platformBadgeClass } from "./utils.js";
+import { timeAgo, toast, toastError, confirmDialog, escapeHtml, platformBadgeClass } from "./utils.js";
 import { startSyncApi, cancelSyncApi, clearFolderApi, deleteAccountApi } from "./api.js";
 import { goTarget, goOverview } from "./nav.js";
 import { showTarget } from "./gallery.js";
-import { openSettings } from "./settings.js";
+import { fixCookies, toastSyncError } from "./settings.js";
 import { renderPauseState } from "./target-settings.js";
 import { loadProgress } from "./sse.js";
 import { platforms } from "./platforms.js";
@@ -51,7 +51,7 @@ function cardHTML(target) {
        </button>`;
 
   const authFix = target.auth_error
-    ? `<button data-action="fix-cookies" data-platform="${p}" class="flex-shrink-0 text-xs font-bold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 px-1.5 py-1 rounded-md hover:bg-rose-100 dark:hover:bg-rose-950 cursor-pointer" title="Authentication error — update cookies">Fix cookies</button>`
+    ? `<button data-action="fix-cookies" data-username="${u}" data-platform="${p}" class="flex-shrink-0 text-xs font-bold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 px-1.5 py-1 rounded-md hover:bg-rose-100 dark:hover:bg-rose-950 cursor-pointer" title="Authentication error — update cookies">Fix cookies</button>`
     : "";
 
   const progress = prog
@@ -178,7 +178,7 @@ export async function startSync(username, platform, forceFull = false) {
     await startSyncApi(username, forceFull, platform);
     toast(forceFull ? `Full resync started for @${username}` : `Sync started for @${username}`, "success", 2000);
   } catch (err) {
-    toast(`Failed to start sync: ${err.message}`, "error");
+    toastSyncError(err, () => startSync(username, platform, forceFull));
   }
 }
 
@@ -195,7 +195,7 @@ export async function cancelSync(username, platform) {
     await cancelSyncApi(username, platform);
     toast(`Cancelled sync for @${username}`, "info");
   } catch (err) {
-    toast(`Failed to cancel: ${err.message}`, "error");
+    toastError(`Could not cancel the sync: ${err.message}`, "Retry", () => cancelSync(username, platform));
   }
 }
 
@@ -223,7 +223,7 @@ async function deleteAccount(target) {
     goOverview();
     loadProgress();
   } catch (err) {
-    toast(`Failed to remove @${target.username}: ${err.message}`, "error");
+    toastError(`Could not remove @${target.username}: ${err.message}`, "Retry", () => deleteAccount(target));
   }
 }
 
@@ -242,7 +242,7 @@ async function clearTargetFolder(target) {
     showTarget(target);
     loadProgress();
   } catch (err) {
-    toast(`Failed to erase files: ${err.message}`, "error");
+    toastError(`Could not erase the files: ${err.message}`, "Retry", () => clearTargetFolder(target));
   }
 }
 
@@ -278,7 +278,7 @@ onClick({
   "select-target": (el) => goTarget(el.dataset.username, el.dataset.platform),
   "quick-sync": (el) => startSync(el.dataset.username, el.dataset.platform),
   "cancel-target": (el) => cancelSync(el.dataset.username, el.dataset.platform),
-  "fix-cookies": (el) => openSettings(el.dataset.platform),
+  "fix-cookies": (el) => fixCookies(el.dataset.platform, el.dataset.username),
   "sync-active": withActive(t => startSync(t.username, t.platform)),
   "cancel-active": withActive(t => cancelSync(t.username, t.platform)),
   "full-resync-active": withActive(t => fullResync(t.username, t.platform)),

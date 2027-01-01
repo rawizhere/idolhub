@@ -1,7 +1,7 @@
 import { state } from "./state.js";
 import { onClick } from "./actions.js";
 import { escapeHtml, openDialog, closeDialog, platformBadgeClass } from "./utils.js";
-import { startSyncApi } from "./api.js";
+import { syncAll } from "./overview.js";
 import { goTarget, goOverview } from "./nav.js";
 import { openAddDialog, parseProfileInput } from "./accounts.js";
 import { openSettings } from "./settings.js";
@@ -22,7 +22,7 @@ function commands(query) {
   const actions = [
     { label: "Add target…", hint: "action", run: () => openAddDialog(q && !parsed.platform ? query : "") },
     { label: "Overview", hint: "go to", run: () => goOverview() },
-    { label: "Sync all targets", hint: "action", run: () => startSyncApi("all") },
+    { label: "Sync all targets", hint: "action", run: () => syncAll() },
     { label: "Settings & cookies", hint: "open", run: () => openSettings() },
     { label: "Toggle activity log", hint: "⌘J", run: () => toggleBottomConsole() },
     { label: "Toggle dark mode", hint: "action", run: toggleTheme },
